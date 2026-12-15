@@ -291,6 +291,30 @@ const char *sp_openssl_hmac(const char *name, const char *key, const char *data)
 #endif
 }
 
+/* PBKDF2 (RFC 8018), the whole derivation in libcrypto. The caller has checked the
+   iteration count and the length, and converted the Strings. */
+const char *sp_openssl_pbkdf2(const char *pass, const char *salt, sp_int iterations,
+                              sp_int length, const char *name) {
+  SP_GC_ROOT_STR(pass);
+  SP_GC_ROOT_STR(salt);
+  size_t pass_size = sp_str_byte_len(pass), salt_size = sp_str_byte_len(salt);
+  if (pass_size > INT_MAX || salt_size > INT_MAX || iterations > INT_MAX || length > INT_MAX)
+    sp_raise_cls("OpenSSL::KDF::KDFError", "PKCS5_PBKDF2_HMAC: argument too large");
+  char *out = sp_str_alloc((size_t)length);
+  int owned = 0;
+  const EVP_MD *md = sp_openssl_md_get(name, &owned);
+  int ok = PKCS5_PBKDF2_HMAC(pass, (int)pass_size, (const unsigned char *)salt, (int)salt_size,
+                             (int)iterations, md, (int)length, (unsigned char *)out) == 1;
+  if (owned) SP_MD_FREE(md);
+  if (!ok) {
+    ERR_clear_error();
+    sp_raise_cls("OpenSSL::KDF::KDFError", "PKCS5_PBKDF2_HMAC failed");
+  }
+  out[length] = 0;
+  sp_str_set_len(out, (size_t)length);
+  return sp_str_as_binary(out);
+}
+
 sp_int sp_openssl_fixed_length_secure_compare(const char *a, const char *b) {
   /* Byte lengths include embedded NULs; libcrypto owns the constant-time loop. */
   size_t n = sp_str_byte_len(a);
