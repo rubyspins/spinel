@@ -1,5 +1,11 @@
 # frozen_string_literal: true
 
+# CRuby's date/time.rb defines each of these unless Time already has it.
+# Spinel's builtin Time has none of the three, so they are defined outright.
+# Under the run-time condition they were refused in some programs, such as
+# net/http loaded before require "time" and Time.strptime (aws-sigv4's
+# presign_url). A program that defines Time#to_time itself before loading
+# date now has it replaced, where CRuby would keep its own.
 class Time
   # call-seq:
   #    t.to_time  ->  time
