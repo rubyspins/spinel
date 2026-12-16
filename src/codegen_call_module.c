@@ -436,12 +436,15 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
           int fid = (int)nt_int(nt, id, "node_file", 0);
           char *folded = nt_file_tier(nt, fid) != SP_LIB_NONE ? an_fold_path_str(c, argv[0]) : NULL;
           struct stat fst;
-          if (folded && stat(folded, &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size <= 1024 * 1024) {
-            FILE *fp = fopen(folded, "rb");
-            char *data = fp ? sp_xmalloc((size_t)fst.st_size + 1) : NULL;
+          /* opened first and checked through the descriptor (fstat), so the
+             file read is the one checked */
+          FILE *fp = folded ? fopen(folded, "rb") : NULL;
+          if (fp && fstat(fileno(fp), &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size <= 1024 * 1024) {
+            char *data = sp_xmalloc((size_t)fst.st_size + 1);
             size_t got = data ? fread(data, 1, (size_t)fst.st_size, fp) : 0;
-            if (fp) fclose(fp);
-            if (data && got == (size_t)fst.st_size) {
+            int more = data && got == (size_t)fst.st_size && fgetc(fp) != EOF;
+            fclose(fp); fp = NULL;
+            if (data && got == (size_t)fst.st_size && !more) {
               data[got] = 0;
               if (bin_r) buf_puts(b, "sp_str_as_binary(");
               else if (read_utf8) buf_puts(b, "sp_str_as_text(");
@@ -452,6 +455,7 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             }
             free(data);
           }
+          if (fp) fclose(fp);
           free(folded);
           /* an encoding: of UTF-8 is that whatever Encoding.default_external is */
           if (bin_r) buf_puts(b, "sp_str_as_binary(");
