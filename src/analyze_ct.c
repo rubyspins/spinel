@@ -610,8 +610,6 @@ static int ct_interp_can_be(const NodeTable *nt, int node, const char *meth) {
    can't read passes the arguments it is given, which the scan reads at
    the send: it is not read as a caller of every method. */
 static int ct_param_can_be(const NodeTable *nt, const int *parent, int count, int d, int i, const char *meth, int depth) {
-  static const char *const refs[] = { "method", "public_method", "instance_method", "public_instance_method",
-                                      "singleton_method", NULL };
   const char *dn = nt_str(nt, d, "name");
   if (!dn) return 1;
   int defs = 0;
@@ -630,7 +628,7 @@ static int ct_param_can_be(const NodeTable *nt, const int *parent, int count, in
     if (!sent) continue;
     /* a Method object of the name (`method(:m)`, through a send too) */
     if (an > from && ct_eq(ct_lit_name(nt, av[from]), dn))
-      for (int r = 0; refs[r]; r++) if (ct_eq(sent, refs[r])) return 1;
+      if (is_method_object_maker(sent)) return 1;
     if (ct_eq(sent, "alias_method") && an - from == 2 && ct_eq(ct_lit_name(nt, av[from + 1]), dn)) return 1;
     /* a `new` runs the built class's initialize with its arguments: any
        class's, as the scan does not place the receiver */
@@ -1229,8 +1227,9 @@ static int ct_try_loop(NodeTable *nt, int **parent, int *pcount, const int *befo
    method a call of its name on the class finds there (elab_method_at), a
    def that always ran, whose parameters the call's values fill as CRuby
    fills them (ct_bind_params: required, optional, `*rest`, keywords, a
-   `**kwargs` Hash of the keywords left over, a `&block` of nil, as the call
-   passes none); the class is the
+   `**kwargs` Hash of the keywords left over, a `&block` of nil where the
+   call passes no block, or the call's block literal, which only a `&`
+   argument of a statement left as written reads, ct_bind_read); the class is the
    program's, its body is directly the call's statement list, its
    visibility public (a macro's define_method makes a public method), and
    nothing the record can't follow ran in it (elab_opaque_before); no
@@ -1423,7 +1422,7 @@ static CtConstIdx *ct_const_idx(const NodeTable *nt, int count);
 static int ct_runs_after(const NodeTable *nt, const int *parent, const CtLoopAt *at, int id);
 static int ct_macro_core(void *host, const char *meth) {
   CtMacroHost *m = host;
-  return elab_method_at(m->c, m->cls, meth, 1, m->p, NULL) == ELAB_NO;
+  return elab_method_at(m->c, m->cls, meth, 1, m->p, NULL) == ELAB_NO && !elab_name_body_held(m->c, meth, m->cls);
 }
 
 /* the macro a call of meth on self runs at p: the def of the program's
@@ -1431,8 +1430,11 @@ static int ct_macro_core(void *host, const char *meth) {
 static int ct_macro_def(void *host, const char *meth) {
   CtMacroHost *m = host;
   const LrDef *d = NULL;
+  /* (a version a method body makes is in no history while the walk
+     records: a body that ran before p may have replaced the def the
+     record answers, elab_name_body_held) */
   if (elab_method_at(m->c, m->cls, meth, 1, m->p, &d) != ELAB_YES || d->kind != LR_DEF || d->may ||
-      nt_kind(m->c->nt, d->node) != NK_DefNode || !elab_def_applied(m->c, d->node))
+      nt_kind(m->c->nt, d->node) != NK_DefNode || !elab_def_applied(m->c, d->node) || elab_name_body_held(m->c, meth, m->cls))
     return -1;
   return d->node;
 }
@@ -1628,6 +1630,7 @@ typedef struct {
   /* a define_method a residual's String may have changed the name of: each
      effect's guard, the promoted local it reads (ct_str_guarded) */
   struct { int fx; const char *as; } *guard; int nguard, cguard;
+  int blocks;   /* the `&` arguments that pass the call's block (ct_bind_read): one at most */
 } CtBind;
 
 /* is nm a local of some frame of e's, or the name a promoted local is
@@ -1897,6 +1900,28 @@ static int ct_container_read_after(const CtBind *b, const char *nm, const Mv *m,
   return 0;
 }
 
+/* Does block literal node, at block level lv (0 outside it, 1 in it),
+   read or write no local outside it: none of the class body's? The macro
+   form's statements stand in a scope of their own (host_splice), which
+   holds none of the body's locals. A def inside keeps its own locals; its
+   receiver is read where the def stands. A break at the block's own level
+   ends the macro call, which the moved block no longer stands in */
+static int ct_block_closed(const NodeTable *nt, int node, int lv) {
+  if (node < 0) return 1;
+  NodeKind k = nt_kind(nt, node);
+  if (k == NK_DefNode) return ct_block_closed(nt, nt_ref(nt, node, "receiver"), lv);
+  if (k == NK_BreakNode && lv == 1) return 0;
+  if ((k == NK_LocalVariableReadNode || nt_is_lvar_write_kind(k) || k == NK_LocalVariableTargetNode) &&
+      nt_int(nt, node, "depth", 0) >= lv) return 0;
+  if (k == NK_DefinedNode || (k == NK_CallNode && (is_local_reflection(nt_str(nt, node, "name")) ||
+                                                  is_block_given_name(nt_str(nt, node, "name")))))
+    return 0;
+  if (k == NK_YieldNode || k == NK_ForwardingSuperNode || k == NK_SuperNode) return 0;
+  int inner = lv + (nt_is_block_kind(k) != 0);
+  { int _ch; for (NtChildIter _ci = nt_children(nt, node); nt_child_next(nt, &_ci, &_ch); ) if (!ct_block_closed(nt, _ch, inner)) return 0; }
+  return 1;
+}
+
 static int ct_bind_read(CtBind *b, int id, int lv, int par, int gpar) {
   NodeTable *nt = b->nt;
   const char *nm = nt_str(nt, id, "name");
@@ -1910,6 +1935,29 @@ static int ct_bind_read(CtBind *b, int id, int lv, int par, int gpar) {
   }
   /* `defined?(x)` asks what x is; `&x` of a Symbol is a block the parse
      spells for a written `&:name`, which a node written here is not */
+  /* (`&block` of the macro's block parameter, nil where the call passes no block: no block, as `&nil` passes) */
+  if (v && v->v.k == CT_VALUE && v->v.mv.k == MV_NIL && nt_kind(nt, par) == NK_BlockArgumentNode &&
+      nt_kind(nt, gpar) == NK_CallNode && nt_ref(nt, gpar, "block") == par) {
+    if (b->apply) nt_node_set_ref(nt, gpar, "block", -1);
+    return 1;
+  }
+  /* (`&block` of the macro's block parameter where the class body's call
+     passes a block literal: that block, moved to where the statement stands
+     in the class body, where the call stood, so its self is the class, as
+     the call's is. Once: CRuby passes one Proc, which one
+     block literal makes. Not inside a block of the macro's, where the block
+     would stand a level down; and only a block that reads none of the
+     body's locals, which the statements' own scope does not hold) */
+  if (v && v->v.k == CT_BLOCK && lv == 0 && b->residual && nt_kind(nt, par) == NK_BlockArgumentNode &&
+      nt_kind(nt, gpar) == NK_CallNode && nt_ref(nt, gpar, "block") == par) {
+    if (!ct_block_closed(nt, v->v.node, 0)) return 0;
+    if (b->apply) {   /* (the block itself, moved: the call leaves the program) */
+      nt_node_set_ref(nt, gpar, "block", v->v.node);
+      nt_node_set_ref(nt, b->call, "block", -1);
+    }
+    else if (b->blocks++) return 0;
+    return 1;
+  }
   if (!v || v->v.k != CT_VALUE || nt_kind(nt, par) == NK_DefinedNode || nt_kind(nt, par) == NK_BlockArgumentNode)
     return 0;
   Mv mv = v->v.mv;
@@ -2391,7 +2439,7 @@ static int ct_fx_stmt(CtBind *b, Compiler *c, int list, int call, const CtFx *f)
    Enumerable` routes (desugar_extend_enumerable reads those), nor one
    singleton_method_added would see. In their bodies: no class, module,
    singleton class, nested def, alias or undef; no constant
-   (qualify_colliding_classes and refuse_unreachable_bare_constants read
+   (qualify_colliding_reads and refuse_unreachable_bare_constants read
    every reference, the steps before them its other shapes); no operator
    write (desugar_reopened_op_write); no call that loads, defines, reflects
    or opens a singleton class; and none of the other shapes a step before
@@ -2902,8 +2950,9 @@ int ct_macro_form(Compiler *c, int call, int list, int j) {
   const char *name = nt_str(nt, call, "name");
   int rv = nt_ref(nt, call, "receiver"), bn = 0, frame = -1;
   const int *bb = nt_arr(nt, list, "body", &bn);
+  int cblk = nt_ref(nt, call, "block");
   if (!h || !name || (rv >= 0 && nt_kind(nt, rv) != NK_SelfNode && !nt_int(nt, call, "self_call", 0)) ||
-      nt_ref(nt, call, "block") >= 0 || j >= bn || bb[j] != call || elab_stmt_list(c, call, &frame) != list ||
+      (cblk >= 0 && nt_kind(nt, cblk) != NK_BlockNode) || j >= bn || bb[j] != call || elab_stmt_list(c, call, &frame) != list ||
       !class_def_opens_frame(nt, frame) || !ct_body_arm(nt, class_def_body(nt, frame), list))
     return -1;
   /* the class, and what its call can meet at its point */

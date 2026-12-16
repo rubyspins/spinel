@@ -8,6 +8,7 @@
 #include "builtin_ops.h"
 #include "call_plan.h"
 #include "codegen_call_arms.h"
+#include "value_pos.h"
 
 int emit_op_thread_raise(Compiler *c, const BopCtx *x, Buf *b) {
   int recv = x->recv;
@@ -493,7 +494,7 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       if (has_retval) {
         /* a number slot holding its nil beside the value is the oint */
         if (oint_kind(g_ret_type) && g_ret_oint) buf_printf(b, "%s _retv%d = %s; ", oint_ctype(g_ret_type), eid, oint_nil(g_ret_type));
-        else { emit_ctype_h(c, g_ret_type, g_ret_handle, b); buf_printf(b, " _retv%d = %s; ", eid, default_value_from_compiler(c, g_ret_type)); }
+        else { emit_repr_ctype(c, repr_rendered(c, g_ret_type, g_ret_handle), b); buf_printf(b, " _retv%d = %s; ", eid, default_value_from_compiler(c, g_ret_type)); }
       }
       g_ensure_stack[g_ensure_depth++] = (EnsureCtx){ .lid = eid, .has_retval = has_retval, .exc_base = g_exc_frame_depth,
                                                       .retv_ty = g_ret_type, .retv_h = g_ret_handle, .rescue_base = g_rescue_save_depth,
@@ -507,14 +508,14 @@ int emit_call_synchronize_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
        collecting block's does, its value into the result temp (#8205).
        A body with a break of its own keeps the plain shape, whose break
        is the enclosing loop's. */
-    int via_next = fold_body_has_next(c, bdy) && !block_has_top_break(c, bdy);
+    int via_next = vp_first_jump(c->nt, bdy, VJ_NEXT) >= 0 && vp_first_jump(c->nt, bdy, VJ_BREAK) < 0;
     if (via_next) {
       char dest[32];
       int dv = rv;
       if (!scalar) { dv = ++g_tmp; buf_printf(b, "sp_RbVal _t%d = sp_box_nil(); (void)_t%d; ", dv, dv); }
       snprintf(dest, sizeof dest, "_t%d", dv);
       CgPre sv_pre = cg_pre_enter(b, 0);
-      emit_block_value_into(c, blk, dest, !scalar || rr.kind == RK_BOXED, 0);
+      emit_block_value_into(c, blk, dest, !scalar || rr.kind == RK_BOXED, BV_DEST_DEFAULT, 0);
       cg_pre_leave(sv_pre);
     }
     if (!via_next) emit_block_lead(c, bdy, bbn - 1, b, 0);

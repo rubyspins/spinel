@@ -124,6 +124,14 @@ static inline sp_int sp_ary_new_size_chk(sp_int n) {
   if (n > SP_ARY_MAX_SIZE) sp_ary_size_too_big();
   return n;
 }
+/* A slice!(start, length) length: a start in [-len, len] whose sum with the
+   length passes the sp_int range is "array size too big", as the sum wraps
+   in CRuby and its new Array of the length raises */
+static inline sp_int sp_ary_slice_len_chk(sp_int from, sp_int n, sp_int len) {
+  if (from < 0) from += len;
+  if (n >= 0 && from >= 0 && from <= len && n > INT64_MAX - from) sp_ary_size_too_big();
+  return n;
+}
 /* An Array#* count: negative is "negative argument", and one whose result
    would pass the largest Array is "argument too big". An empty receiver
    repeats nothing, so its count is 0 however large it was. */
@@ -483,6 +491,7 @@ void sp_FloatArray_insert_nil(sp_FloatArray *a, sp_int i);
 /* Array of void* pointers (user-class arrays, FFI pointer arrays). */
 void sp_PtrArray_fin(void *p);
 void sp_PtrArray_gc_scan(void *p);
+
 /* see sp_IntArray_new_cap */
 static sp_PtrArray*sp_PtrArray_new_scan_cap(void(*scan_elem)(void*),sp_int n){sp_PtrArray*a=(sp_PtrArray*)sp_gc_alloc(sizeof(sp_PtrArray),sp_PtrArray_fin,scan_elem?sp_PtrArray_gc_scan:NULL);if(n<4)n=4;if((uintmax_t)n>SIZE_MAX/sizeof(void*))sp_oom_die();a->cap=n;a->data=(void**)sp_pl_alloc(sizeof(void*)*a->cap);if(!a->data)sp_oom_die();a->len=0;a->scan_elem=scan_elem;{sp_gc_hdr*h=(sp_gc_hdr*)((char*)a-sizeof(sp_gc_hdr));h->size+=sizeof(void*)*a->cap;sp_gc_bytes_add(sizeof(void*)*a->cap);}return a;}
 static sp_PtrArray*sp_PtrArray_new_scan(void(*scan_elem)(void*)){return sp_PtrArray_new_scan_cap(scan_elem,16);}
@@ -536,7 +545,7 @@ static inline sp_RbVal sp_PtrArray_get_box(sp_PtrArray *a, sp_int i) {
   return sp_PtrArray_elem_box(a, a->data[i]);
 }
 /* the class a boxed value would name in a TypeError, from what this header can see */
-static inline const char *sp_PtrArray_val_class(sp_RbVal v) {
+static inline const char *sp_PtrArray_val_class(sp_RbVal v) { v = sp_arr_res(v);
   switch (v.tag) {
     case SP_TAG_INT: return "Integer"; case SP_TAG_FLT: return "Float";
     case SP_TAG_NIL: return "NilClass"; case SP_TAG_SYM: return "Symbol";
@@ -553,7 +562,7 @@ static inline const char *sp_PtrArray_val_class(sp_RbVal v) {
   }
 }
 /* can the array hold v? 1 with the pointer in *out (NULL for nil), else 0 */
-static inline int sp_PtrArray_elem_ok(sp_PtrArray *a, sp_RbVal v, void **out) {
+static inline int sp_PtrArray_elem_ok(sp_PtrArray *a, sp_RbVal v, void **out) { v = sp_arr_res(v);
   *out = NULL;
   if (v.tag == SP_TAG_NIL) return 1;
   if (v.tag != SP_TAG_OBJ) return 0;

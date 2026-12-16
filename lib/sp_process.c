@@ -208,9 +208,11 @@ static void close_redirect_srcs(int in_fd, int out_fd, int err_fd) {
 static void give_blocking(int in_fd, int out_fd, int err_fd) {
   int fds[3] = { in_fd, out_fd, err_fd };
   int given = 0;
-  /* sp_io_nb_mu: a clear between another thread's set of the flag and its
-     read(2) would leave that read(2) waiting (sp_io.c) */
+  /* sp_io_nb_lock (all stripes of sp_io_nb_stripes): a clear between another
+     thread's set of the flag and its read(2) or write(2) would leave that
+     call waiting (sp_io.c) */
   extern void sp_io_nb_lock(void), sp_io_nb_unlock(void);
+  extern void sp_io_child_fds_given(void);
   sp_io_nb_lock();
   for (int i = 0; i < 3; i++) {
     if (fds[i] < 0) continue;
@@ -218,11 +220,8 @@ static void give_blocking(int in_fd, int out_fd, int err_fd) {
     int fl = fcntl(fds[i], F_GETFL);
     if (fl >= 0 && (fl & O_NONBLOCK)) fcntl(fds[i], F_SETFL, fl & ~O_NONBLOCK);
   }
+  if (given) sp_io_child_fds_given();
   sp_io_nb_unlock();
-  if (given) {
-    extern void sp_io_child_fds_given(void);
-    sp_io_child_fds_given();
-  }
 }
 
 /* The fds this spawn opened itself, one slot each for in/out/err and -1
@@ -262,6 +261,13 @@ int sp_process_open_redirect(const char *path, int slot, int *owned) {
 /* The same for `[path, mode]` and `[path, mode, perm]`, with the flags and
    the permission the caller read from them (sp_process_open_redirect_array,
    lib/sp_poly_cold.c). */
+int sp_process_dup_std(int fd, int slot, int *owned) {
+  int n = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+  if (n < 0) sp_process_spawn_fail(owned, "Errno::EBADF", "Bad file descriptor");
+  if (owned[slot] >= 0) close(owned[slot]);
+  owned[slot] = n;
+  return n;
+}
 int sp_process_open_redirect_flags(const char *path, int flags, int perm, int slot, int *owned) {
   int fd = open(path, flags, (mode_t)perm);
   if (fd < 0) {

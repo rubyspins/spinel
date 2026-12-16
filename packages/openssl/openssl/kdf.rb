@@ -1,11 +1,6 @@
 # OpenSSL::KDF.hkdf -- HKDF (RFC 5869) -- and OpenSSL::KDF.pbkdf2_hmac /
 # OpenSSL::PKCS5.pbkdf2_hmac -- PBKDF2 (RFC 8018), CRuby's spellings and keywords.
-#
-# HKDF has no C: it is HMAC over raw bytes, extract then expand, and the raw HMAC
-# spelling landed beside this file. Writing it in Ruby keeps it out of the
-# OPENSSL_AVAILABLE gate -- a program that reaches HKDF through this package
-# gets it whether or not the build found libcrypto's headers, the same way
-# OpenSSL::Digest works.
+# HKDF uses the package's raw HMAC. PBKDF2 uses libcrypto directly.
 module OpenSSL
   module KDF
     class KDFError < OpenSSLError
@@ -47,10 +42,7 @@ module OpenSSL
     def self.pbkdf2_hmac(pass, salt:, iterations:, length:, hash:)
       pass = OpenSSL.send(:comparison_string, pass)
       salt = OpenSSL.send(:comparison_string, salt)
-      algo = hash.is_a?(Digest) ? hash.name : hash.to_s
-      raise KDFError, "iterations must be positive" if iterations <= 0
-      raise ArgumentError, "negative string size (or size too big)" if length < 0
-      return "".b if length == 0
+      algo = hash.is_a?(Digest) ? hash.name : OpenSSL.send(:comparison_string, hash)
       Native.pbkdf2(pass, salt, iterations, length, algo)
     end
   end

@@ -218,7 +218,7 @@ const char *ty_name(TyKind t);         /* legacy string tag, for diagnostics */
 int ty_builtin_ivar_less(TyKind t);    /* a builtin value that lays out no ivars */
 int ty_bivar_keyed(TyKind t);          /* ...whose ivars the runtime's map can hold */
 int ty_is_numeric(TyKind t);           /* INT, BIGINT, or FLOAT */
-int ty_is_string(TyKind t);            /* a String of either face: STRING or STRBUF */
+int ty_is_string(TyKind t);            /* TY_STRING. Repr distinguishes handles from byte views. */
 static inline int ty_is_int_or_float(TyKind t)       { return t == TY_INT || t == TY_FLOAT; }
 static inline int ty_is_untyped(TyKind t)            { return t == TY_POLY || t == TY_UNKNOWN; }
 static inline int ty_is_nil_or_void(TyKind t)        { return t == TY_NIL || t == TY_VOID; }
@@ -234,7 +234,7 @@ int ty_never_compares_int(TyKind t);   /* kind never compares with an Integer */
    inference, which keeps such a slot typed where a boxed value is
    destructured into it. */
 const char *ty_slot_check_fn(TyKind t);
-TyKind ty_promote_numeric(TyKind a, TyKind b); /* fold-accumulator numeric promotion */
+TyKind ty_promote_numeric(TyKind a, TyKind b); /* arithmetic promotion */
 /* Can a seeded fold (sum(seed), inject(seed, :op)) keep the element's C type?
    Ruby's accumulator is the SEED's object and every step is the seed's own
    operator, so only a seed of the element's own class stays in that slot --
@@ -243,6 +243,8 @@ TyKind ty_promote_numeric(TyKind a, TyKind b); /* fold-accumulator numeric promo
    emitters, so the two can never disagree about which fold is emitted. */
 int fold_seed_typed(TyKind seed, TyKind elem);
 TyKind fold_sum_type(TyKind seed, TyKind elem, int promote);
+/* Shared type for a block fold's accumulator binding and result slot. */
+TyKind fold_accumulator_type(TyKind seed, TyKind value);
 /* The seed kind a fold decides by, from the kind already resolved for the node
    and the node's own type name. An empty `[]` or `{}` literal resolves to
    TY_UNKNOWN so that a later push can narrow it, and TY_UNKNOWN is the one
@@ -330,6 +332,7 @@ TyIterShape ty_iter_shape(const char *name);
    (numeric int+float stays POLY for now -- mixed-numeric vars are rare
    and handled when they appear). */
 TyKind ty_unify(TyKind a, TyKind b);
+extern int (*g_ty_obj_lca)(int a, int b);
 
 /* User-defined object types are encoded above the built-in range so the
    flat TyKind node-type array still works: a class with index i has type
@@ -405,6 +408,8 @@ static inline TyKind ty_poly_handle_face_args(const char *nm, int argc) {
     { "bytebegin", TY_MATCHDATA, 1, 1 }, { "byteend", TY_MATCHDATA, 1, 1 },
     { "offset", TY_MATCHDATA, 1, 1 }, { "byteoffset", TY_MATCHDATA, 1, 1 },
     { "match_length", TY_MATCHDATA, 1, 1 },
+    /* named_captures(symbolize_names: true): Regexp#named_captures takes none */
+    { "named_captures", TY_MATCHDATA, 1, 1 },
     { "with_index", TY_ENUMERATOR, 1, 1 },
     { "feed", TY_ENUMERATOR, 1, 1 },
     { 0, TY_UNKNOWN, 0, 0 } };

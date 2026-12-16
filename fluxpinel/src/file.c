@@ -69,7 +69,9 @@ static int fx_file_write(int argc, sp_RbVal *argv, sp_RbVal *out) {
     FX_UNLOCKED(n = sp_file_write_perm(path, data, mode ? mode : SPL("w"), perm));   /* an open of a FIFO waits */
     *out = sp_box_int(n);
   } else {
-    *out = sp_box_int(mode ? sp_file_write_mode(path, data, mode) : sp_file_write(path, data));
+    sp_int n;
+    FX_UNLOCKED(n = mode ? sp_file_write_mode(path, data, mode) : sp_file_write(path, data));   /* as above */
+    *out = sp_box_int(n);
   }
   return 1;
 }
@@ -135,10 +137,11 @@ static sp_RbVal fx_file_read(int bin, int argc, sp_RbVal *argv) {
     s = sp_str_from_bytes(bytes + at, !n.nil && (size_t)n.v < rest ? (size_t)n.v : rest);
     if (!n.nil) sp_str_mark_binary((char *)s);
   } else if (argc == 1) {
-    s = sp_file_read(path);
+    FX_UNLOCKED_ROOT(s = sp_file_read(path), SP_GC_ROOT_STR(s));   /* an open of a FIFO waits */
   } else {
     sp_oint n = sp_poly_arg_perm(argv[1]);
-    s = argc == 3 ? sp_file_read_at_o(path, n, sp_poly_arg_int_chk(argv[2])) : sp_file_read_o(path, n);
+    sp_int at = argc == 3 ? sp_poly_arg_int_chk(argv[2]) : 0;
+    FX_UNLOCKED_ROOT(s = argc == 3 ? sp_file_read_at_o(path, n, at) : sp_file_read_o(path, n), SP_GC_ROOT_STR(s));
   }
   return sp_box_str_new(bin ? sp_str_as_binary(s) : s);
 }
@@ -203,7 +206,7 @@ static int fx_file_fn(const char *name, int argc, sp_RbVal *argv, sp_RbVal *out)
       if (!s) break;
       fx_strs_push(a, s);
     }
-    sp_File_close(f);
+    FX_UNLOCKED(sp_File_close(f));
     *out = sp_box_nullable_obj((void *)a, SP_BUILTIN_STR_ARRAY);
     return 1;
   }
@@ -459,12 +462,12 @@ static sp_RbVal fx_file_with(sp_File *f, const FxBlock *blk) {
     sp_exc_top--;
   } else {
     FX_TRY_LANDED(depth);
-    if (!sp_File_closed_p(f)) sp_File_close(f);
+    if (!sp_File_closed_p(f)) FX_UNLOCKED(sp_File_close(f));
     /* a throw or a proc return goes on to its target */
     if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
     fx_reraise(fx_caught());
   }
-  if (!sp_File_closed_p(f)) sp_File_close(f);
+  if (!sp_File_closed_p(f)) FX_UNLOCKED(sp_File_close(f));
   return v;
 }
 
@@ -532,11 +535,11 @@ static int fx_file_foreach(int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVa
     sp_exc_top--;
   } else {
     FX_TRY_LANDED(depth);
-    sp_File_close(f);
+    FX_UNLOCKED(sp_File_close(f));
     if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
     fx_reraise(fx_caught());
   }
-  sp_File_close(f);
+  FX_UNLOCKED(sp_File_close(f));
   *out = sp_box_nil();
   return 1;
 }
@@ -557,12 +560,12 @@ static sp_RbVal fx_io_pipe_with(const FxBlock *blk) {
   } else {
     FX_TRY_LANDED(depth);
     for (int i = 0; i < 2; i++)
-      if (!sp_File_closed_p((sp_File *)ends->data[i].v.p)) sp_File_close((sp_File *)ends->data[i].v.p);
+      if (!sp_File_closed_p((sp_File *)ends->data[i].v.p)) FX_UNLOCKED(sp_File_close((sp_File *)ends->data[i].v.p));
     if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
     fx_reraise(fx_caught());
   }
   for (int i = 0; i < 2; i++)
-    if (!sp_File_closed_p((sp_File *)ends->data[i].v.p)) sp_File_close((sp_File *)ends->data[i].v.p);
+    if (!sp_File_closed_p((sp_File *)ends->data[i].v.p)) FX_UNLOCKED(sp_File_close((sp_File *)ends->data[i].v.p));
   return v;
 }
 
@@ -600,8 +603,9 @@ static sp_int fx_io_copy_stream(sp_RbVal src, sp_RbVal dst) {
     SP_GC_ROOT(in);
     const char *s;
     FX_UNLOCKED_ROOT(s = sp_File_read(in), SP_GC_ROOT_STR(s));
-    sp_File_close(in);
+    /* data roots the bytes before the close gives up the lock */
     data = s ? sp_box_str_new(s) : sp_box_nil();
+    FX_UNLOCKED(sp_File_close(in));
   } else if (fx_is_io(src)) {
     const char *s;
     FX_UNLOCKED_ROOT(s = sp_File_read((sp_File *)src.v.p), SP_GC_ROOT_STR(s));
@@ -618,7 +622,7 @@ static sp_int fx_io_copy_stream(sp_RbVal src, sp_RbVal dst) {
     FX_UNLOCKED_ROOT(out = sp_File_open(path, "wb"), SP_GC_ROOT(out));
     SP_GC_ROOT(out);
     FX_UNLOCKED(sp_File_write_poly(out, data));
-    sp_File_close(out);
+    FX_UNLOCKED(sp_File_close(out));
   } else if (fx_is_io(dst)) {
     FX_UNLOCKED(sp_File_write_poly((sp_File *)dst.v.p, data));
   } else {
@@ -687,7 +691,11 @@ static int64_t fx_utime_arg(sp_RbVal v, int32_t *nsec) {
     *nsec = t->tv_nsec;
     return t->tv_sec;
   }
-  return sp_poly_time_sec_split(v, nsec);
+  /* a file time has nanoseconds: what is below them drops */
+  sp_TimeFrac fr = { 0, 0, 0 };
+  int64_t sec = sp_poly_time_sec_split(v, &fr);
+  *nsec = fr.ns;
+  return sec;
 }
 
 /* A Dir handle as a value: nil for none. */
@@ -818,7 +826,17 @@ static int fx_dir_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, c
    (children, entries, glob), the tests (exist?, empty?) and mkdir, rmdir
    and chdir; new, open and for_fd answer a handle. each_child and foreach
    yield the names, or answer an Enumerator over them. */
+/* The class methods of Dir that fx_dir_class calls, for respond_to?. */
+static const char *const fx_dir_names[] = { "glob", "[]", "pwd", "getwd", "home", "chdir", "for_fd", "fchdir", "new",
+                                            "open", "exist?", "empty?", "mkdir", "rmdir", "delete", "unlink",
+                                            "children", "entries", "each_child", "foreach", NULL };
+
 static int fx_dir_class(const char *name, int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *out) {
+  int known = 0;
+  for (int i = 0; fx_dir_names[i]; i++)
+    if (FX_IS(fx_dir_names[i])) known = 1;
+  /* any other name (respond_to?, scan) is not a path call */
+  if (!known) return 0;
   if (FX_IS("glob") || FX_IS("[]")) return fx_dir_glob(name, argc, argv, blk, out);
   if (argc == 0 && !blk) {
     if (FX_IS("pwd") || FX_IS("getwd")) { *out = sp_box_str_new(sp_dir_pwd()); return 1; }
@@ -1105,12 +1123,12 @@ static int fx_io_popen(int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *o
     /* an encoding that the runtime refuses, or a spawn that fails
        (Errno::ENOENT), leaves no pipe behind */
     FX_TRY_LANDED(depth);
-    sp_File_close((sp_File *)child_end.v.p);
-    sp_File_close((sp_File *)ours.v.p);
+    FX_UNLOCKED(sp_File_close((sp_File *)child_end.v.p));
+    FX_UNLOCKED(sp_File_close((sp_File *)ours.v.p));
     if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();
     fx_reraise(fx_caught());
   }
-  sp_File_close((sp_File *)child_end.v.p);
+  FX_UNLOCKED(sp_File_close((sp_File *)child_end.v.p));
   if (L.popens.tag == SP_TAG_NIL) L.popens = sp_box_obj(sp_PolyPolyHash_new(), SP_BUILTIN_POLY_POLY_HASH);
   sp_PolyPolyHash_set((sp_PolyPolyHash *)L.popens.v.p, ours, sp_box_int(pid));
   *out = blk ? fx_popen_with(ours, blk) : ours;
@@ -1213,7 +1231,7 @@ static int fx_file_class(const FxClass *k, const char *name, int argc, sp_RbVal 
   return fx_file_fn(name, argc, argv, out);
 }
 
-/* respond_to? on File: the methods above. */
+/* respond_to? on File and Dir: the methods above. */
 static int fx_file_responds(sp_RbVal r, const char *name) {
   static const char *const names[] = { "open", "new", "foreach", "readlines", "join", "delete", "unlink",
                                        "write", "binwrite", "read", "binread",
@@ -1223,8 +1241,9 @@ static int fx_file_responds(sp_RbVal r, const char *name) {
                                        "ctime", "path", "stat", "lstat", "expand_path", "absolute_path",
                                        "absolute_path?", NULL };
   FxClass *k = fx_class_value(r);
-  if (!k || k->cls_id >= 0 || strcmp(k->name, "File")) return 0;
-  for (int i = 0; names[i]; i++)
-    if (FX_IS(names[i])) return 1;
+  if (!k || k->cls_id >= 0) return 0;
+  const char *const *list = !strcmp(k->name, "File") ? names : !strcmp(k->name, "Dir") ? fx_dir_names : NULL;
+  for (int i = 0; list && list[i]; i++)
+    if (FX_IS(list[i])) return 1;
   return 0;
 }

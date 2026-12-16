@@ -71,6 +71,10 @@ const char *sp_proc_inspect(sp_Proc *p);
 const char *sp_curry_inspect(sp_Curry *c);
 sp_PolyArray *sp_proc_parameters_ids(sp_Proc *p, int mode, sp_sym req_id, sp_sym opt_id);
 sp_PolyArray *sp_proc_parameters(sp_Proc *p);
+/* A Proc as the body of a define_method, which runs it as a lambda: the
+   method's #arity, and its #parameters as a Method's text ("req:a rest:r") */
+sp_int sp_proc_lambda_arity(sp_Proc *p);
+const char *sp_proc_lambda_params_text(sp_Proc *p);
 void sp_curry_scan(void *p);
 sp_Curry *sp_curry_new(sp_Proc *p);
 sp_Curry *sp_curry_new_n(sp_Proc *p, sp_int n, sp_int max);
@@ -109,7 +113,6 @@ sp_Curry *sp_curry_apply(sp_Curry *c, sp_RbVal arg);
 #define SP_BM_PROC_PARAMS_ARITY 1   /* none (a builtin written in C, an attribute accessor, a Struct member): the unnamed list of its arity, in either view */
 #define SP_BM_PROC_PARAMS_PLAIN 2   /* the bind site cannot tell which method it stands for (a builtin or a reopen's def): a plain proc's answer */
 #define SP_BM_RET_INT       0
-#define SP_BM_RET_STR       1
 #define SP_BM_RET_INT_ARRAY 2
 #define SP_BM_RET_STR_ARRAY 3
 /* A void C return (a Ruby method whose value is nil, or unused): the cast
@@ -135,8 +138,7 @@ sp_Curry *sp_curry_apply(sp_Curry *c, sp_RbVal arg);
 /* A Bigint return: a nullable `sp_Bigint *` riding the register, boxed into
    the Ruby value it points at (NULL boxes as nil). */
 #define SP_BM_RET_BIGINT   10
-/* Native Ruby methods return String handles. The typed-array adapter still
-   returns a byte view under SP_BM_RET_STR. */
+/* Native Ruby methods and typed-array adapters return String handles. */
 #define SP_BM_RET_STRBUF   11
 #define SP_BM_RET_KIND(r)   ((r) & 0xff)
 #define SP_BM_RET_OBJ_OF(cls) (SP_BM_RET_OBJ | ((sp_int)(cls) << 8))
@@ -299,7 +301,6 @@ static inline sp_RbVal sp_bm_box_ret(sp_BoundMethod *m, sp_int raw) {
   sp_int r = m ? m->legacy_ret : SP_BM_RET_INT;
   switch (SP_BM_RET_KIND(r)) {
     case SP_BM_RET_STRBUF:    return sp_box_nullable_obj((void *)(uintptr_t)raw, SP_BUILTIN_STRBUF);
-    case SP_BM_RET_STR:       return sp_box_str_new((const char *)(uintptr_t)raw);
     case SP_BM_RET_INT_ARRAY: return sp_box_nullable_obj((void *)(uintptr_t)raw, SP_BUILTIN_INT_ARRAY);
     case SP_BM_RET_STR_ARRAY: return sp_box_nullable_obj((void *)(uintptr_t)raw, SP_BUILTIN_STR_ARRAY);
     case SP_BM_RET_NIL:       return sp_box_nil();
@@ -566,6 +567,20 @@ static inline sp_bool sp_bm_legacy_abi_ok(sp_BoundMethod *m, sp_int argc, const 
   for (sp_int k = 0; k < n; k++)
     if (!sp_bm_sig_pos_match(arg_sig + 8 * k, m->legacy_sig + 8 * k)) return FALSE;
   return TRUE;
+}
+/* The function a builtin's private method's Method binds (initialize,
+   initialize_copy ... of a builtin class, which a compiled program has no
+   route to call): its call, by whatever ABI the call site casts it to, raises
+   NotImplementedError before it reads an argument. */
+static SP_UNUSED sp_int sp_bm_private_builtin_call(void) {
+  sp_raise_cls("NotImplementedError", "spinel: a call through a Method of a builtin's private method (initialize, "
+               "initialize_copy, initialize_dup, initialize_clone, respond_to_missing?) is not supported");
+  return 0;
+}
+/* ...and the thunk such a Method takes for a call of any count */
+static SP_UNUSED sp_int sp_bm_private_builtin_thunk(void *cap, sp_int argc, sp_int *args) {
+  (void)cap; (void)argc; (void)args;
+  return sp_bm_private_builtin_call();
 }
 static inline sp_BoundMethod *sp_bound_method_new_d(void *self, sp_int self_kind, sp_int fn, const char *name, sp_int arity, const char *desc, const char *params, sp_Class owner, const char *src_file, sp_int src_line) { sp_BoundMethod *m = sp_bound_method_new(self, self_kind, fn, name, arity); m->desc = desc; m->params = params; m->owner = owner; m->src_file = src_file; m->src_line = src_line; return m; }
 /* Method#unbind on a BOXED method: the same target with the receiver dropped.

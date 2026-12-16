@@ -75,6 +75,10 @@ typedef struct sp_Exception_s {
                                  keeps it (packages/backtrace_locations);
                                  valid when has_bt_locs */
   sp_bool has_bt_locs;
+  void *bt_frames;            /* a debug build's rescued exception: the return
+                                 addresses of its raise (an sp_IntArray), which
+                                 its backtrace is made of when it is first
+                                 read (sp_exc_backtrace); NULL otherwise */
 } sp_Exception;
 /* The message of a class method's super that finds no method
    (sp_raise_super_nomethod): CRuby builds its text from the receiving class
@@ -140,6 +144,7 @@ static inline int sp_exc_is_cls(const sp_Exception *e, int tid, const char *name
   }
   return sp_exc_cls_matches(e->cls_name, name);
 }
+sp_bool sp_exc_acc_gated_name(const char *acc);
 sp_bool sp_exc_has_acc(sp_Exception *e, const char *acc);   /* has the class-gated accessor */
 int sp_exc_nearest_cls(const char *raised, const char *const *targets, int n);
 SP_COLD void sp_exc_acc_gate_slow(sp_Exception *e, int tid, const char *cls, const char *acc);
@@ -175,7 +180,9 @@ const char *sp_exc_msg_counted(const char *m, size_t n);   /* lib/sp_exc.c */
 const char *sp_exc_msg_counted_frozen(const char *m, size_t n);   /* the same, for a frozen String */
 const char *sp_exc_msg_plain(const char *m);   /* a frozen counted message as frozen text */
 const char *sp_exc_cat(int n, ...);   /* parts joined by byte length, NULs kept */
-const char *sp_exc_full_text(volatile sp_Exception *e, const char *msg);       /* "Class: msg" */
+const char *sp_exc_full_text(volatile sp_Exception *e, const char *msg);       /* the report, no call site, default options */
+const char *sp_exc_full_render(volatile sp_Exception *e, const char *msg,
+                               const struct sp_raise_site_s *site, int highlight, int bottom);
 const char *sp_exc_detailed_text(volatile sp_Exception *e, const char *msg);   /* "msg (Class)" */
 const char *sp_exc_detailed_highlight(volatile sp_Exception *e, const char *msg);
 /* m is a Spinel String here (the generated code gives only those), so its header's
@@ -269,6 +276,16 @@ sp_RbVal sp_exc_error_code_acc(sp_Exception *e);   /* Socket::ResolutionError#er
 SP_NORETURN void sp_raise_resolution_error(int code, const char *msg);
 sp_RbVal sp_exc_parse_line_acc(sp_Exception *e);     /* JSON::ParserError#line */
 sp_RbVal sp_exc_parse_column_acc(sp_Exception *e);   /* JSON::ParserError#column */
+sp_RbVal sp_exc_enc_acc(sp_Exception *e, int which);   /* the readers of the Encoding conversion errors */
+sp_RbVal sp_exc_enc_src_name_acc(sp_Exception *e);
+sp_RbVal sp_exc_enc_dst_name_acc(sp_Exception *e);
+sp_RbVal sp_exc_enc_src_acc(sp_Exception *e);
+sp_RbVal sp_exc_enc_dst_acc(sp_Exception *e);
+sp_RbVal sp_exc_enc_char_acc(sp_Exception *e);
+sp_RbVal sp_exc_enc_bytes_acc(sp_Exception *e);
+sp_RbVal sp_exc_enc_readagain_acc(sp_Exception *e);
+sp_RbVal sp_exc_enc_incomplete_acc(sp_Exception *e);
+
 enum { SP_SYSERR_NONE, SP_SYSERR_NUM, SP_SYSERR_BASE, SP_SYSERR_BARE };
 int sp_syserr_kind(const char *cls, sp_int *num);   /* where cls stands in the SystemCallError family */
 const char *sp_syserr_text(int has_num, sp_int num, const char *func, const char *msg);
@@ -294,15 +311,13 @@ sp_RbVal sp_exc_path_acc(sp_Exception *e);   /* LoadError#path */
 sp_bool sp_exc_private_call_acc(sp_Exception *e);
 sp_RbVal sp_exc_exit_value_acc(sp_Exception *e);
 sp_RbVal sp_exc_throw_value_acc(sp_Exception *e);
-sp_int sp_exc_status_acc(sp_Exception *e);
+sp_RbVal sp_exc_status_acc(sp_Exception *e);
 sp_bool sp_exc_success_acc(sp_Exception *e);
 sp_int sp_exc_signo_acc(sp_Exception *e);
 const char *sp_exc_signm_acc(sp_Exception *e);
 
-/* ---- Signal/Interrupt exception constructors: relocated from
-   spinel_rt.h (0 optcarrot uses). sp_signal_resolve/sp_signal_signame
-   are already non-static (resolved at the final link). ---- */
-int sp_signal_resolve(sp_RbVal sig);
+/* Signal name lookup (sp_poly_cold.c) and exception constructors (sp_cold.c). */
+SP_COLD int sp_signal_resolve(sp_RbVal sig);
 const char *sp_signal_signame(sp_int no);
 sp_Exception *sp_signal_exc_new_m(sp_RbVal sig, const char *msg);
 sp_Exception *sp_signal_exc_new(sp_RbVal sig);
