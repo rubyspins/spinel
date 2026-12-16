@@ -134,6 +134,13 @@ void emit_puts_one(Compiler *c, int arg, Buf *b, int indent) {
   else if (t == TY_SYMBOL) {
     buf_puts(b, "puts(sp_sym_to_s("); emit_expr(c, arg, b); buf_puts(b, "));\n");
   }
+  else if ((t == TY_INT_ARRAY || t == TY_FLOAT_ARRAY) && builtin_display_any(c)) {
+    /* where the program reopens a builtin's #to_s: boxed, which writes each
+       element through it (sp_poly_puts), rooted for the call */
+    int tb = ++g_tmp;
+    buf_printf(b, "{ sp_RbVal _t%d = ", tb); emit_boxed(c, arg, b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_poly_puts(_t%d); }\n", tb, tb);
+  }
   else if (ty_is_array(t) && array_kind(t)) {
     /* puts [a,b,c] prints each element on its own line, and an empty array
        prints nothing, as CRuby's does. The array is evaluated once into a
@@ -483,6 +490,17 @@ static void emit_p_one(Compiler *c, int call_id, int arg, Buf *b, int indent) {
   /* an Array where the program reopens Array#inspect: printed boxed, which
      runs that method (sp_array_user_inspect), rooted for the call */
   if ((ty_is_array(t) || ty_is_ptr_array(t)) && cplan_builtin_inspect_hook(c, CORE_ARRAY) >= 0) {
+    int tb = ++g_tmp;
+    emit_indent(b, indent);
+    buf_printf(b, "{ sp_RbVal _t%d = ", tb); emit_boxed(c, arg, b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_puts_line(sp_poly_inspect(_t%d)); }\n", tb, tb);
+    return;
+  }
+  /* a Regexp, Rational or Complex where the program reopens its inspect
+     (Object's method under the class's guard): printed boxed, which runs it
+     through the display hook, rooted for the call */
+  if ((t == TY_REGEX || t == TY_RATIONAL || t == TY_COMPLEX) &&
+      builtin_display_has(c, t == TY_REGEX ? "Regexp" : t == TY_RATIONAL ? "Rational" : "Complex", 1)) {
     int tb = ++g_tmp;
     emit_indent(b, indent);
     buf_printf(b, "{ sp_RbVal _t%d = ", tb); emit_boxed(c, arg, b);
@@ -3981,6 +3999,10 @@ static int if_arm_static_cond(Compiler *c, int pred) {
      methods reachability already skipped for the same reason, or lean on
      the missing constant in ways that have no C translation. */
   if (sc < 0 && comp_defined_guard_false(c, pred)) sc = 0;
+  /* `if defined?(K)` of a constant compile time resolves: inference types
+     the if as its then arm alone (infer_if_unless), so the else arm is
+     dead here too, as it is in value position (if_expr_arm_known) */
+  if (sc < 0 && comp_defined_guard_true(c, pred)) sc = 1;
   return sc;
 }
 
@@ -13849,13 +13871,24 @@ static int rescue_is_catchall_name(const char *n) {
    runtime, a library's (`SocketError`, a package's exception), or a name no
    program constant holds. A path is looked up by its last name, as the
    constant read finds it. */
+static int const_path_has_dynamic_parent(const NodeTable *nt, int op) {
+  for (int p = op; p >= 0 && nt_kind(nt, p) == NK_ConstantPathNode; p = nt_ref(nt, p, "parent")) {
+    int par = nt_ref(nt, p, "parent");
+    if (par >= 0 && !nt_is_const_ref_kind(nt_kind(nt, par))) return 1;
+  }
+  return 0;
+}
+
 static int rescue_operand_is_class_name(Compiler *c, int op) {
   NodeKind k = nt_kind(c->nt, op);
   if (!nt_is_const_ref_kind(k)) return 0;
   /* (a path to a builtin's constant that holds a value, Float::INFINITY or
-     IO::SEEK_SET: that value, the clause's TypeError) */
+     IO::SEEK_SET, or a path off a runtime expression like $g::X or k::X:
+     evaluate the operand at runtime so non-class parents/values raise
+     TypeError) */
   if (k == NK_ConstantPathNode && const_node_class_index(c, op) < 0) {
-    TyKind t = infer_type(c, op);
+    if (const_path_has_dynamic_parent(c->nt, op)) return 0;
+    TyKind t = repr_as_ty(c, op);
     if (t == TY_INT || t == TY_FLOAT || t == TY_STRING || t == TY_SYMBOL || t == TY_BOOL || t == TY_NIL ||
         t == TY_BIGINT || t == TY_RANGE || ty_is_array(t) || ty_is_hash(t))
       return 0;
@@ -16401,7 +16434,7 @@ static int masgn_target_takes_nil(Compiler *c, int id, int tgt) {
   if (tk == NK_GlobalVariableTargetNode) {
     HolderRef h;
     if (!masgn_holder(c, id, tgt, &h)) return 1;
-    return h.lv->type == TY_POLY || gvar_is_oint(c, h.lv);
+    return h.r.kind == RK_BOXED || h.r.kind == RK_OPT;
   }
   if (tk == NK_ClassVariableTargetNode) {
     HolderRef h;
@@ -16959,7 +16992,7 @@ static int masgn_store_h(Compiler *c, int id, const MasgnTmps *mt, int tgt, cons
     TyKind gvt = h.r.as_ty;
     emit_indent(b, indent);
     buf_printf(b, "gv_%s = ", gn);
-    if (gvar_is_oint(c, gv)) masgn_conv_o(c, gv->type, vt, val, b);
+    if (h.r.kind == RK_OPT) masgn_conv_o(c, gv->type, vt, val, b);
     else masgn_conv_h(c, id, gvt, h.r.handle, vt, vt_h, val, b);
     buf_puts(b, ";\n");
     return 1;
@@ -17467,31 +17500,25 @@ static int class_body_name_undefined(Compiler *c, const char *nm) {
   return !defined;
 }
 
-/* `remove_method :m` in class ci's body where the record proves ci has no
-   method m of its own at that point: CRuby's NameError, "method 'm' not
-   defined in K", raised where the statement runs (each Symbol or String
-   argument; one the record cannot place raises nothing) */
-static void emit_remove_missing_raise(Compiler *c, int ci, int call, Buf *b, int indent) {
+/* Run class-body removal checks and edits in argument order. */
+static void emit_class_removes(Compiler *c, int ci, int call, Buf *b, int indent) {
   const NodeTable *nt = c->nt;
   int argc; const int *argv = nt_call_args(nt, call, &argc);
   for (int a = 0; a < argc; a++) {
     NodeKind ak = nt_kind(nt, argv[a]);
-    if (!nt_is_str_or_sym_kind(ak)) continue;
+    if (!nt_is_str_or_sym_kind(ak)) {
+      int t = ++g_tmp;
+      emit_indent(b, indent);
+      buf_printf(b, "{ sp_RbVal _t%d = ", t);
+      emit_boxed(c, argv[a], b);
+      buf_printf(b, "; if (_t%d.tag != SP_TAG_SYM && !sp_poly_check_str(_t%d)) "
+                    "sp_raise_cls(\"TypeError\", sp_sprintf(\"%%s is not a symbol nor a string\", sp_poly_inspect(_t%d))); }\n", t, t, t);
+      continue;
+    }
     const char *m = nt_str(nt, argv[a], ak == NK_SymbolNode ? "value" : "unescaped");
     if (!m) continue;
-    int framed = elab_plan_enter(c, call), o = ELAB_UNKNOWN;
-    LoadPoint p = elab_point_of(c, call);
-    if (p.region >= 0 && !elab_in_unplaced_block(c, call)) o = elab_own_method_at(c, ci, m, p);
-    if (framed) elab_plan_leave(c);
-    if (o != ELAB_NO) continue;
-    const char *cn = class_ruby_name(c, ci);
-    char msg[512];
-    snprintf(msg, sizeof msg, "method '%s' not defined in %s", m, cn ? cn : c->classes[ci].name);
-    emit_indent(b, indent);
-    buf_puts(b, "sp_raise_cls(\"NameError\", ");
-    emit_str_literal(b, msg);
-    buf_puts(b, ");\n");
-    return;
+    CplanBodyRemove step;
+    if (cplan_class_remove_step(c, call, ci, m, &step)) emit_remove_step(c, &step, b, indent, 0);
   }
 }
 /* Is call id a remove_method or undef_method the record holds as a version of a body (elab_body_call_version): a
@@ -17573,13 +17600,16 @@ static void emit_class_body_stmts(Compiler *c, int ci, int body, Buf *b, int ind
         emit_stmt_or_defer(c, stmts[k], b, indent);
         continue;
       }
-      /* a remove_method of a name the class has no method of its own of
-         where it runs raises CRuby's NameError there */
-      if (cn && is_remove_method_name(cn) && ci >= 0) emit_remove_missing_raise(c, ci, stmts[k], b, indent);
       /* a remove_method or undef_method the record holds as a version of the body it runs in (a class body in a
          lambda, a block or an exit handler) writes its version's cells where it runs */
       if (body_edit_version(c, stmts[k])) {
         emit_stmt_or_defer(c, stmts[k], b, indent);
+        continue;
+      }
+      /* a remove_method of a name the class has no method of its own of
+         where it runs raises CRuby's NameError there */
+      if (cn && is_remove_method_name(cn) && ci >= 0 && elab_class_remove_builtin(c, stmts[k], ci)) {
+        emit_class_removes(c, ci, stmts[k], b, indent);
         continue;
       }
       /* a String class_eval or module_eval left in the body (one
@@ -18968,13 +18998,13 @@ static int emit_multi_write_stmt_body(Compiler *c, int id, Buf *b, int indent, c
       TyKind gvalt = tmpts ? tmpts[i] : repr_as_ty(c, els[i]);
       if (gv2->type == TY_POLY && gvalt != TY_POLY) emit_boxed_tmp_h(c, gvalt, tmpts_h ? tmpts_h[i] : 0, tmps[i], b);
       /* an oint static takes the element with its nil */
-      else if (gvar_is_oint(c, gv2)) {
+      else if (gh.r.kind == RK_OPT) {
         char ex[32]; snprintf(ex, sizeof ex, "_t%d", tmps[i]);
         masgn_conv_o(c, gv2->type, gvalt, masgn_nil_el(c, els[i]) ? NULL : ex, b);
       }
       else if (ty_is_string(gv2->type)) {
         char ex[32]; snprintf(ex, sizeof ex, "_t%d", tmps[i]);
-        masgn_conv_h(c, id, gv2->type, repr_of_slot(c, gv2).handle, gvalt, tmpts_h ? tmpts_h[i] : 0,
+        masgn_conv_h(c, id, gv2->type, gh.r.handle, gvalt, tmpts_h ? tmpts_h[i] : 0,
                      masgn_nil_el(c, els[i]) ? NULL : ex, b);
       }
       else buf_printf(b, "_t%d", tmps[i]);
@@ -21569,7 +21599,7 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
       return 1;
     }
     /* a global that holds its nil takes the value's oint form */
-    if (isg && gvar_is_oint(c, lv)) {
+    if (isg && h.r.kind == RK_OPT) {
       emit_oint_expr(c, v, lv->type, b);
       buf_puts(b, ";\n");
       return 1;
@@ -21806,7 +21836,7 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
       emit_strbuf_ivar_plus(c, v, gref, b);
       buf_puts(b, ";\n");
     }
-    else if (emit_slot_op_assign(c, gref, lv->type, op, v, gvar_is_oint(c, lv), b)) { }
+    else if (emit_slot_op_assign(c, gref, lv->type, op, v, gh.r.kind == RK_OPT, b)) { }
     else {
       buf_printf(b, "gv_%s %s= ", rn, op ? op : "+");
       emit_coerce_into(c, v, gh.r, CO_HOLD, "the operand of an `op=`", b); buf_puts(b, ";\n");
@@ -21842,7 +21872,7 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
       else buf_puts(b, "!(");
       switch (lv->type) {
       /* an oint global is truthy when not nil; a plain one always */
-      case TY_INT: case TY_FLOAT: buf_printf(b, gvar_is_oint(c, lv) ? "!%s.nil" : "(%s, 1)", gref); break;
+      case TY_INT: case TY_FLOAT: buf_printf(b, gh.r.kind == RK_OPT ? "!%s.nil" : "(%s, 1)", gref); break;
       case TY_POLY:  buf_printf(b, "sp_poly_truthy(%s)", gref); break;
       case TY_CLASS: buf_printf(b, "!sp_class_nil_p(%s)", gref); break;
       default:       buf_puts(b, gref); break;
@@ -21852,8 +21882,8 @@ static int emit_attr_global_const_write_stmt(Compiler *c, int id, Buf *b, int in
       /* a poly slot boxes the value, as the plain write does: `$g ||= nil`
          into a global that also holds a bool assigned the bare C 0 */
       if (lv->type == TY_POLY && repr_of(c, v).kind != RK_BOXED) emit_boxed(c, v, b);
-      else if (gvar_is_oint(c, lv)) emit_oint_expr(c, v, lv->type, b);
-      else { Repr lvr = repr_of_slot(c, lv); emit_coerce_into(c, v, lvr, CO_HOLD, "a global variable's `||=` or `&&=`", b); }
+      else if (gh.r.kind == RK_OPT) emit_oint_expr(c, v, lv->type, b);
+      else { emit_coerce_into(c, v, gh.r, CO_HOLD, "a global variable's `||=` or `&&=`", b); }
       buf_puts(b, "; }\n"); }
     return 1;
   }
@@ -23413,10 +23443,10 @@ void emit_stmt_tail_inner(Compiler *c, int id, Buf *b, int indent) {
     int ores9g = g_result_var ? g_result_oint : g_ret_oint;
     /* an oint static boxes as that oint; against the result's form, as the
        local arm above */
-    if (want_poly9g && oint_kind(gt9) && gvar_is_oint(c, h9.lv)) buf_printf(b, "%s(%s);\n", oint_box(gt9), gref9.p);
-    else if (!want_poly9g && oint_kind(gt9) && gvar_is_oint(c, h9.lv) && !ores9g)
+    if (want_poly9g && oint_kind(gt9) && h9.r.kind == RK_OPT) buf_printf(b, "%s(%s);\n", oint_box(gt9), gref9.p);
+    else if (!want_poly9g && oint_kind(gt9) && h9.r.kind == RK_OPT && !ores9g)
       buf_printf(b, "%s(%s);\n", oint_arg(gt9), gref9.p);
-    else if (!want_poly9g && oint_kind(gt9) && !gvar_is_oint(c, h9.lv) && ores9g)
+    else if (!want_poly9g && oint_kind(gt9) && h9.r.kind != RK_OPT && ores9g)
       buf_printf(b, "%s(%s);\n", oint_of(gt9), gref9.p);
     else emit_tail_slot(c, gt9, h9.r.handle, gref9.p, b, id);
     free(gref9.p);
@@ -25064,7 +25094,7 @@ static int str_mutate_append_bang_arms(Compiler *c, int id, Buf *b, int indent, 
           g_pre = sv_pre;
           if (op.p && op.p[0]) { emit_indent(b, indent + held); buf_drain_to(&op, b); buf_puts(b, "\n"); }
           emit_indent(b, indent + held);
-          emit_str_append_text(b, srefC.p, ab.p ? ab.p : "sp_str_empty");
+          emit_str_append_text(c, arg, b, srefC.p, ab.p ? ab.p : "sp_str_empty");
           buf_puts(b, ";\n");
           free(rt.p); free(ab.p); }
       }
@@ -25134,7 +25164,7 @@ static int str_mutate_append_bang_arms(Compiler *c, int id, Buf *b, int indent, 
           if (op.p && op.p[0]) { emit_indent(b, indent + 1); buf_drain_to(&op, b); buf_puts(b, "\n"); }
           emit_indent(b, indent + 1);
           { char rf[24]; snprintf(rf, sizeof rf, "_t%d", tbC);
-            emit_str_append_text(b, rf, ab.p ? ab.p : "sp_str_empty"); }
+            emit_str_append_text(c, chain[j], b, rf, ab.p ? ab.p : "sp_str_empty"); }
           buf_puts(b, ";\n");
           free(ab.p);
         }

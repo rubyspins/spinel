@@ -683,10 +683,9 @@ int is_itself_name(const char *n) {
 int is_each_char_name(const char *n) {
   return sp_streq(n, "each_char");
 }
-int adjacent_run_mode(const char *n) {
-  if (!n) return 0;
-  if (sp_streq(n, "chunk_while")) return 1;
-  return sp_streq(n, "slice_when") ? 2 : 0;
+int is_run_grouping(const char *n) {
+  return n && (sp_streq(n, "chunk_while") || sp_streq(n, "slice_when") || sp_streq(n, "slice_before") ||
+         sp_streq(n, "slice_after") || sp_streq(n, "chunk"));
 }
 
 int is_tap_alias(const char *n) {
@@ -2181,6 +2180,16 @@ int is_loaded_features_global(const char *n) {
 }
 int is_load_path_global(const char *n) {
   return n && (sp_streq(n, "$:") || sp_streq(n, "$LOAD_PATH") || sp_streq(n, "$-I"));
+}
+int gvar_name_runtime_owned(const char *n) {
+  if (!n) return 0;
+  /* (the run time's globals are defined from the start: $_, $~, $0, $-w,
+     $stdout, $LOAD_PATH, $VERBOSE, $FILENAME and their kin) */
+  return !n[0] || (!n[1] && !isalpha((unsigned char)n[0])) || n[0] == '-' ||
+         is_runtime_gvar_name(n);
+}
+int gvar_runtime_owned(const char *gn) {
+  return gn && gn[0] == '$' && gvar_name_runtime_owned(gn + 1);
 }
 
 int is_immediate_class_name(const char *n) {
@@ -4906,6 +4915,16 @@ static const LowerRow lower_rows[] = {
     "__enumw_sum0", "builtins/enumerator" },
   { LR_ENUM_WALK, "sum", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
     "__enumw_sum1", "builtins/enumerator" },
+  /* a Proc or a Method for the pattern of a query is called with each
+     element (Proc#===, Method#===) */
+  { LR_QUANT_CALLABLE, "any?", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, 0,
+    "__quantc_any", "builtins/enumerator" },
+  { LR_QUANT_CALLABLE, "all?", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, 0,
+    "__quantc_all", "builtins/enumerator" },
+  { LR_QUANT_CALLABLE, "none?", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, 0,
+    "__quantc_none", "builtins/enumerator" },
+  { LR_QUANT_CALLABLE, "one?", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_PLAIN_ARGS, 0, 0, 0,
+    "__quantc_one", "builtins/enumerator" },
   /* `arr.map.with_index { }` is map's: only an Enumerator that walks its
      source (each, cycle, a generator) is a plain walk with a counter */
   { LR_ENUM_WALK, "with_index", LR_RECV_SOME, NULL, NULL, lr_walk_sources, 0, 1, LR_BLOCK_LITERAL | LR_BREAKS,
@@ -5081,6 +5100,11 @@ static const BuiltinClass *builtin_class_by_id(int id) {
   }
   if (!bc_id_tbl || id < bc_id_min || id > bc_id_max) return NULL;
   return bc_id_tbl[id - bc_id_min];
+}
+/* See builtin_names.h. */
+int builtin_class_id_lowest(void) {
+  (void)builtin_class_by_id(-1);
+  return bc_id_min < 0 ? bc_id_min : 0;
 }
 int builtin_singleton_at_boot(int slot) {
   const BuiltinClass *r = builtin_class_at(slot);

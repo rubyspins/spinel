@@ -2184,7 +2184,7 @@ static sp_Time sp_timev_in_zone_v(sp_Time t, sp_RbVal z, int nil_local) {
   int isu = 0;
   int64_t off = sp_time_zone_val_off(z, &isu);
   if (isu) { t.is_utc = 1; t.utc_off = 0; }
-  else { t.is_utc = 2; t.utc_off = (int32_t)off; }
+  else { t.is_utc = 2; t.utc_off = (int32_t)off; t.lzn = NULL; }
   return t;
 }
 static sp_Time *sp_time_in_zone_v(const sp_Time *t, sp_RbVal z, int nil_local) SP_UNUSED;
@@ -5538,7 +5538,12 @@ SP_COLD static const char *sp_nomethod_msg(const char *m, sp_RbVal v) {
 SP_COLD static const char *sp_nomethod_class_msg(const char *m, sp_RbVal v) {
   /* (NameError#receiver is that class; a class value's is its singleton class, not staged) */
   if (v.tag != SP_TAG_CLASS) sp_exc_stage_recv(sp_box_class(sp_poly_class_val(v)));
-  return sp_sprintf("undefined method '%s' for class '%s'", m, sp_poly_class_name(v));
+  /* (a class value's own class is its singleton class, #<Class:Foo>; a
+     module value's CRuby names Module) */
+  const char *cn = sp_poly_class_name(v);
+  if (v.tag == SP_TAG_CLASS && cn && strcmp(cn, "Class") == 0)
+    return sp_sprintf("undefined method '%s' for class '#<Class:%s>'", m, sp_class_val_display(v));
+  return sp_sprintf("undefined method '%s' for class '%s'", m, cn);
 }
 /* The NoMethodError of a call on nil, as sp_raise_nomethod(sp_nomethod_msg(m,
    nil)) raises it (the receiver staged, a Kernel private name spelled as
@@ -9921,9 +9926,9 @@ sp_RbVal sp_poly_get_str(sp_RbVal v, const char *key);
    Written against the generic pair reader so one function covers every source
    kind: sp_poly_each_elem renders a Hash entry as a boxed [k, v] pair for all
    of them. */
-static sp_StrPolyHash *sp_StrPolyHash_from_poly(sp_RbVal src);
-static sp_SymPolyHash *sp_SymPolyHash_from_poly(sp_RbVal src);
-static sp_PolyPolyHash *sp_PolyPolyHash_from_poly(sp_RbVal src);
+sp_StrPolyHash *sp_StrPolyHash_from_poly(sp_RbVal src);
+sp_SymPolyHash *sp_SymPolyHash_from_poly(sp_RbVal src);
+sp_PolyPolyHash *sp_PolyPolyHash_from_poly(sp_RbVal src);
 /* A poly `each` receiver that is no collection has no `each` at all, which is
    CRuby's NoMethodError. Iterating it zero times instead answered the receiver
    silently, and the chain carried on: `5.each { }.size` printed 8, Integer#size
@@ -10106,98 +10111,8 @@ static sp_File *sp_poly_warn_fp(sp_RbVal io) {
   return NULL;
 }
 
-/* A copy of a Hash in another variant (the three below) keeps the source's
-   default. The default value is copied as it is. A default block was compiled
-   for the source's own struct, so the copy keeps the source and, for a key it
-   lacks, runs the block there and takes the entry the block wrote: a
-   `Hash.new { |h, k| h[k] = [] }` built as one variant and held in a slot of
-   another answers a new key with an array -- the same array on every later
-   read -- where the entry-by-entry copy answered nil. */
-typedef struct sp_hash_conv_ctx { sp_RbVal source; } sp_hash_conv_ctx;
-void sp_hash_conv_ctx_scan(void *p);
 sp_RbVal sp_poly_index_poly(sp_RbVal recv, sp_RbVal idx);
 sp_bool sp_poly_has_key(sp_RbVal recv, sp_RbVal key);
-/* the source's default for `key`, run on the source; *has says whether the
-   block left the key in the source, and *stored is then that entry */
-static sp_RbVal sp_hash_conv_miss(void *self, sp_RbVal key, sp_RbVal *stored, int *has) {
-  sp_RbVal source = ((sp_hash_conv_ctx *)self)->source;
-  SP_GC_ROOT_RBVAL(source); SP_GC_ROOT_RBVAL(key);
-  sp_RbVal v = sp_poly_hash_foreign_miss(source, key);
-  SP_GC_ROOT_RBVAL(v);
-  *has = sp_poly_has_key(source, key);
-  *stored = *has ? sp_poly_index_poly(source, key) : sp_box_nil();
-  return v;
-}
-static sp_RbVal sp_StrPolyHash_conv_dproc(sp_StrPolyHash *h, const char *k, void *self) {
-  SP_GC_ROOT(h);
-  sp_RbVal stored; int has;
-  sp_RbVal v = sp_hash_conv_miss(self, sp_box_str_new(k), &stored, &has);
-  if (has) sp_StrPolyHash_set(h, k, stored);
-  return v;
-}
-static sp_RbVal sp_SymPolyHash_conv_dproc(sp_SymPolyHash *h, sp_sym k, void *self) {
-  SP_GC_ROOT(h);
-  sp_RbVal stored; int has;
-  sp_RbVal v = sp_hash_conv_miss(self, sp_box_sym(k), &stored, &has);
-  if (has) sp_SymPolyHash_set(h, k, stored);
-  return v;
-}
-static sp_RbVal sp_PolyPolyHash_conv_dproc(sp_PolyPolyHash *h, sp_RbVal k, void *self) {
-  SP_GC_ROOT(h);
-  sp_RbVal stored; int has;
-  sp_RbVal v = sp_hash_conv_miss(self, k, &stored, &has);
-  if (has) sp_PolyPolyHash_set(h, k, stored);
-  return v;
-}
-/* the copy `h` of `src` takes src's default: a block through `bridge`, else the value */
-#define SP_HASH_CONV_KEEP_DEFAULT(h, src, bridge) do { \
-    int has_proc_; sp_RbVal d_ = sp_marv_hash_default((src), &has_proc_); \
-    if (has_proc_) { \
-      sp_hash_conv_ctx *ctx_ = (sp_hash_conv_ctx *)sp_gc_alloc(sizeof(*ctx_), NULL, sp_hash_conv_ctx_scan); \
-      ctx_->source = (src); \
-      sp_gc_wb((void *)(h)); (h)->dproc = (bridge); (h)->dproc_self = ctx_; \
-    } else if (d_.tag != SP_TAG_NIL) { sp_gc_wb((void *)(h)); (h)->default_v = d_; } \
-  } while (0)
-static sp_StrPolyHash *sp_StrPolyHash_from_poly(sp_RbVal src) {
-  SP_GC_ROOT_RBVAL(src);   /* the source hash is a boxed temporary: the sets below allocate, and nothing else holds it */
-  sp_StrPolyHash *h = sp_StrPolyHash_new(); SP_GC_ROOT(h);
-  sp_int n = sp_poly_arr_len_ex(src);
-  for (sp_int i = 0; i < n; i++) {
-    sp_RbVal e = sp_poly_each_elem(src, i);
-    sp_RbVal k = sp_poly_arr_get(e, 0), v = sp_poly_arr_get(e, 1);
-    if (!sp_rbval_is_string(k)) sp_raise_cls("TypeError", sp_sprintf("cannot convert a Hash with a %s key into one Spinel typed with String keys", sp_poly_class_name(k)));
-    sp_StrPolyHash_set(h, sp_rbval_string_bytes(k), v);
-  }
-  SP_HASH_CONV_KEEP_DEFAULT(h, src, sp_StrPolyHash_conv_dproc);
-  if (sp_gc_is_frozen(src.v.p)) sp_gc_freeze(h);   /* a widened copy of a frozen Hash is frozen */
-  return h;
-}
-static sp_SymPolyHash *sp_SymPolyHash_from_poly(sp_RbVal src) {
-  SP_GC_ROOT_RBVAL(src);   /* the source hash is a boxed temporary: the sets below allocate, and nothing else holds it */
-  sp_SymPolyHash *h = sp_SymPolyHash_new(); SP_GC_ROOT(h);
-  sp_int n = sp_poly_arr_len_ex(src);
-  for (sp_int i = 0; i < n; i++) {
-    sp_RbVal e = sp_poly_each_elem(src, i);
-    sp_RbVal k = sp_poly_arr_get(e, 0), v = sp_poly_arr_get(e, 1);
-    if (k.tag != SP_TAG_SYM) sp_raise_cls("TypeError", sp_sprintf("cannot convert a Hash with a %s key into one Spinel typed with Symbol keys", sp_poly_class_name(k)));
-    sp_SymPolyHash_set(h, (sp_sym)k.v.i, v);
-  }
-  SP_HASH_CONV_KEEP_DEFAULT(h, src, sp_SymPolyHash_conv_dproc);
-  if (sp_gc_is_frozen(src.v.p)) sp_gc_freeze(h);   /* a widened copy of a frozen Hash is frozen */
-  return h;
-}
-static sp_PolyPolyHash *sp_PolyPolyHash_from_poly(sp_RbVal src) {
-  SP_GC_ROOT_RBVAL(src);   /* the source hash is a boxed temporary: the sets below allocate, and nothing else holds it */
-  sp_PolyPolyHash *h = sp_PolyPolyHash_new(); SP_GC_ROOT(h);
-  sp_int n = sp_poly_arr_len_ex(src);
-  for (sp_int i = 0; i < n; i++) {
-    sp_RbVal e = sp_poly_each_elem(src, i);
-    sp_PolyPolyHash_set(h, sp_poly_arr_get(e, 0), sp_poly_arr_get(e, 1));
-  }
-  SP_HASH_CONV_KEEP_DEFAULT(h, src, sp_PolyPolyHash_conv_dproc);
-  if (sp_gc_is_frozen(src.v.p)) sp_gc_freeze(h);   /* a widened copy of a frozen Hash is frozen */
-  return h;
-}
 /* A braceless String-keyed hash argument reaching a parameter the analysis
    typed as a concrete Hash[String, Integer] / Hash[String, String]: the
    dispatch collects such a hash as a PolyPolyHash, so it is rebuilt here.
@@ -14435,6 +14350,22 @@ sp_File *sp_io_for_fd(sp_int fd, const char *mode, sp_bool autoclose);
 sp_Addrinfo *sp_addrinfo_new(const char *ip, sp_int port, sp_int stype, sp_int is_unix);
 /* Addrinfo.tcp / .udp / .ip: a host name resolved (lib/sp_io.c) */
 sp_Addrinfo *sp_addrinfo_resolve(const char *host, sp_int port, sp_int stype);
+/* Addrinfo#ipv4_loopback? and the other address classes, by index (lib/sp_io.c) */
+sp_bool sp_addrinfo_is(sp_Addrinfo *a, int which);
+/* Addrinfo#family_addrinfo and Addrinfo.getaddrinfo (lib/sp_io.c) */
+sp_Addrinfo *sp_addrinfo_family(sp_Addrinfo *a, sp_RbVal x, sp_RbVal y, int argc);
+sp_PolyArray *sp_addrinfo_getaddrinfo(const char *host, sp_int port, sp_RbVal family, sp_RbVal stype, sp_RbVal proto,
+                                      sp_RbVal flags);
+/* Socket.const_defined?(name, inherit) of a run-time name (lib/sp_io.c) */
+sp_bool sp_sock_const_defined_val(sp_RbVal name);
+/* Socket.getservbyname / Socket.gethostbyname (lib/sp_io.c) */
+sp_int sp_sock_getservbyname(const char *service, const char *proto);
+sp_PolyArray *sp_sock_gethostbyname(const char *host);
+/* a port given as an Integer, a numeric String or a service name (lib/sp_io.c) */
+sp_int sp_sock_port_arg(sp_RbVal v);
+sp_int sp_sock_port_arg_st(sp_RbVal v, sp_int socktype);
+/* Addrinfo.new(sockaddr, family, socktype, protocol) (lib/sp_io.c) */
+sp_Addrinfo *sp_addrinfo_from(sp_RbVal sa, sp_RbVal family, sp_RbVal stype, sp_RbVal proto);
 const char *sp_addrinfo_inspect(sp_Addrinfo *a);
 sp_SockOpt *sp_sockopt_new(sp_int family, sp_int level, sp_int optname, sp_int value);
 const char *sp_sockopt_inspect(sp_SockOpt *o);
@@ -15674,7 +15605,12 @@ sp_bool sp_range_cover_val(sp_Range *r, sp_RbVal x);
    dispatches through the generated class machinery (installed as a hook by
    sp_tu_init when the program carries it); Regexp matches a String; a Range
    covers numerics; everything else is value equality. */
+static sp_RbVal sp_poly_case_eq_callable(sp_RbVal pat, sp_RbVal e);   /* defined below */
 static sp_bool sp_poly_case_eq(sp_RbVal pat, sp_RbVal e) {
+  /* a Proc, a Method or a curried Proc is called with the value */
+  if (pat.tag == SP_TAG_OBJ && pat.v.p &&
+      (pat.cls_id == SP_BUILTIN_PROC || pat.cls_id == SP_BUILTIN_METHOD || pat.cls_id == SP_BUILTIN_CURRY))
+    return sp_poly_truthy(sp_poly_case_eq_callable(pat, e));
   if (pat.tag == SP_TAG_OBJ && pat.cls_id == SP_BUILTIN_TIME_RANGE && pat.v.p) return sp_trange_cover_poly((sp_TimeRange *)pat.v.p, e);
   if (pat.tag == SP_TAG_OBJ && pat.cls_id == SP_BUILTIN_OBJ_RANGE && pat.v.p) return !(e.tag == SP_TAG_OBJ && e.cls_id == SP_BUILTIN_OBJ_RANGE) && sp_orange_cover((sp_ObjRange *)pat.v.p, e);
   if (pat.tag == SP_TAG_CLASS) {
@@ -15724,6 +15660,10 @@ static sp_bool sp_poly_case_eq(sp_RbVal pat, sp_RbVal e) {
 static sp_RbVal sp_poly_case_eq_val(sp_RbVal pat, sp_RbVal e) {
   sp_RbVal r;
   if (pat.tag == SP_TAG_CLASS && sp_cmeth_eqq_hook && sp_cmeth_eqq_hook(e, sp_unbox_class(pat), &r)) return r;
+  /* (and a Proc's or a Method's what the call answers) */
+  if (pat.tag == SP_TAG_OBJ && pat.v.p &&
+      (pat.cls_id == SP_BUILTIN_PROC || pat.cls_id == SP_BUILTIN_METHOD || pat.cls_id == SP_BUILTIN_CURRY))
+    return sp_poly_case_eq_callable(pat, e);
   return sp_box_bool(sp_poly_case_eq(pat, e));
 }
 /* `pat === e` where CRuby's Regexp#=== sets $~: a `when` arm, an explicit
@@ -16550,6 +16490,7 @@ sp_RbVal sp_Fiber_blocking_proc(sp_Proc *blk);
 /* Thread.handle_interrupt(mask) { } and Thread.pending_interrupt?(err)
    (lib/sp_poly_cold.c): the mask holds the running thread's #raise and #kill
    while the block runs, with the frame above */
+sp_RbVal sp_Thread_handle_interrupt(sp_RbVal mask, sp_RbVal (*body)(void *), void *ctx);
 sp_RbVal sp_Thread_handle_interrupt_proc(sp_RbVal mask, sp_Proc *blk);
 sp_bool sp_Thread_pending_interrupt_p(int has_err, sp_RbVal err);
 /* ---- Signal.trap proc call ----
@@ -16800,7 +16741,7 @@ static sp_RbVal sp_penum_call2(sp_Proc *blk, sp_RbVal v, sp_RbVal w) {
   return _sp_proc_poly_ret;
 }
 
-SP_COLD sp_Enumerator *sp_adjacent_enumerator(sp_RbVal source, sp_Proc *predicate, sp_bool split_on_true);
+SP_COLD sp_Enumerator *sp_adjacent_enumerator(sp_RbVal source, sp_Proc *predicate, const char *meth);
 static sp_RbVal sp_penum_call1(sp_Proc *blk, sp_RbVal v);
 /* any?, all? and none? test what the block answers, or, given no block
    (a send handing on a method's `&b` that holds nil), the item itself */
@@ -16962,80 +16903,8 @@ static sp_RbVal sp_poly_enum_proc(sp_RbVal recv, int op, sp_Proc *blk) {
    it there) and its unboxed projection fills the sp_int slot (a concrete-typed
    parameter reads that -- a pointer for a heap value, the int otherwise). The
    proc publishes its result through _sp_proc_poly_ret. #2691 */
-/* ---- Signal (#2735-#2738, #2749, #2750) --------------------------------
-   The name<->number table mirrors CRuby's Signal.list (canonical name first
-   where numbers alias, so signame answers CHLD/ABRT). Trap state lives in
-   per-signal slots; a proc handler installs a real C handler that invokes the
-   stored proc with the signal number. The EXIT pseudo-signal (0) registers an
-   atexit dispatcher so the handler runs on normal termination too. */
-/* Marker-framed names: they land in sp_StrIntHash keys (Signal.list) and
-   boxed-string slots (Signal.signame, the trap return), whose runtimes read
-   the [-1] marker byte -- a bare literal is an out-of-bounds read. */
-#define SP_SIGN(n) (&("\xff" n)[1])
-static const struct { const char *name; int no; } sp_sig_table[] = {
-  {SP_SIGN("EXIT"), 0}, {SP_SIGN("HUP"), SIGHUP}, {SP_SIGN("INT"), SIGINT}, {SP_SIGN("QUIT"), SIGQUIT},
-  {SP_SIGN("ILL"), SIGILL}, {SP_SIGN("TRAP"), SIGTRAP}, {SP_SIGN("ABRT"), SIGABRT}, {SP_SIGN("IOT"), SIGABRT},
-#ifdef SIGEMT
-  {SP_SIGN("EMT"), SIGEMT},
-#endif
-  {SP_SIGN("BUS"), SIGBUS}, {SP_SIGN("FPE"), SIGFPE}, {SP_SIGN("KILL"), SIGKILL}, {SP_SIGN("USR1"), SIGUSR1},
-  {SP_SIGN("SEGV"), SIGSEGV}, {SP_SIGN("USR2"), SIGUSR2}, {SP_SIGN("PIPE"), SIGPIPE}, {SP_SIGN("ALRM"), SIGALRM},
-  {SP_SIGN("TERM"), SIGTERM}, {SP_SIGN("CHLD"), SIGCHLD}, {SP_SIGN("CLD"), SIGCHLD}, {SP_SIGN("CONT"), SIGCONT},
-  {SP_SIGN("STOP"), SIGSTOP}, {SP_SIGN("TSTP"), SIGTSTP}, {SP_SIGN("TTIN"), SIGTTIN}, {SP_SIGN("TTOU"), SIGTTOU},
-  {SP_SIGN("URG"), SIGURG}, {SP_SIGN("XCPU"), SIGXCPU}, {SP_SIGN("XFSZ"), SIGXFSZ}, {SP_SIGN("VTALRM"), SIGVTALRM},
-  {SP_SIGN("PROF"), SIGPROF}, {SP_SIGN("WINCH"), SIGWINCH}, {SP_SIGN("IO"), SIGIO}, {SP_SIGN("SYS"), SIGSYS},
-#ifdef SIGPWR
-  {SP_SIGN("PWR"), SIGPWR},
-#endif
-#ifdef SIGSTKFLT
-  {SP_SIGN("STKFLT"), SIGSTKFLT},
-#endif
-#ifdef SIGPOLL
-  {SP_SIGN("POLL"), SIGPOLL},
-#endif
-#ifdef SIGINFO
-  {SP_SIGN("INFO"), SIGINFO},   /* BSD and macOS: the status request of the terminal (Ctrl-T) */
-#endif
-  {NULL, 0}
-};
-static sp_StrIntHash *sp_signal_list(void) {
-  sp_StrIntHash *h = sp_StrIntHash_new();
-  SP_GC_ROOT(h);
-  for (int i = 0; sp_sig_table[i].name; i++)
-    sp_StrIntHash_set(h, sp_sig_table[i].name, (sp_int)sp_sig_table[i].no);
-  return h;
-}
-#ifdef SPINEL_EXT_HOST
-const char *sp_signal_signame(sp_int no);
-#else
-const char *sp_signal_signame(sp_int no) {
-  for (int i = 0; sp_sig_table[i].name; i++)
-    if (sp_sig_table[i].no == (int)no) return sp_sig_table[i].name;
-  return NULL;   /* nil for an unknown number, as in CRuby 3.4+ */
-}
-#endif
-/* Resolve a signal designator (String/Symbol name with optional SIG prefix,
-   or Integer) to its number; CRuby's errors for the invalid forms. */
-#ifdef SPINEL_EXT_HOST
-SP_COLD int sp_signal_resolve(sp_RbVal sig);
-#else
-SP_COLD int sp_signal_resolve(sp_RbVal sig) {
-  const char *nm = NULL;
-  if (sp_rbval_is_string(sig)) nm = sp_rbval_string_bytes(sig);
-  else if (sig.tag == SP_TAG_SYM) nm = sp_sym_to_s((sp_sym)sig.v.i);
-  else if (sig.tag == SP_TAG_INT) {
-    if (sp_signal_signame(sig.v.i)) return (int)sig.v.i;
-    sp_raise_cls("ArgumentError",
-                 sp_sprintf("invalid signal number (%lld)", (long long)sig.v.i));
-  }
-  if (!nm)
-    sp_raise_cls("ArgumentError", "bad signal type");
-  if (strncmp(nm, "SIG", 3) == 0) nm += 3;
-  for (int i = 0; sp_sig_table[i].name; i++)
-    if (strcmp(sp_sig_table[i].name, nm) == 0) return sp_sig_table[i].no;
-  sp_raise_cls("ArgumentError", sp_sprintf("unsupported signal 'SIG%s'", nm));
-}
-#endif
+/* ---- Signal (#2735-#2738, #2749, #2750) ---- */
+sp_StrIntHash *sp_signal_list(void);
 void sp_sig_c_handler(int no);
 /* a delivered trap waits for one of these (lib/sp_cold.c): the compiler's safe
    points poll the flag in a program that traps */
@@ -17318,6 +17187,14 @@ static sp_RbVal sp_poly_callable_call_kw(sp_RbVal v, sp_int n, const sp_int *arg
 }
 static sp_RbVal sp_poly_callable_call(sp_RbVal v, sp_int n, const sp_int *args) {
   return sp_poly_callable_call_kw(v, n, args, 0);
+}
+/* Proc#===, Method#=== of boxed values: the call with the one argument */
+static sp_RbVal sp_poly_case_eq_callable(sp_RbVal pat, sp_RbVal e) {
+  sp_int a[16] = {0};
+  a[0] = (e.tag == SP_TAG_OBJ) ? (sp_int)(uintptr_t)e.v.p : sp_poly_slot_arg(e);
+  _sp_proc_poly_args[0] = e;
+  _sp_proc_poly_ret = sp_box_nil();
+  return sp_poly_callable_call(pat, 1, a);
 }
 
 /* Enter a bound Method's trampoline with the call's keyword flag (kwpos,

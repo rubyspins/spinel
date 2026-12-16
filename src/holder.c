@@ -2,6 +2,7 @@
 
 #include <string.h>
 #include "holder.h"
+#include "builtin_names.h"
 #include "codegen_internal.h"
 #include "analyze_internal.h"
 
@@ -133,6 +134,8 @@ int holder_gvar(const Compiler *c, const char *name, HolderRef *out) {
   out->node = -1;
   out->name = name;
   out->lv = lv;
+  out->runtime_owned = (unsigned char)(gvar_name_runtime_owned(name) ||
+                                       (lv && gvar_name_runtime_owned(lv->name)));
   out->r = repr_of_holder(c, out);
   return lv != NULL;
 }
@@ -297,6 +300,7 @@ static int holder_of_node_impl(const Compiler *c, int node, int body, int bare, 
   }
   case HK_GVAR: {
     const char *rn = nm[0] == '$' ? comp_resolve_gvar(mc, nm + 1) : NULL;
+    out->runtime_owned = (unsigned char)(gvar_runtime_owned(nm) || gvar_name_runtime_owned(rn));
     out->lv = rn ? comp_gvar(mc, rn) : NULL;
     if (!out->lv) return 0;
     break;
@@ -342,8 +346,18 @@ static int holder_of_node_impl(const Compiler *c, int node, int body, int bare, 
 Repr repr_of_holder(const Compiler *c, const HolderRef *h) {
   Repr r;
   switch (h->kind) {
-  case HK_LOCAL: case HK_GVAR: case HK_CONST:
+  case HK_LOCAL: case HK_CONST:
     if (h->lv) return repr_of_slot(c, h->lv);
+    break;
+  case HK_GVAR:
+    if (h->lv) {
+      r = repr_of_slot(c, h->lv);
+      if (gvar_is_oint((Compiler *)c, h->lv)) {
+        r.kind = RK_OPT;
+        r.may_nil = 1;
+      }
+      return r;
+    }
     break;
   case HK_IVAR:
     if (h->idx >= 0) return repr_of_ivar(c, h->cid, h->idx);

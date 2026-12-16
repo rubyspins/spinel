@@ -16,3 +16,4 @@ tuple = Tuple.new
 p tuple.to_h { |key, value| { key => value } }
 p tuple.to_hash { |key, value| [key, value] }
 p tuple.method
+p tuple.send(:to_h) { |key, value| [value, key] }

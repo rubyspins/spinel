@@ -1173,7 +1173,7 @@ decisions-test: $(SPINEL) $(SPINEL_TIMEOUT)
 	grep -q "#$${n}a$$" "$$tmp/long.keys" && grep -q "#$${n}b$$" "$$tmp/long.keys" || \
 	  { echo "decisions-test: FAIL (two methods whose names differ after 700 characters do not each have a key)"; ok=0; }; \
 	for f in $(DECISION_TESTS); do \
-	  t=$$tmp/$$(basename $$f .rb); \
+	  t=$${f##*/}; t=$$tmp/$${t%.rb}; \
 	  $(SPINEL) $$f -c -o "$$t.c" >/dev/null 2>&1 && cp "$$t.c" "$$t.plain" && \
 	  $(SPINEL) --decisions-log="$$t.log" $$f -c -o "$$t.c" >/dev/null 2>&1 && cp "$$t.c" "$$t.logged" && \
 	  $(SPINEL) --decisions="$$t.log" --decisions-log="$$t.log2" $$f -c -o "$$t.c" >/dev/null 2>&1 || \
@@ -1200,7 +1200,7 @@ decisions-test: $(SPINEL) $(SPINEL_TIMEOUT)
 	    { echo "decisions-test: FAIL ($$k is not lowercase words joined by hyphens: a log that opens with it would not be replaced)"; ok=0; }; \
 	  hit=0; \
 	  for f in $(DECISION_TESTS); do \
-	    t=$$tmp/$$(basename $$f .rb); \
+	    t=$${f##*/}; t=$$tmp/$${t%.rb}; \
 	    grep -q "^$$k@" "$$t.log" || continue; \
 	    grep -v "^$$k@" "$$t.log" > "$$t.allow"; \
 	    $(SPINEL) --decisions="$$t.allow" $$f -c -o "$$t.c" >/dev/null 2>&1 && ! cmp -s "$$t.plain" "$$t.c" && hit=1; \
@@ -2087,6 +2087,15 @@ threaded-render-test: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SPINEL_TIMEOUT)
 	rm -rf "$$tmp"; \
 	if [ $$ok -eq 1 ]; then echo "threaded-render-test: pass"; else exit 1; fi
 
+# Skip cat only for empty logs. A missing or unreadable log must fail the test.
+FINISH_TEST_RESULT = if [ ! -f "$$tmp/log" ] || [ -s "$$tmp/log" ]; then cat "$$tmp/log" || ok=0; fi; \
+                     rm -rf "$$tmp"; echo $$ok > "$@"
+
+# Count first records to catch empty files, ignoring trailing newlines as before.
+CHECK_TEST_RESULTS = awk 'FNR == 1 && /^1$$/ { passed++; next } \
+                           length { bad = 1 } \
+                           END { if (bad || passed != ARGC - 1) exit 1 }'
+
 # These gate drivers and sub-makes never schedule gc-minor-test themselves.
 # Leave discovery to test-run. Any unlisted goal keeps the full graph.
 ifeq ($(filter-out gate-legs test test-corpus clean-test-results test-pch \
@@ -2108,16 +2117,16 @@ GC_MINOR_RESULTS := $(patsubst test/%.rb,build/gc-minor-results/%.res,$(GC_MINOR
                     build/gc-minor-results/never_young_store.chk \
                     build/gc-minor-results/store_value_after_collect.chk
 gc-minor-test: $(GC_MINOR_RESULTS)
-	@ok=1; for r in $(GC_MINOR_RESULTS); do [ "$$(cat $$r)" = 1 ] || ok=0; done; \
-	if [ $$ok -eq 1 ]; then echo "gc-minor-test: pass"; else exit 1; fi
+	@$(CHECK_TEST_RESULTS) $(GC_MINOR_RESULTS) </dev/null && echo "$@: pass"
 endif
 # One program per job, in its own temp dir; its FAIL lines print in one piece
 # when it is done and its result file records 1 (pass) or 0.
 # The sharing fixtures must exercise their handle and snapshot roots here too.
 build/gc-minor-results/%.res: test/%.rb FORCE | $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SPINEL_TIMEOUT)
-	@mkdir -p $(@D); tmp=$$(mktemp -d /tmp/spinel-gcminor.XXXXXX); ok=1; src=$<; \
+	@[ -d "$(@D)" ] || mkdir -p "$(@D)" || exit 1; \
+	tmp=$$(mktemp -d /tmp/spinel-gcminor.XXXXXX) || exit 1; ok=1; src=$<; \
 	{ \
-	  bn=$$(basename "$$src" .rb); \
+	  bn=$${src##*/}; bn=$${bn%.rb}; \
 	  $(SPINEL) "$$src" -o "$$tmp/$$bn" >"$$tmp/cc.out" 2>&1; rc=$$?; \
 	  if [ $$rc -ne 0 ]; then \
 	    echo "gc-minor-test: FAIL ($$bn: compile, exit $$rc)"; tail -5 "$$tmp/cc.out"; ok=0; \
@@ -2143,7 +2152,7 @@ build/gc-minor-results/%.res: test/%.rb FORCE | $(SPINEL) $(SP_RT_LIB) $(SP_RT_M
 	    diff -u "$$src.expected" "$$tmp/$$bn.stress" | head -10; ok=0; fi; \
 	  fi; \
 	} > "$$tmp/log" 2>&1; \
-	cat "$$tmp/log"; rm -rf "$$tmp"; echo $$ok > $@
+	$(FINISH_TEST_RESULT)
 # A store whose value collects and promotes its holder (#9277): under the
 # generational verifier with minors from the allocation threshold, which is
 # the order that loses the record (stress collects at every allocation and
@@ -2410,15 +2419,15 @@ RBS_SEED_RESULTS := $(patsubst %,build/rbs-seed-results/%.res,$(RBS_SEED_CHECKS)
 rbs-seed-scale-test: rbs-seed-extractor
 	@SPINEL="$(SPINEL)" sh tools/rbs_seed_scale_test.sh
 rbs-seed-test: rbs-seed-scale-test $(RBS_SEED_RESULTS)
-	@ok=1; for r in $(RBS_SEED_RESULTS); do [ "$$(cat $$r)" = 1 ] || ok=0; done; \
-	if [ $$ok -eq 1 ]; then echo "rbs-seed-test: pass"; else exit 1; fi
+	@$(CHECK_TEST_RESULTS) $(RBS_SEED_RESULTS) </dev/null && echo "$@: pass"
 # The extractor must sit beside $(SPINEL) before any check compiles.
 rbs-seed-extractor: $(SPINEL) $(RBS_EXTRACT_BIN)
 	@cp -f $(RBS_EXTRACT_BIN) $(dir $(SPINEL))spinel_rbs_extract
 # One check per job: each runs in its own temp dir, prints its FAIL lines
 # in one piece when done, and records 1 (pass) or 0 in its result file.
 build/rbs-seed-results/%.res: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_TIMEOUT)
-	@mkdir -p $(@D); tmp=$$(mktemp -d /tmp/spinel-rbsseed.XXXXXX); ok=1; \
+	@[ -d "$(@D)" ] || mkdir -p "$(@D)" || exit 1; \
+	tmp=$$(mktemp -d /tmp/spinel-rbsseed.XXXXXX) || exit 1; ok=1; \
 	{ case $* in \
 	renarrow_reset_return_only) \
 	calls=$$($(SPINEL) test/rbs-seed/renarrow_reset_return_only.rb --rbs test/rbs-seed/sig --timing -c --no-line-map -o "$$tmp/rro.c" 2>&1 | sed -n 's/^spinel-timing: pass=infer_param_types ms=[0-9.]* calls=\([0-9]*\).*/\1/p'); \
@@ -3000,9 +3009,10 @@ build/rbs-seed-results/%.res: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_T
 	;; \
 	*) echo "rbs-seed-test: FAIL (no check named $*)"; ok=0 ;; \
 	esac; } > "$$tmp/log" 2>&1; \
-	cat "$$tmp/log"; rm -rf "$$tmp"; echo $$ok > $@
+	$(FINISH_TEST_RESULT)
 build/rbs-seed-results/%.run: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_TIMEOUT)
-	@mkdir -p $(@D); tmp=$$(mktemp -d /tmp/spinel-rbsseed.XXXXXX); ok=1; t=$*; \
+	@[ -d "$(@D)" ] || mkdir -p "$(@D)" || exit 1; \
+	tmp=$$(mktemp -d /tmp/spinel-rbsseed.XXXXXX) || exit 1; ok=1; t=$*; \
 	{ \
 	  $(SPINEL) test/rbs-seed/$$t.rb --rbs test/rbs-seed/sig -c --no-line-map -o "$$tmp/$$t.c" 2>/dev/null; \
 	  if $(CC) -O0 -Ilib $(RBS_SEED_STRICT) "$$tmp/$$t.c" $(SP_RT_LIB) $(LDFLAGS) $(PLATFORM_LIBS) -lm -o "$$tmp/$$t" 2>"$$tmp/$$t.err"; then \
@@ -3010,7 +3020,7 @@ build/rbs-seed-results/%.run: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_T
 	    cmp -s "$$tmp/$$t.out" test/rbs-seed/$$t.expected || { echo "rbs-seed-test: FAIL ($$t output mismatch)"; diff -u test/rbs-seed/$$t.expected "$$tmp/$$t.out" || true; ok=0; }; \
 	  else echo "rbs-seed-test: FAIL ($$t: C did not compile)"; sed -n 1,10p "$$tmp/$$t.err"; ok=0; fi; \
 	} > "$$tmp/log" 2>&1; \
-	cat "$$tmp/log"; rm -rf "$$tmp"; echo $$ok > $@
+	$(FINISH_TEST_RESULT)
 endif
 
 # ---- inline RBS comments (docs/inline-rbs.md) ----
@@ -3061,15 +3071,15 @@ INLINE_RBS_PARITY += mixin_applied
 INLINE_RBS_RESULTS := $(patsubst %,build/inline-rbs-results/%.par,$(INLINE_RBS_PARITY)) \
                       $(patsubst %,build/inline-rbs-results/%.res,$(INLINE_RBS_CHECKS))
 inline-rbs-test: $(INLINE_RBS_RESULTS)
-	@ok=1; for r in $(INLINE_RBS_RESULTS); do [ "$$(cat $$r)" = 1 ] || ok=0; done; \
-	if [ $$ok -eq 1 ]; then echo "inline-rbs-test: pass"; else exit 1; fi
+	@$(CHECK_TEST_RESULTS) $(INLINE_RBS_RESULTS) </dev/null && echo "$@: pass"
 IRB := test/inline-rbs
 # A warning says an annotation was not applied; tools/inline_rbs_ignored.sh
 # proves it, by removing every annotation a compile warned about and getting
 # the same C. Run in the check's own mode and in the corpus's.
 IRB_IGNORED = for fl in "" --int-overflow=promote; do tools/inline_rbs_ignored.sh $(SPINEL) $(IRB)/$(1) $$fl || ok=0; done
 build/inline-rbs-results/%.par: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_TIMEOUT)
-	@mkdir -p $(@D); tmp=$$(mktemp -d /tmp/spinel-inlinerbs.XXXXXX); ok=1; t=$*; \
+	@[ -d "$(@D)" ] || mkdir -p "$(@D)" || exit 1; \
+	tmp=$$(mktemp -d /tmp/spinel-inlinerbs.XXXXXX) || exit 1; ok=1; t=$*; \
 	{ \
 	  $(SPINEL) $(IRB)/$$t.rb -c --no-line-map -o "$$tmp/inline.c" 2>"$$tmp/inline.err" || { echo "inline-rbs-test: FAIL ($$t: the inline compile failed)"; sed -n 1,5p "$$tmp/inline.err"; ok=0; }; \
 	  if [ "$$t" = association ]; then \
@@ -3094,9 +3104,10 @@ build/inline-rbs-results/%.par: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL
 	    [ -s "$$tmp/err" ] && { echo "inline-rbs-test: FAIL ($$t wrote to stderr)"; sed -n 1,3p "$$tmp/err"; ok=0; }; \
 	  else echo "inline-rbs-test: FAIL ($$t: C did not compile)"; sed -n 1,10p "$$tmp/cc.err"; ok=0; fi; \
 	} > "$$tmp/log" 2>&1; \
-	cat "$$tmp/log"; rm -rf "$$tmp"; echo $$ok > $@
+	$(FINISH_TEST_RESULT)
 build/inline-rbs-results/%.res: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL_TIMEOUT)
-	@mkdir -p $(@D); tmp=$$(mktemp -d /tmp/spinel-inlinerbs.XXXXXX); ok=1; \
+	@[ -d "$(@D)" ] || mkdir -p "$(@D)" || exit 1; \
+	tmp=$$(mktemp -d /tmp/spinel-inlinerbs.XXXXXX) || exit 1; ok=1; \
 	{ case $* in \
 	false_positives) \
 	$(SPINEL) $(IRB)/false_positives.rb -c --no-line-map -o "$$tmp/a.c" 2>"$$tmp/a.err"; \
@@ -3491,7 +3502,7 @@ build/inline-rbs-results/%.res: FORCE | rbs-seed-extractor $(SP_RT_LIB) $(SPINEL
 	;; \
 	*) echo "inline-rbs-test: FAIL (no check named $*)"; ok=0 ;; \
 	esac; } > "$$tmp/log" 2>&1; \
-	cat "$$tmp/log"; rm -rf "$$tmp"; echo $$ok > $@
+	$(FINISH_TEST_RESULT)
 endif
 
 # The .ok target is the test's stamp. Order-only $(SPINEL) keeps a
@@ -3680,6 +3691,8 @@ $(TEST_RESULT_DIR):
 # raise leaves the test to fall back to whatever it can open.
 # Most outputs already match byte for byte with no stderr. Normalize CRLF
 # only on the slow path, which also needs the normalized files for diffs.
+# Elapsed seconds only order the next run. On Linux, shells without SECONDS
+# can read the uptime directly. Keep both readings on the same clock.
 define RUN_ONE_TEST
 @ulimit -n 4096 2>/dev/null || true; \
 tmpdir=$$(mktemp -d /tmp/spinel-test.XXXXXX); \
@@ -3698,7 +3711,9 @@ if [ -f "$<.stdin" ]; then stdinf="$<.stdin"; fi; \
 for suffix in diff cached plan err; do \
   if [ -e "$@.$$suffix" ] || [ -L "$@.$$suffix" ]; then rm -f "$@.diff" "$@.cached" "$@.plan" "$@.err"; break; fi; \
 done; \
-if [ -n "$${BASH_VERSION:-}" ] && [ -n "$${SECONDS:-}" ]; then t0=$$SECONDS; else t0=$$(date +%s); fi; \
+if [ -n "$${BASH_VERSION:-}" ] && [ -n "$${SECONDS:-}" ]; then clock=bash; t0=$$SECONDS; \
+elif [ "$(TEST_HOST_OS)" = Linux ] && read -r t0 idle 2>/dev/null < /proc/uptime; then clock=uptime; \
+else clock=date; t0=$$(date +%s); fi; \
 noexp=""; \
 case "$<" in test/*/*) ;; test/*) if [ ! -f "$<.expected" ]; then \
   noexp="$<: no $<.expected"; \
@@ -3809,7 +3824,7 @@ elif [ $$built -eq 0 ]; then \
   fi; \
   if [ $$matched = 1 ]; then \
     echo PASS > "$@"; \
-    if [ -n "$$ckey" ]; then echo PASS | tools/result_cache.sh put "$$ckey"; fi; \
+    if [ -n "$$ckey" ]; then tools/result_cache.sh put-pass "$$ckey"; fi; \
     if [ -t 1 ]; then printf .; fi; \
   else \
     echo FAIL > "$@"; \
@@ -3827,8 +3842,14 @@ else \
 fi; \
 if [ $$own = 1 ]; then tools/result_cache.sh release "$$ckey"; fi; \
 if [ $$hit = 0 ]; then \
-  if [ -n "$${BASH_VERSION:-}" ] && [ -n "$${SECONDS:-}" ]; then t1=$$SECONDS; else t1=$$(date +%s); fi; \
-  { [ -d $(TEST_TIME_DIR) ] || mkdir -p $(TEST_TIME_DIR); } && echo $$((t1 - t0)) > $(TEST_TIME_DIR)/$(notdir $@); \
+  case $$clock in \
+    bash) t1=$$SECONDS;; \
+    uptime) read -r t1 idle 2>/dev/null < /proc/uptime || t1=;; \
+    date) t1=$$(date +%s);; \
+  esac; \
+  if [ -n "$$t0" ] && [ -n "$$t1" ]; then \
+    { [ -d $(TEST_TIME_DIR) ] || mkdir -p $(TEST_TIME_DIR); } && echo $$(($${t1%%.*} - $${t0%%.*})) > $(TEST_TIME_DIR)/$(notdir $@); \
+  fi; \
 fi; \
 rm -f "$$cfile" "$$cfile.o"; \
 rm -rf "$$tmpdir"
@@ -3939,7 +3960,7 @@ bench: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SPINEL_TIMEOUT)
 	@if [ -z "$(TIMEOUT_BIN)" ]; then echo "Note: no 'timeout' command found; running without time limits."; fi
 	@rm -rf build/bench-results; mkdir -p build/bench-results
 	@ls benchmark/*.rb | xargs -P $(BENCH_PJOBS) -n 1 sh -c '\
-	  f="$$1"; bn=$$(basename "$$f" .rb); d=build/bench-results; res="$$d/$$bn.res"; \
+	  f="$$1"; bn=$${f##*/}; bn=$${bn%.rb}; d=build/bench-results; res="$$d/$$bn.res"; \
 	  c="$$d/$$bn.c"; o="$$d/$$bn.o"; bin="$$d/$$bn.bin"; exp="$$d/$$bn.exp"; act="$$d/$$bn.act"; \
 	  mtdef=""; rtlib="$(SP_RT_LIB)"; natobjs="$(BUNDLED_NATIVE_OBJS)"; mtld=""; \
 	  if $(TIMEOUT10) $(SPINEL) "$$f" -c --no-line-map -o "$$c" 2>/dev/null; then \
@@ -3967,7 +3988,7 @@ bench: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SPINEL_TIMEOUT)
 	@pass=0; fail=0; err=0; skip=0; \
 	for r in build/bench-results/*.res; do \
 	  [ -e "$$r" ] || continue; \
-	  bn=$$(basename "$$r" .res); s=$$(head -1 "$$r"); \
+	  bn=$${r##*/}; bn=$${bn%.res}; s=$$(head -1 "$$r"); \
 	  case "$$s" in \
 	    PASS) pass=$$((pass+1));; \
 	    SKIP) echo "SKIP: $$bn (ruby timeout)"; skip=$$((skip+1));; \

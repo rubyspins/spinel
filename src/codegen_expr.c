@@ -796,7 +796,7 @@ static int interp_frozen_id(const InterpPlan *pl) {
 
 /* Only the literal itself can bypass evaluation. A sequence ending in a
    frozen literal must still run the statements preceding it. */
-int emit_frozen_literal_handle(Compiler *c, int v, Buf *b) {
+int frozen_literal_id(Compiler *c, int v) {
   const NodeTable *nt = c->nt;
   v = nt_paren_single(nt, v);
   NodeKind k = nt_kind(nt, v);
@@ -812,7 +812,12 @@ int emit_frozen_literal_handle(Compiler *c, int v, Buf *b) {
     size_t len = !s ? 0 : k == NK_StringNode ? nt_str_len(nt, v, "content") : strlen(s);
     id = fzl_intern_raw(s ? s : "", len);
   }
-  else return 0;
+  else return -1;
+  return id;
+}
+int emit_frozen_literal_handle(Compiler *c, int v, Buf *b) {
+  int id = frozen_literal_id(c, v);
+  if (id < 0) return 0;
   buf_printf(b, "(&_fzl_%s_o.s)", fzl_id_name(id));
   return 1;
 }
@@ -3327,7 +3332,7 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
     }
     else if (emit_array_op_assign_value(c, gref, lv->type, op, v, b)) { }
     else if (emit_poly_op_assign_value(c, gref, lv->type, op, v, b)) { }
-    else if (emit_scalar_op_assign_value(c, gref, lv->type, op, v, gvar_is_oint(c, lv), id, b)) { }
+    else if (emit_scalar_op_assign_value(c, gref, lv->type, op, v, gh.r.kind == RK_OPT, id, b)) { }
     else {
       buf_printf(b, "(gv_%s %s= ", rn, op ? op : "+");
       emit_coerce_slot(c, v, lv, CO_HOLD, "the operand of an `op=`", b); buf_puts(b, ")");
@@ -3380,7 +3385,7 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
     }
     /* the write's value: an oint global's oint where the write can be nil,
        its value otherwise */
-    else buf_printf(b, gvar_is_oint(c, lv) && !repr_opt_producer(c, id) ? "gv_%s.v; })" : "gv_%s; })", rn);
+    else buf_printf(b, gh.r.kind == RK_OPT && !repr_opt_producer(c, id) ? "gv_%s.v; })" : "gv_%s; })", rn);
     return 1;
   }
   if (ty_k == NK_ConstantWriteNode) {
@@ -3425,7 +3430,7 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
     char gref[256]; snprintf(gref, sizeof gref, "gv_%s", rn);
     int is_or = nt_kind(nt, id) == NK_GlobalVariableOrWriteNode;
     char gnt[300];
-    int optional = gvar_is_oint(c, lv);
+    int optional = gh.r.kind == RK_OPT;
     if (optional) snprintf(gnt, sizeof gnt, "%s.nil", gref);
     emit_slot_orw_value(c, gh.r, gref, nt_ref(nt, id, "value"), is_or,
                         optional ? gnt : NULL, -1, -1, NULL, NULL, b);
@@ -3570,7 +3575,7 @@ static int emit_ivar_cvar_gvar_expr(Compiler *c, int id, Buf *b, const NodeTable
       }
       /* an oint global read as a plain scalar is its value */
       int want = g_oint_read; g_oint_read = 0;
-      buf_printf(b, gvar_is_oint(c, gv) && !want ? "gv_%s.v" : "gv_%s", rn);
+      buf_printf(b, gh.r.kind == RK_OPT && !want ? "gv_%s.v" : "gv_%s", rn);
       return 1;
     }
     unsupported(c, id, "global variable read");
@@ -5983,8 +5988,10 @@ static int rescue_mod_expr_diverges(Compiler *c, int id, int e, TyKind rt, Repr 
     e_yields = is_yield_or_blk_param_call(c, one);
     e_nil = nt_kind(nt, one) == NK_NilNode || loop_answers_nil(c, one);   /* a loop runs, then answers nil */
     /* a conditional answering nil (`(x if c)` beside a nil-answering x, a
-       missing else) is one too, as its inference judged it */
-    if (!e_nil && (nt_kind(nt, one) == NK_IfNode || nt_kind(nt, one) == NK_UnlessNode || nt_kind(nt, one) == NK_CaseNode))
+       missing else) is one too, as its inference judged it, and so is a
+       begin with clauses whose body, rescue or else answers nil */
+    if (!e_nil && (nt_kind(nt, one) == NK_IfNode || nt_kind(nt, one) == NK_UnlessNode || nt_kind(nt, one) == NK_CaseNode ||
+                   nt_kind(nt, one) == NK_BeginNode))
       e_nil = rescue_try_answers_nil(c, one);
     e_val = one;
     break;

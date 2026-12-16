@@ -768,6 +768,12 @@ void sp_poly_puts(sp_RbVal v)
         const char *rs = sp_poly_rangesub_display(v, 0);
         if (rs) { sp_puts_line(rs); break; }
       }
+      /* an Array of Integers or Floats where the program reopens a builtin's
+         #to_s: each element through it, as the Array of the poly arm writes
+         them */
+      if (SP_UNLIKELY(sp_builtin_display_fn != NULL) &&
+          (v.cls_id == SP_BUILTIN_INT_ARRAY || v.cls_id == SP_BUILTIN_FLT_ARRAY) && v.v.p)
+        v = sp_box_poly_array(sp_poly_to_poly_array(v));
       switch (v.cls_id) {
         /* an element that is nil (a gap a write past the end left, its nil
            bit) prints puts nil's empty line, as the typed puts does */
@@ -936,6 +942,11 @@ static const char *sp_poly_to_s_impl(sp_RbVal v, size_t *length)
         case SP_BUILTIN_RANDOM: if (v.v.p) return sp_Random_inspect((sp_Random *)v.v.p); return SPL("#<Object>");
         case SP_BUILTIN_ARGF: return SPL("ARGF");
         case SP_BUILTIN_ENV: return SPL("ENV");
+        /* the concurrency handles: Object#to_s, which is their inspect,
+           #<Thread::Queue:0x...>; a boxed one answered "" */
+        case SP_BUILTIN_MUTEX: case SP_BUILTIN_QUEUE: case SP_BUILTIN_CONDVAR:
+          if (v.v.p) return sp_poly_inspect(v);
+          return sp_str_empty;
         default:
           if ((v.cls_id >= 0 || v.cls_id == SP_BUILTIN_OBJECT) && v.v.p) {
             /* a class with a user #to_s renders through the generated
@@ -4420,8 +4431,9 @@ const char *sp_PolyArray_join(sp_PolyArray *a, const char *sep) {
   /* Fast two-pass path when every element is a String handle, Integer, or nil:
      pre-sum exact output bytes and check encoding compatibility incrementally,
      then allocate once and copy/format directly without an intermediate
-     sp_String buffer or per-integer GC strings. */
-  {
+     sp_String buffer or per-integer GC strings. Not where the program
+     reopens a builtin's #to_s, which an element converts through below. */
+  if (!sp_builtin_display_fn) {
     size_t total = 0;
     int st = -1;
     int acc_non_ascii = 0;
@@ -4515,6 +4527,22 @@ const char *sp_PolyArray_join(sp_PolyArray *a, const char *sep) {
       }
     }
     sp_RbVal e = a->data[i];
+    /* an element of a builtin class whose #to_s the program reopens converts
+       through it, as CRuby's join calls the element's to_s (not a String,
+       whose join reads it as it is, nor an Array, which joins its elements) */
+    if (SP_UNLIKELY(sp_builtin_display_fn != NULL) &&
+        !(e.tag == SP_TAG_OBJ && (e.cls_id == SP_BUILTIN_STRBUF || sp_poly_is_array_kind(e.cls_id) ||
+                                  sp_poly_is_user_obj(e))) &&
+        !sp_rbval_is_string(e)) {
+      int found = 0;
+      const char *us = sp_strface_b_box(sp_builtin_display_fn(e, 0, &found));
+      if (found && us) {
+        size_t ul = sp_str_byte_len(us);
+        sp_join_enc_step(&st, &acc_non_ascii, us, ul, sp_str_is_binary(us), sp_str_is_ascii7(us));
+        sp_fd_append_len(s, us, (int64_t)ul);
+        continue;
+      }
+    }
     if (e.tag == SP_TAG_NIL) continue;
     if (e.tag == SP_TAG_INT) {
       char ibuf[24];
@@ -6048,6 +6076,72 @@ SP_NORETURN SP_COLD void sp_raise_poly_msg_h_cz(void *cz, sp_RbVal v, sp_RbVal m
   SP_CAUSE_STAGE(cz); sp_raise_poly_msg_h(v, m);
 }
 
+/* Signal.list and the name/number lookup for SignalException and traps.
+   The first name for a number is its canonical name (CHLD, ABRT).
+   Symbol arguments use this unit's sp_sym_to_s hook. */
+/* Marker-framed names: they land in sp_StrIntHash keys (Signal.list) and
+   boxed-string slots (Signal.signame, the trap return), whose runtimes read
+   the [-1] marker byte -- a bare literal is an out-of-bounds read. */
+#define SP_SIGN(n) (&("\xff" n)[1])
+static const struct { const char *name; int no; } sp_sig_table[] = {
+  {SP_SIGN("EXIT"), 0}, {SP_SIGN("HUP"), SIGHUP}, {SP_SIGN("INT"), SIGINT}, {SP_SIGN("QUIT"), SIGQUIT},
+  {SP_SIGN("ILL"), SIGILL}, {SP_SIGN("TRAP"), SIGTRAP}, {SP_SIGN("ABRT"), SIGABRT}, {SP_SIGN("IOT"), SIGABRT},
+#ifdef SIGEMT
+  {SP_SIGN("EMT"), SIGEMT},
+#endif
+  {SP_SIGN("BUS"), SIGBUS}, {SP_SIGN("FPE"), SIGFPE}, {SP_SIGN("KILL"), SIGKILL}, {SP_SIGN("USR1"), SIGUSR1},
+  {SP_SIGN("SEGV"), SIGSEGV}, {SP_SIGN("USR2"), SIGUSR2}, {SP_SIGN("PIPE"), SIGPIPE}, {SP_SIGN("ALRM"), SIGALRM},
+  {SP_SIGN("TERM"), SIGTERM}, {SP_SIGN("CHLD"), SIGCHLD}, {SP_SIGN("CLD"), SIGCHLD}, {SP_SIGN("CONT"), SIGCONT},
+  {SP_SIGN("STOP"), SIGSTOP}, {SP_SIGN("TSTP"), SIGTSTP}, {SP_SIGN("TTIN"), SIGTTIN}, {SP_SIGN("TTOU"), SIGTTOU},
+  {SP_SIGN("URG"), SIGURG}, {SP_SIGN("XCPU"), SIGXCPU}, {SP_SIGN("XFSZ"), SIGXFSZ}, {SP_SIGN("VTALRM"), SIGVTALRM},
+  {SP_SIGN("PROF"), SIGPROF}, {SP_SIGN("WINCH"), SIGWINCH}, {SP_SIGN("IO"), SIGIO}, {SP_SIGN("SYS"), SIGSYS},
+#ifdef SIGPWR
+  {SP_SIGN("PWR"), SIGPWR},
+#endif
+#ifdef SIGSTKFLT
+  {SP_SIGN("STKFLT"), SIGSTKFLT},
+#endif
+#ifdef SIGPOLL
+  {SP_SIGN("POLL"), SIGPOLL},
+#endif
+#ifdef SIGINFO
+  {SP_SIGN("INFO"), SIGINFO},   /* BSD and macOS: the status request of the terminal (Ctrl-T) */
+#endif
+  {NULL, 0}
+};
+#undef SP_SIGN
+
+sp_StrIntHash *sp_signal_list(void) {
+  sp_StrIntHash *h = sp_StrIntHash_new();
+  SP_GC_ROOT(h);
+  for (int i = 0; sp_sig_table[i].name; i++)
+    sp_StrIntHash_set(h, sp_sig_table[i].name, (sp_int)sp_sig_table[i].no);
+  return h;
+}
+const char *sp_signal_signame(sp_int no) {
+  for (int i = 0; sp_sig_table[i].name; i++)
+    if (sp_sig_table[i].no == (int)no) return sp_sig_table[i].name;
+  return NULL;   /* nil for an unknown number, as in CRuby 3.4+ */
+}
+/* Resolve a signal designator (String/Symbol name with optional SIG prefix,
+   or Integer) to its number; CRuby's errors for the invalid forms. */
+SP_COLD int sp_signal_resolve(sp_RbVal sig) {
+  const char *nm = NULL;
+  if (sp_rbval_is_string(sig)) nm = sp_rbval_string_bytes(sig);
+  else if (sig.tag == SP_TAG_SYM) nm = sp_sym_to_s((sp_sym)sig.v.i);
+  else if (sig.tag == SP_TAG_INT) {
+    if (sp_signal_signame(sig.v.i)) return (int)sig.v.i;
+    sp_raise_cls("ArgumentError",
+                 sp_sprintf("invalid signal number (%lld)", (long long)sig.v.i));
+  }
+  if (!nm)
+    sp_raise_cls("ArgumentError", "bad signal type");
+  if (strncmp(nm, "SIG", 3) == 0) nm += 3;
+  for (int i = 0; sp_sig_table[i].name; i++)
+    if (strcmp(sp_sig_table[i].name, nm) == 0) return sp_sig_table[i].no;
+  sp_raise_cls("ArgumentError", sp_sprintf("unsupported signal 'SIG%s'", nm));
+}
+
 /* count, count(x) and sum on a boxed IO read its lines one at a time, as
    its each_line does, and store only the running result */
 sp_int sp_io_lines_count(sp_File *io, int has_x, sp_RbVal x) {SP_GC_ROOT(io); SP_GC_ROOT_RBVAL(x);
@@ -6258,13 +6352,22 @@ SP_COLD sp_int sp_enum_walk_len(sp_RbVal v) {
   return w->walk_base + w->walk_buf->len;
 }
 
+/* A stored chunk_while, slice_when, slice_before, slice_after or chunk
+   Enumerator over an Array: each step runs the block on the elements it
+   reads then, as CRuby's walk does, and yields a run as soon as it closes.
+   previous is the element before (chunk_while, slice_when) or the run's key
+   (chunk); pending is a run already closed that the next step yields. */
+typedef enum { SP_RUN_CHUNK_WHILE, SP_RUN_SLICE_WHEN, SP_RUN_SLICE_BEFORE, SP_RUN_SLICE_AFTER, SP_RUN_CHUNK } sp_RunKind;
+
 typedef struct {
   sp_EnumDirect direct;
-  sp_RbVal source, previous;
+  sp_RbVal source, previous, pending;
   sp_Proc *predicate;
   sp_PolyArray *group;
   sp_int index;
-  sp_bool split_on_true, done;
+  sp_RunKind kind;
+  sp_sym separator, alone;     /* chunk's :_separator and :_alone */
+  sp_bool has_pending, done;
 } sp_AdjacentRun;
 
 static void sp_adjacent_run_scan(void *p) {
@@ -6272,6 +6375,7 @@ static void sp_adjacent_run_scan(void *p) {
   sp_mark_rbval(run->direct.last);
   sp_mark_rbval(run->source);
   sp_mark_rbval(run->previous);
+  sp_mark_rbval(run->pending);
   sp_gc_mark(run->predicate);
   if (run->group) sp_gc_mark(run->group);
 }
@@ -6284,43 +6388,121 @@ static sp_EnumDirect *sp_adjacent_run_fresh(sp_EnumDirect *direct) {
   run->direct.pull = direct->pull;
   run->source = source->source;
   run->predicate = source->predicate;
-  run->split_on_true = source->split_on_true;
+  run->kind = source->kind;
+  run->separator = source->separator;
+  run->alone = source->alone;
   return &run->direct;
+}
+
+/* chunk's [key, run] pair */
+static sp_RbVal sp_chunk_run_pair(sp_RbVal key, sp_PolyArray *group) {
+  SP_GC_ROOT_RBVAL(key); SP_GC_ROOT(group);
+  sp_PolyArray *pair = sp_PolyArray_new(); SP_GC_ROOT(pair);
+  sp_PolyArray_push(pair, key);
+  sp_PolyArray_push(pair, sp_box_poly_array(group));
+  return sp_box_poly_array(pair);
+}
+
+/* The run the walk has open, answered as the step's value and closed. */
+static sp_RbVal sp_adjacent_run_close(sp_AdjacentRun *run) {
+  sp_PolyArray *closed = run->group; SP_GC_ROOT(closed);
+  run->group = NULL;
+  return run->kind == SP_RUN_CHUNK ? sp_chunk_run_pair(run->previous, closed) : sp_box_poly_array(closed);
+}
+
+static void sp_adjacent_run_open(sp_AdjacentRun *run, sp_RbVal item) {
+  SP_GC_ROOT_RBVAL(item);
+  sp_PolyArray *group = sp_PolyArray_new(); SP_GC_ROOT(group);
+  sp_PolyArray_push(group, item);
+  sp_gc_wb(run); run->group = group;
+}
+
+/* One chunk element: whether it closes the open run into *out. A nil or
+   :_separator key drops the element, :_alone puts it in a run of its own
+   (pending when a run closes before it), as the materialized chunk does. */
+static sp_bool sp_chunk_run_step(sp_AdjacentRun *run, sp_RbVal item, sp_RbVal *out) {
+  SP_GC_ROOT_RBVAL(item);
+  sp_RbVal key = sp_penum_call1(run->predicate, item);
+  SP_GC_ROOT_RBVAL(key);
+  sp_bool dropped = key.tag == SP_TAG_NIL || (key.tag == SP_TAG_SYM && key.v.i == run->separator);
+  sp_bool alone = key.tag == SP_TAG_SYM && key.v.i == run->alone;
+  sp_bool closes = run->group && (dropped || alone || !sp_poly_rb_equal(run->previous, key));
+  if (closes) *out = sp_adjacent_run_close(run);
+  if (dropped) return closes;
+  if (alone) {
+    sp_PolyArray *single = sp_PolyArray_new(); SP_GC_ROOT(single);
+    sp_PolyArray_push(single, item);
+    sp_RbVal pair = sp_chunk_run_pair(key, single);
+    if (!closes) { *out = pair; return TRUE; }
+    sp_gc_wb(run); run->pending = pair; run->has_pending = TRUE;
+    return TRUE;
+  }
+  if (run->group) { sp_PolyArray_push(run->group, item); return FALSE; }
+  sp_gc_wb(run); run->previous = key;
+  sp_adjacent_run_open(run, item);
+  return closes;
+}
+
+/* One element of the other kinds: whether it closes the open run into *out. */
+static sp_bool sp_adjacent_run_step(sp_AdjacentRun *run, sp_RbVal item, sp_RbVal *out) {
+  SP_GC_ROOT_RBVAL(item);
+  switch (run->kind) {
+    case SP_RUN_CHUNK:
+      return sp_chunk_run_step(run, item, out);
+    case SP_RUN_SLICE_BEFORE: {
+      sp_bool split = sp_poly_truthy(sp_penum_call1(run->predicate, item)) && run->group;
+      if (split) *out = sp_adjacent_run_close(run);
+      if (run->group) sp_PolyArray_push(run->group, item);
+      else sp_adjacent_run_open(run, item);
+      return split;
+    }
+    case SP_RUN_SLICE_AFTER:
+      if (run->group) sp_PolyArray_push(run->group, item);
+      else sp_adjacent_run_open(run, item);
+      if (!sp_poly_truthy(sp_penum_call1(run->predicate, item))) return FALSE;
+      *out = sp_adjacent_run_close(run);
+      return TRUE;
+    default: {
+      if (!run->group) {
+        sp_gc_wb(run); run->previous = item;
+        sp_adjacent_run_open(run, item);
+        return FALSE;
+      }
+      sp_bool split = sp_poly_truthy(sp_penum_call2(run->predicate, run->previous, item)) ==
+                      (run->kind == SP_RUN_SLICE_WHEN);
+      sp_gc_wb(run); run->previous = item;
+      if (split) {
+        *out = sp_adjacent_run_close(run);
+        sp_adjacent_run_open(run, item);
+      }
+      else sp_PolyArray_push(run->group, item);
+      return split;
+    }
+  }
 }
 
 static sp_EnumRunStep sp_adjacent_run_pull(sp_EnumDirect *direct, sp_RbVal feed, sp_RbVal *out) {
   (void)feed;
   sp_AdjacentRun *run = (sp_AdjacentRun *)direct;
   SP_GC_ROOT(run);
-  if (run->done || (!run->group && !sp_poly_arr_len_ex(run->source))) {
-    run->done = TRUE;
-    *out = sp_box_nil();
-    return SP_ENUM_RUN_RETURN;
+  if (run->has_pending) {
+    *out = run->pending;
+    run->has_pending = FALSE; run->pending = sp_box_nil();
+    return SP_ENUM_RUN_YIELD;
   }
-  if (!run->group) {
-    sp_PolyArray *group = sp_PolyArray_new(); SP_GC_ROOT(group);
+  /* (the step allocates after it closes a run: the closed run is rooted here) */
+  sp_RbVal closed = sp_box_nil(); SP_GC_ROOT_RBVAL(closed);
+  while (!run->done && run->index < sp_poly_arr_len_ex(run->source)) {
     sp_RbVal item = sp_poly_each_elem(run->source, run->index++);
-    sp_gc_wb(run); run->group = group; run->previous = item;
-    sp_PolyArray_push(group, item);
-  }
-  while (run->index < sp_poly_arr_len_ex(run->source)) {
-    sp_RbVal item = sp_poly_each_elem(run->source, run->index++);
-    SP_GC_ROOT_RBVAL(item);
-    sp_bool split = sp_poly_truthy(sp_penum_call2(run->predicate, run->previous, item)) == run->split_on_true;
-    sp_gc_wb(run); run->previous = item;
-    if (split) {
-      sp_PolyArray *closed = run->group; SP_GC_ROOT(closed);
-      sp_PolyArray *group = sp_PolyArray_new();
-      sp_gc_wb(run); run->group = group;
-      sp_PolyArray_push(group, item);
-      *out = sp_box_poly_array(closed);
-      return SP_ENUM_RUN_YIELD;
-    }
-    sp_PolyArray_push(run->group, item);
+    if (sp_adjacent_run_step(run, item, &closed)) { *out = closed; return SP_ENUM_RUN_YIELD; }
   }
   run->done = TRUE;
-  *out = sp_box_poly_array(run->group);
-  return SP_ENUM_RUN_YIELD;
+  if (run->group) {
+    *out = sp_adjacent_run_close(run);
+    return SP_ENUM_RUN_YIELD;
+  }
+  *out = sp_box_nil();
+  return SP_ENUM_RUN_RETURN;
 }
 
 /* A blockless each_with_object's Enumerator over an Array: each step reads
@@ -6420,13 +6602,16 @@ sp_Enumerator *sp_enum_ewo_live(sp_RbVal src, sp_RbVal memo) {
   return e;
 }
 
-SP_COLD sp_Enumerator *sp_adjacent_enumerator(sp_RbVal source, sp_Proc *predicate, sp_bool split_on_true) {
+SP_COLD sp_Enumerator *sp_adjacent_enumerator(sp_RbVal source, sp_Proc *predicate, const char *meth) {
   SP_GC_ROOT_RBVAL(source); SP_GC_ROOT(predicate);
-  sp_poly_iter_check(source, split_on_true ? "slice_when" : "chunk_while");
+  static const char *const kinds[] = {"chunk_while", "slice_when", "slice_before", "slice_after", "chunk"};
+  sp_RunKind kind = SP_RUN_CHUNK;
+  while (kind > SP_RUN_CHUNK_WHILE && strcmp(kinds[kind], meth) != 0) kind--;
+  sp_poly_iter_check(source, meth);
   sp_AdjacentRun *saved = (sp_AdjacentRun *)sp_gc_alloc(sizeof *saved, NULL, sp_adjacent_run_scan);
   *saved = (sp_AdjacentRun){.direct = {.fresh = sp_adjacent_run_fresh, .pull = sp_adjacent_run_pull},
-                           .source = source, .predicate = predicate,
-                           .split_on_true = split_on_true};
+                           .source = source, .predicate = predicate, .kind = kind,
+                           .separator = sp_sym_intern("_separator"), .alone = sp_sym_intern("_alone")};
   sp_Enumerator *e = sp_Enumerator_new_direct(&saved->direct, sp_box_nil());
   e->has_src = TRUE;
   return sp_enum_as_gen(e);
@@ -6437,6 +6622,7 @@ SP_COLD sp_Enumerator *sp_adjacent_enumerator(sp_RbVal source, sp_Proc *predicat
    sequence; each walk runs on a copy of it with its own cursor. */
 typedef struct {
   sp_EnumDirect direct;
+  sp_Enumerator *seq;          /* the sequence itself, what its each answers */
   sp_RbVal recv, a0, a1;       /* the receiver and the arguments as written */
   sp_RbVal beg, end, step;     /* end is nil for an endless one */
   sp_RbVal cur;                /* a run's next value (not a Float walk's) */
@@ -6492,6 +6678,7 @@ static int sp_aseq_real_p(sp_RbVal v) {
 static void sp_aseq_scan(void *p) {
   sp_ArithSeq *q = (sp_ArithSeq *)p;
   sp_mark_rbval(q->direct.last);
+  if (q->seq) sp_gc_mark(q->seq);
   sp_mark_rbval(q->recv); sp_mark_rbval(q->a0); sp_mark_rbval(q->a1);
   sp_mark_rbval(q->beg); sp_mark_rbval(q->end); sp_mark_rbval(q->step);
   sp_mark_rbval(q->cur);
@@ -6517,20 +6704,23 @@ static sp_EnumRunStep sp_aseq_pull(sp_EnumDirect *direct, sp_RbVal feed, sp_RbVa
     q->started = TRUE;
   }
   if (q->flt) {
-    if (!((sp_float)q->index < q->fn)) return SP_ENUM_RUN_DONE;
+    if (!((sp_float)q->index < q->fn)) goto done;
     *out = sp_box_float(sp_float_step_at(q->fbeg, q->fend, q->fstep, q->index));
     q->index++;
     return SP_ENUM_RUN_YIELD;
   }
   if (q->end.tag != SP_TAG_NIL) {
     int down = sp_aseq_cmp(q->step, sp_box_int(0)) < 0, at = sp_aseq_cmp(q->cur, q->end);
-    if (down ? (q->excl ? at <= 0 : at < 0) : (q->excl ? at >= 0 : at > 0)) return SP_ENUM_RUN_DONE;
+    if (down ? (q->excl ? at <= 0 : at < 0) : (q->excl ? at >= 0 : at > 0)) goto done;
   }
   *out = q->cur;
   sp_RbVal next = sp_aseq_add(q->cur, q->step);
   sp_gc_wb(q);
   q->cur = next;
   return SP_ENUM_RUN_YIELD;
+done:
+  *out = sp_box_obj(q->seq, SP_BUILTIN_ENUMERATOR);
+  return SP_ENUM_RUN_RETURN;
 }
 
 static sp_ArithSeq *sp_aseq_of(sp_Enumerator *e, const char *m) {
@@ -6661,8 +6851,14 @@ sp_Enumerator *sp_aseq_new(sp_RbVal recv, sp_RbVal a0, sp_RbVal a1, int form) {
   e->is_aseq = TRUE;
   e->has_src = TRUE;
   e->meth = (form & SP_ASEQ_PCT) ? SPL("%") : SPL("step");
+  sp_gc_wb(q);
+  q->seq = e;
   return e;
 }
+
+/* what the step call written with a block answers, its receiver: the value
+   of the sequence's with_index and each_with_index (e is a sequence) */
+sp_RbVal sp_aseq_receiver(sp_Enumerator *e) { return ((sp_ArithSeq *)e->gen_cap)->recv; }
 
 int sp_aseq_boxed_step(sp_RbVal recv, sp_RbVal a0, sp_RbVal a1, int form, sp_RbVal *out) {
   int npos = form & SP_ASEQ_NPOS, kw = form & (SP_ASEQ_KW_TO | SP_ASEQ_KW_BY);
@@ -7406,6 +7602,11 @@ const char *sp_poly_join(sp_RbVal a, const char *sep) { a = sp_arr_res(a);
      means Thread#join: run it to completion. Its result (the thread) is almost
      always discarded, so yield the empty string for the const char* surface. */
   if (a.cls_id == SP_BUILTIN_THREAD) { sp_Thread_join((sp_thread *)a.v.p); return sp_str_empty; }
+  /* (an Array of Integers or Floats where the program reopens a builtin's
+     #to_s: the poly arm converts each element through it) */
+  if (SP_UNLIKELY(sp_builtin_display_fn != NULL) &&
+      (a.cls_id == SP_BUILTIN_INT_ARRAY || a.cls_id == SP_BUILTIN_FLT_ARRAY) && a.v.p)
+    return sp_PolyArray_join(sp_poly_to_poly_array(a), sep);
   switch (a.cls_id) {
     case SP_BUILTIN_STR_ARRAY: return sp_StrArray_join((sp_StrArray *)a.v.p, sep);
     case SP_BUILTIN_POLY_ARRAY: return sp_PolyArray_join((sp_PolyArray *)a.v.p, sep);
@@ -11610,11 +11811,16 @@ sp_RbVal sp_Fiber_blocking_proc(sp_Proc *blk) {
 
 /* Thread.handle_interrupt(mask) { }: the mask, a Hash of a class or module
    to :immediate, :on_blocking or :never, holds the #raise and #kill of the
-   running thread it names while the block runs (lib/sp_fiber.c). An
+   running thread by class while the block runs (lib/sp_fiber.c). An
    interrupt it held is raised as the block ends, ahead of any exception the
    block raised, as CRuby checks its pending interrupts there. */
-sp_RbVal sp_Thread_handle_interrupt_proc(sp_RbVal mask, sp_Proc *blk) {
-  SP_GC_ROOT(blk); SP_GC_ROOT_RBVAL(mask);
+static const char *sp_imask_key(sp_RbVal k) {
+  const char *key = sp_fiber_imask_key_fn ? sp_fiber_imask_key_fn(k) : NULL;
+  return key ? key : sp_class_val_name(k);
+}
+
+sp_RbVal sp_Thread_handle_interrupt(sp_RbVal mask, sp_RbVal (*body)(void *), void *ctx) {
+  SP_GC_ROOT_RBVAL(mask);
   if (!(mask.tag == SP_TAG_OBJ && sp_poly_is_hash_kind(mask.cls_id)))
     sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Hash", sp_poly_class_name(mask)));
   sp_PolyArray *pairs = sp_enum_items_from(mask);
@@ -11640,10 +11846,13 @@ sp_RbVal sp_Thread_handle_interrupt_proc(sp_RbVal mask, sp_Proc *blk) {
       free(m.cls); free(m.mode);
       sp_raise_cls("ArgumentError", "unknown mask signature");
     }
-    /* (a key that is no class or module names nothing an interrupt is) */
     if (k.tag != SP_TAG_CLASS) continue;
-    m.cls[m.n] = strdup(sp_class_val_name(k));
-    if (!m.cls[m.n]) continue;
+    m.cls[m.n] = strdup(sp_imask_key(k));
+    if (!m.cls[m.n]) {
+      for (int j = 0; j < m.n; j++) free((void *)m.cls[j]);
+      free(m.cls); free(m.mode);
+      sp_raise_cls("NoMemoryError", "failed to allocate memory");
+    }
     m.mode[m.n++] = (unsigned char)mode;
   }
   sp_RbVal r = sp_box_nil();
@@ -11657,11 +11866,7 @@ sp_RbVal sp_Thread_handle_interrupt_proc(sp_RbVal mask, sp_Proc *blk) {
   if (setjmp(sp_exc_stack[sp_exc_top - 1]) == 0) {
     /* one pending that this mask lets go is raised as the block starts */
     sp_fiber_fire_inject_at_check();
-    sp_int slot = 0;
-    _sp_proc_poly_args[0] = sp_box_nil();
-    _sp_proc_poly_ret = sp_box_nil();
-    sp_proc_call(blk, 1, &slot);
-    r = _sp_proc_poly_ret;
+    r = body(ctx);
     sp_exc_top--;
   }
   else {
@@ -11680,13 +11885,26 @@ sp_RbVal sp_Thread_handle_interrupt_proc(sp_RbVal mask, sp_Proc *blk) {
   return r;
 }
 
+static sp_RbVal sp_thread_interrupt_proc_body(void *ctx) {
+  sp_int slot = 0;
+  _sp_proc_poly_args[0] = sp_box_nil();
+  _sp_proc_poly_ret = sp_box_nil();
+  sp_proc_call((sp_Proc *)ctx, 1, &slot);
+  return _sp_proc_poly_ret;
+}
+
+sp_RbVal sp_Thread_handle_interrupt_proc(sp_RbVal mask, sp_Proc *blk) {
+  SP_GC_ROOT(blk);
+  return sp_Thread_handle_interrupt(mask, sp_thread_interrupt_proc_body, blk);
+}
+
 /* Thread.pending_interrupt?(err = nil): does a #raise or #kill wait for the
    running thread (one that is a kind of err, a class or module)? */
 sp_bool sp_Thread_pending_interrupt_p(int has_err, sp_RbVal err) {
   if (!sp_fiber_pending_interrupt(NULL)) return 0;
   if (!has_err) return 1;
-  if (err.tag != SP_TAG_CLASS) sp_raise_cls("TypeError", "class or module required");
-  return sp_fiber_pending_interrupt(sp_class_val_name(err)) ? 1 : 0;
+  if (err.tag != SP_TAG_CLASS) sp_raise_cls("TypeError", "class or module required for rescue clause");
+  return sp_fiber_pending_interrupt(sp_imask_key(err)) ? 1 : 0;
 }
 
 sp_RbVal sp_builtin_class_aref(int kind, sp_int argc, const sp_RbVal *av)
@@ -12369,6 +12587,10 @@ sp_Rational sp_poly_kernel_rational(sp_RbVal v) {
   /* a boxed Complex is its #to_r, where it read as the integer 0 */
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_COMPLEX && v.v.p)
     return sp_complex_to_r(*(sp_Complex *)v.v.p);
+  /* a boxed Time (a Time subclass's object too) is its #to_r, the exact
+     epoch time, where it read as its whole seconds */
+  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_TIME && v.v.p)
+    return sp_time_to_r_v((sp_Time *)v.v.p);
   /* An sp_Rational is a pair of sp_ints and cannot hold a big one, so a
      Bignum operand read through here was truncated to its low word:
      `Rational([2**70, nil][0], 1)` answered (0/1), where the same call with
@@ -15730,7 +15952,97 @@ void sp_poly_iter_check(sp_RbVal v, const char *m) { v = sp_arr_res(v);
   sp_raise_poly_nomethod(m, v);
 }
 
-void sp_hash_conv_ctx_scan(void *p) { sp_mark_rbval(((sp_hash_conv_ctx *)p)->source); }
+/* A copy of a Hash in another variant (the three below) keeps the source's
+   default. The default value is copied as it is. A default block was compiled
+   for the source's own struct, so the copy keeps the source and, for a key it
+   lacks, runs the block there and takes the entry the block wrote: a
+   `Hash.new { |h, k| h[k] = [] }` built as one variant and held in a slot of
+   another answers a new key with an array -- the same array on every later
+   read -- where the entry-by-entry copy answered nil. */
+typedef struct sp_hash_conv_ctx { sp_RbVal source; } sp_hash_conv_ctx;
+static void sp_hash_conv_ctx_scan(void *p) { sp_mark_rbval(((sp_hash_conv_ctx *)p)->source); }
+/* the source's default for `key`, run on the source; *has says whether the
+   block left the key in the source, and *stored is then that entry */
+static sp_RbVal sp_hash_conv_miss(void *self, sp_RbVal key, sp_RbVal *stored, int *has) {
+  sp_RbVal source = ((sp_hash_conv_ctx *)self)->source;
+  SP_GC_ROOT_RBVAL(source); SP_GC_ROOT_RBVAL(key);
+  sp_RbVal v = sp_poly_hash_foreign_miss(source, key);
+  SP_GC_ROOT_RBVAL(v);
+  *has = sp_poly_has_key(source, key);
+  *stored = *has ? sp_poly_index_poly(source, key) : sp_box_nil();
+  return v;
+}
+static sp_RbVal sp_StrPolyHash_conv_dproc(sp_StrPolyHash *h, const char *k, void *self) {
+  SP_GC_ROOT(h);
+  sp_RbVal stored; int has;
+  sp_RbVal v = sp_hash_conv_miss(self, sp_box_str_new(k), &stored, &has);
+  if (has) sp_StrPolyHash_set(h, k, stored);
+  return v;
+}
+static sp_RbVal sp_SymPolyHash_conv_dproc(sp_SymPolyHash *h, sp_sym k, void *self) {
+  SP_GC_ROOT(h);
+  sp_RbVal stored; int has;
+  sp_RbVal v = sp_hash_conv_miss(self, sp_box_sym(k), &stored, &has);
+  if (has) sp_SymPolyHash_set(h, k, stored);
+  return v;
+}
+static sp_RbVal sp_PolyPolyHash_conv_dproc(sp_PolyPolyHash *h, sp_RbVal k, void *self) {
+  SP_GC_ROOT(h);
+  sp_RbVal stored; int has;
+  sp_RbVal v = sp_hash_conv_miss(self, k, &stored, &has);
+  if (has) sp_PolyPolyHash_set(h, k, stored);
+  return v;
+}
+/* the copy `h` of `src` takes src's default: a block through `bridge`, else the value */
+#define SP_HASH_CONV_KEEP_DEFAULT(h, src, bridge) do { \
+    int has_proc_; sp_RbVal d_ = sp_marv_hash_default((src), &has_proc_); \
+    if (has_proc_) { \
+      sp_hash_conv_ctx *ctx_ = (sp_hash_conv_ctx *)sp_gc_alloc(sizeof(*ctx_), NULL, sp_hash_conv_ctx_scan); \
+      ctx_->source = (src); \
+      sp_gc_wb((void *)(h)); (h)->dproc = (bridge); (h)->dproc_self = ctx_; \
+    } else if (d_.tag != SP_TAG_NIL) { sp_gc_wb((void *)(h)); (h)->default_v = d_; } \
+  } while (0)
+sp_StrPolyHash *sp_StrPolyHash_from_poly(sp_RbVal src) {
+  SP_GC_ROOT_RBVAL(src);   /* the source hash is a boxed temporary: the sets below allocate, and nothing else holds it */
+  sp_StrPolyHash *h = sp_StrPolyHash_new(); SP_GC_ROOT(h);
+  sp_int n = sp_poly_arr_len_ex(src);
+  for (sp_int i = 0; i < n; i++) {
+    sp_RbVal e = sp_poly_each_elem(src, i);
+    sp_RbVal k = sp_poly_arr_get(e, 0), v = sp_poly_arr_get(e, 1);
+    if (!sp_rbval_is_string(k)) sp_raise_cls("TypeError", sp_sprintf("cannot convert a Hash with a %s key into one Spinel typed with String keys", sp_poly_class_name(k)));
+    sp_StrPolyHash_set(h, sp_rbval_string_bytes(k), v);
+  }
+  SP_HASH_CONV_KEEP_DEFAULT(h, src, sp_StrPolyHash_conv_dproc);
+  if (sp_gc_is_frozen(src.v.p)) sp_gc_freeze(h);   /* a widened copy of a frozen Hash is frozen */
+  return h;
+}
+sp_SymPolyHash *sp_SymPolyHash_from_poly(sp_RbVal src) {
+  SP_GC_ROOT_RBVAL(src);   /* the source hash is a boxed temporary: the sets below allocate, and nothing else holds it */
+  sp_SymPolyHash *h = sp_SymPolyHash_new(); SP_GC_ROOT(h);
+  sp_int n = sp_poly_arr_len_ex(src);
+  for (sp_int i = 0; i < n; i++) {
+    sp_RbVal e = sp_poly_each_elem(src, i);
+    sp_RbVal k = sp_poly_arr_get(e, 0), v = sp_poly_arr_get(e, 1);
+    if (k.tag != SP_TAG_SYM) sp_raise_cls("TypeError", sp_sprintf("cannot convert a Hash with a %s key into one Spinel typed with Symbol keys", sp_poly_class_name(k)));
+    sp_SymPolyHash_set(h, (sp_sym)k.v.i, v);
+  }
+  SP_HASH_CONV_KEEP_DEFAULT(h, src, sp_SymPolyHash_conv_dproc);
+  if (sp_gc_is_frozen(src.v.p)) sp_gc_freeze(h);   /* a widened copy of a frozen Hash is frozen */
+  return h;
+}
+sp_PolyPolyHash *sp_PolyPolyHash_from_poly(sp_RbVal src) {
+  SP_GC_ROOT_RBVAL(src);   /* the source hash is a boxed temporary: the sets below allocate, and nothing else holds it */
+  sp_PolyPolyHash *h = sp_PolyPolyHash_new(); SP_GC_ROOT(h);
+  sp_int n = sp_poly_arr_len_ex(src);
+  for (sp_int i = 0; i < n; i++) {
+    sp_RbVal e = sp_poly_each_elem(src, i);
+    sp_PolyPolyHash_set(h, sp_poly_arr_get(e, 0), sp_poly_arr_get(e, 1));
+  }
+  SP_HASH_CONV_KEEP_DEFAULT(h, src, sp_PolyPolyHash_conv_dproc);
+  if (sp_gc_is_frozen(src.v.p)) sp_gc_freeze(h);   /* a widened copy of a frozen Hash is frozen */
+  return h;
+}
+#undef SP_HASH_CONV_KEEP_DEFAULT
 
 sp_bool sp_poly_equal(sp_RbVal a, sp_RbVal b) {
   a = sp_arr_res(a); b = sp_arr_res(b);

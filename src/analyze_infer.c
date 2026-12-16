@@ -1581,13 +1581,14 @@ int loop_answers_nil(Compiler *c, int v) {
 
 /* Does the try e of a rescue modifier, typed nil, answer that nil on some
    path rather than only diverge? A value position of it -- through an if's,
-   unless's or case's arms and a plain begin, so `(x if c)` and
-   `(c ? x : y)` are asked arm by arm -- that is nil by absence (a missing
+   unless's or case's arms and a begin's body, rescues and else (never
+   its ensure), so `(x if c)` and `(c ? x : y)` are asked arm by arm -- that is nil by absence (a missing
    else, `()`), a literal nil, a while or until with no `break v`
    (loop_answers_nil), a yield (or a `blk.call`) whose block answers nil, a
    read of an ivar nothing sets (ivar_never_set_in), or a call that reaches
    a method of the program's (call_reaches_program_method: one answering
-   such a read, or a literal nil). Any other nil-typed position is taken as
+   such a read, or a literal nil), or a `then` or File.open that answers
+   its block's nil (file_open_answer_block). Any other nil-typed position is taken as
    one that diverges (a raise the folder has turned into a call); a walk
    that gives up answers yes, the boxed join. */
 typedef struct { Compiler *c; int hit; } RmodNilWalk;
@@ -1599,12 +1600,15 @@ static int rmod_nil_leaf(const VpLeaf *l, void *ud) {
   else if (l->kind == VPK_EXPR)
     w->hit = is_yield_or_blk_param_call(w->c, n) || nt_kind(nt, n) == NK_NilNode || loop_answers_nil(w->c, n) ||
              nt_kind(nt, n) == NK_InstanceVariableReadNode ||
-             (nt_kind(nt, n) == NK_CallNode && call_reaches_program_method(w->c, n));
+             (nt_kind(nt, n) == NK_CallNode && call_reaches_program_method(w->c, n)) ||
+             file_open_answer_block(w->c, n) >= 0 ||
+             (nt_kind(nt, n) == NK_CallNode && nt_str(nt, n, "name") && is_then_alias(nt_str(nt, n, "name")) &&
+              nt_ref(nt, n, "block") >= 0 && nt_kind(nt, nt_ref(nt, n, "block")) == NK_BlockNode);
   return w->hit;
 }
 int rescue_try_answers_nil(Compiler *c, int e) {
   RmodNilWalk w = { c, 0 };
-  if (e >= 0) for_each_value_position(c->nt, e, VPS_IF | VPS_UNLESS | VPS_CASE | VPS_BEGIN_PLAIN, rmod_nil_leaf, &w);
+  if (e >= 0) for_each_value_position(c->nt, e, VPS_IF | VPS_UNLESS | VPS_CASE | VPS_BEGIN, rmod_nil_leaf, &w);
   return w.hit;
 }
 
@@ -5731,6 +5735,7 @@ static int infer_poly_user_dispatch(Compiler *c, int id, const NodeTable *nt,
       { "listen",                1, 1, APR_NO_SPLAT, TY_INT        },
       { "local_address",         0, 0, APR_NO_SPLAT, TY_ADDRINFO   },
       { "remote_address",        0, 0, APR_NO_SPLAT, TY_ADDRINFO   },
+      { "connect_address",       0, 0, APR_NO_SPLAT, TY_ADDRINFO   },
       { "getsockname",           0, 0, APR_NO_SPLAT, TY_STRING     },
       { "getpeername",           0, 0, APR_NO_SPLAT, TY_STRING     },
       { "do_not_reverse_lookup", 0, 0, 0,            TY_BOOL       },
@@ -6950,14 +6955,29 @@ static int infer_builtin_cmethod_call(Compiler *c, int id, const NodeTable *nt, 
       Scope *bs = bp0 ? comp_scope_of(c, blk) : NULL;
       LocalVar *blv = (bs && bp0) ? scope_local(bs, bp0) : NULL;
       if (blv && !an_pure_reads) lv_set_type(blv, TY_IO);
+      /* File.open's block form answers the block's value (file_open_answer_block):
+         its last statement's type, as Mutex#synchronize's. File.new ignores a
+         block and answers the file; a block with a `next` or `break`, or an empty
+         one (which the predicate does not take), keeps the boxed answer. */
+      if (file_open_answer_block(c, id) == blk) {
+        int fbd = nt_ref(nt, blk, "body"), fbn = 0;
+        const int *fbb = fbd >= 0 ? nt_arr(nt, fbd, "body", &fbn) : NULL;
+        if (fbn == 0) { *out = TY_POLY; return 1; }
+        /* (an answer not settled yet stays unknown while the fixpoint is
+           optimistic; one that never settles takes the boxed answer) */
+        TyKind fv = infer_type(c, fbb[fbn - 1]);
+        if (!ty_is_unknown_or_void(fv) || (g_infer_optimistic && fv != TY_VOID)) { *out = fv; return 1; }
+      }
       *out = TY_POLY; return 1;
     }
     if (rk == NK_ConstantReadNode && key_name(c, recv) &&
         sp_streq(key_name(c, recv), "Addrinfo") && sp_feature_required("socket")) {
       if (((sp_streq(name, "tcp") || sp_streq(name, "udp")) && argc == 2) ||
           (sp_streq(name, "ip") && argc == 1) ||
-          (sp_streq(name, "unix") && (argc == 1 || argc == 2)))
+          (sp_streq(name, "unix") && (argc == 1 || argc == 2)) ||
+          (sp_streq(name, "new") && argc >= 1 && argc <= 4))
         { *out = TY_ADDRINFO; return 1; }
+      if (sp_streq(name, "getaddrinfo") && argc >= 2 && argc <= 6) { *out = TY_POLY_ARRAY; return 1; }
     }
     /* BasicSocket.do_not_reverse_lookup, on any socket class; the writer
        answers its argument */
@@ -6983,6 +7003,8 @@ static int infer_builtin_cmethod_call(Compiler *c, int id, const NodeTable *nt, 
         { CORE_SOCKET, "pair",               2, APR_AC_ANY, 0,            TY_POLY_ARRAY },
         { CORE_SOCKET, "socketpair",         2, APR_AC_ANY, 0,            TY_POLY_ARRAY },
         { CORE_SOCKET, "getaddrinfo",        2, APR_AC_ANY, 0,            TY_POLY_ARRAY },
+        { CORE_SOCKET, "gethostbyname",      1, 1,          0,            TY_POLY_ARRAY },
+        { CORE_SOCKET, "getservbyname",      1, 2,          0,            TY_INT        },
         { CORE_SOCKET, "tcp_server_sockets", 1, 2,          ACM_NO_BLOCK, TY_POLY_ARRAY },
         { CORE_SOCKET, "sockaddr_in",        2, 2,          0,            TY_STRING     },
         { CORE_SOCKET, "pack_sockaddr_in",   2, 2,          0,            TY_STRING     },
@@ -7188,7 +7210,8 @@ static int infer_handle_call(Compiler *c, int id, const NodeTable *nt, const cha
       /* the reverse-lookup flag; its writer answers its argument */
       if (sp_streq(name, "do_not_reverse_lookup") && argc == 0) { *out = TY_BOOL; return 1; }
       if (sp_streq(name, "do_not_reverse_lookup=") && argc == 1) { *out = infer_type(c, argv[0]); return 1; }
-      if ((sp_streq(name, "local_address") || sp_streq(name, "remote_address")) && argc == 0)
+      if ((sp_streq(name, "local_address") || sp_streq(name, "remote_address") ||
+           sp_streq(name, "connect_address")) && argc == 0)
         { *out = TY_ADDRINFO; return 1; }
       if ((sp_streq(name, "getsockname") || sp_streq(name, "getpeername")) && argc == 0)
         { *out = TY_STRING; return 1; }
@@ -9035,11 +9058,11 @@ static int infer_receiverless_call(Compiler *c, int id, const NodeTable *nt, con
       }
       /* bare `new` inside a class method returns an instance of self's
          class, or what the class's own `self.new` the call reaches answers
-         (cplan_user_new: a version entry's arm reaches its version), but
-         for one in that `self.new` itself, which the constructor builds */
+         (cplan_user_new: a version entry's arm reaches its version), one
+         in that `self.new` itself too, which calls itself as Ruby does */
       if (self->is_cmethod && is_new_name(name)) {
         int un = cplan_user_new(c, id, self->class_id);
-        if (un >= 0 && &c->scopes[un] != self) { *out = an_self_call_ret(c, self, name, un, id); return 1; }
+        if (un >= 0) { *out = an_self_call_ret(c, self, name, un, id); return 1; }
         if (g_plan_check) {
           const CallPlan p = cplan_user_fresh(c, id);
           if (p.mi >= 0) an_user_call_record(c, id, p.mi, p.via, p.owner_ci);
@@ -13903,7 +13926,7 @@ static int infer_yield_node(Compiler *c, int id, const NodeTable *nt, NodeKind n
            emitted the String into an sp_int. Poly boxes each site's. */
         const char *wn = nt_str(nt, w, "name");
         if (wn && call_may_reach_user_method(c, w, wn)) { if (yvd_once(c, ymi, &dv)) { *out = TY_POLY; return 1; } break; }
-        if (wn && sp_streq(wn, "synchronize") && nt_ref(nt, w, "receiver") >= 0)
+        if (wn && ((sp_streq(wn, "synchronize") && nt_ref(nt, w, "receiver") >= 0) || file_open_answer_block(c, w) >= 0))
           { if (yvd_once(c, ymi, &dv)) { *out = TY_POLY; return 1; } break; }
         break;
       }
@@ -15179,6 +15202,10 @@ TyKind infer_uncached(Compiler *c, int id) {
          answered over the concrete carry, and declining it dropped the
          write, narrowed the local, carried the concrete type again and
          widened it again, every other round to the cap. */
+      /* (an unknown local reads otherwise in the write round than out of
+         it, below, which no owner tells apart: such an answer is the
+         program's) */
+      if (lt == TY_UNKNOWN && !lv->is_param && !lv->is_block_param) IMEMO_DEP_GLOBAL();
       if (lt == TY_UNKNOWN && g_infer_write_round && !lv->is_param &&
           !lv->is_block_param && (TyKind)lv->gc_root != TY_UNKNOWN &&
           ((TyKind)lv->gc_root != TY_POLY || lv == c->an.infer_self_write))
@@ -15876,6 +15903,12 @@ static int why_node_origin(Compiler *c, int id, TyKind t) {
       int sbd = sblk >= 0 && nt_kind(nt, sblk) == NK_BlockNode ? nt_ref(nt, sblk, "body") : -1, sbn = 0;
       const int *sbb = sbd >= 0 ? nt_arr(nt, sbd, "body", &sbn) : NULL;
       if (sbn > 0 && ty_degraded(comp_ntype_settled(c, sbb[sbn - 1]))) return sbb[sbn - 1];
+    }
+    /* so does File.open's (file_open_answer_block) */
+    if (file_open_answer_block(c, id) >= 0) {
+      int fbd = nt_ref(nt, nt_ref(nt, id, "block"), "body"), fbn = 0;
+      const int *fbb = fbd >= 0 ? nt_arr(nt, fbd, "body", &fbn) : NULL;
+      if (fbn > 0 && ty_degraded(comp_ntype_settled(c, fbb[fbn - 1]))) return fbb[fbn - 1];
     }
     if (name && (recv < 0 || !ty_degraded(comp_ntype_settled(c, recv)))) {
       int cid = -1, want_cm = 0;

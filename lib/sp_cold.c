@@ -5539,6 +5539,8 @@ int sp_enum_with_index_gen_pull(sp_Enumerator *run, sp_Fiber **fiber, sp_int *cu
 sp_RbVal sp_enum_with_index_result(sp_Enumerator *e, sp_PolyArray *mapped) {SP_GC_ROOT(e);
   if (e->meth && (strcmp(e->meth, "map") == 0 || strcmp(e->meth, "collect") == 0))
     return sp_box_poly_array(mapped);
+  /* (a sequence's source is not its receiver) */
+  if (e->is_aseq) return sp_aseq_receiver(e);
   if (sp_enum_returns_source(e))
     return e->source;
   sp_raise_cls("NotImplementedError",
@@ -5718,7 +5720,9 @@ static sp_EnumRunStep sp_enum_with_index_pull(sp_EnumDirect *direct, sp_RbVal fe
   sp_RbVal value;
   sp_EnumRunStep step = sp_enum_derived_pull(run, feed, &value);
   if (step != SP_ENUM_RUN_YIELD) {
-    if (step == SP_ENUM_RUN_RETURN) *out = value;
+    /* (an arithmetic sequence's each answers the sequence, its with_index
+       the step's receiver) */
+    if (step == SP_ENUM_RUN_RETURN) *out = run->walk && run->walk->is_aseq ? sp_aseq_receiver(run->walk) : value;
     return step;
   }
   SP_GC_ROOT_RBVAL(value);
@@ -9229,6 +9233,39 @@ void sp_class_freeze_id(sp_int cls_id) {
   sp_int ix = cls_id >= 0 ? cls_id : (3900 - cls_id);
   if (ix >= 0 && ix < 4096) sp_class_frozen_map[ix] = 1;
 }
+#ifdef SP_THREADS
+#include <pthread.h>
+#endif
+/* See sp_alloc.h. A named class keeps its slot for the run; the names past
+   the last slot share slot 0. */
+sp_int sp_class_civ_slot(sp_Class k, sp_int nb) {
+  static char *names[SP_CIV_NAMED_SLOTS];
+  static int n;
+  if (k.name) {
+    sp_int slot = 0;
+#ifdef SP_THREADS
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+#endif
+    int i = 0;
+    while (i < n && strcmp(names[i], k.name) != 0) i++;
+    if (i < n) slot = nb + i;
+    else if (n < SP_CIV_NAMED_SLOTS) {
+      size_t len = strlen(k.name) + 1;
+      char *d = (char *)malloc(len);
+      if (d) {
+        memcpy(d, k.name, len);
+        names[n] = d;
+        slot = nb + n++;
+      }
+    }
+#ifdef SP_THREADS
+    pthread_mutex_unlock(&lock);
+#endif
+    return slot;
+  }
+  return k.cls_id < 0 && k.cls_id > -nb ? -k.cls_id : 0;
+}
 sp_bool sp_class_frozen_id(sp_int cls_id) {
   unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
   if (rf && sp_rtclass_id_p(cls_id)) return (sp_bool)*rf(cls_id);
@@ -9711,7 +9748,12 @@ sp_int sp_io_sysopen(const char *path, sp_int flags, sp_int perm) {SP_GC_ROOT_ST
    nanosleep(); Windows uses Sleep() (milliseconds). Negative or NaN
    inputs no-op. */
 void sp_sleep(sp_float s) {
-  if (!(s > 0.0)) return;
+  if (!(s > 0.0)) {
+#ifdef SP_THREADS
+    if (s == 0.0) sp_fiber_fire_inject_if_pending();
+#endif
+    return;
+  }
 #ifdef SP_THREADS
   /* Scheduler-aware: park the green thread and free its OS worker for others; a
      monitor thread wakes it after the duration (see lib/sp_sched.c). */
@@ -9855,6 +9897,7 @@ sp_Addrinfo *sp_addrinfo_new(const char *ip, sp_int port, sp_int stype, sp_int i
   s = sp_sprintf("%s", is_unix ? "AF_UNIX" : v6 ? "AF_INET6" : "AF_INET");
   sp_gc_wb((void *)a); a->afname = sp_str_retained(s);
   a->afamily = is_unix ? AF_UNIX : v6 ? AF_INET6 : AF_INET;
+  a->pfamily = a->afamily;
   a->port = port;
   a->socktype = stype;
   a->protocol = 0;
@@ -9869,6 +9912,7 @@ sp_Addrinfo *sp_addrinfo_empty(sp_int stype) {
   const char *s = sp_sprintf("%s", "AF_UNSPEC");
   sp_gc_wb((void *)a); a->afname = sp_str_retained(s);
   a->afamily = AF_UNSPEC;
+  a->pfamily = AF_UNSPEC;
   return a;
 }
 const char *sp_addrinfo_inspect(sp_Addrinfo *a) {SP_GC_ROOT(a);

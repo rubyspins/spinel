@@ -8345,6 +8345,15 @@ static int lr_mix_hook_unknown(ElabRec *x, int arg) {
 static int lr_remove_shadowed(Compiler *c, int node, const char *nm, int cls, int sg) {
   return sg ? lr_defines(c->lrec, nm) : lr_runs(c, cls, nm, elab_point_of(c, node)) == ELAB_YES;
 }
+/* Use the registration's answer at this statement, including when a
+   later definition shadows the macro only for subsequent calls. */
+int elab_class_remove_builtin(Compiler *c, int node, int cls) {
+  int framed = elab_plan_enter(c, node);
+  int builtin = !lr_remove_shadowed(c, node, "remove_method", cls, 0);
+  if (framed) elab_plan_leave(c);
+  return builtin;
+}
+
 
 /* A call statement's definitions: attrs, aliases, visibility, mixins,
    define_method, undef_method / remove_method, on the class its receiver
@@ -14861,17 +14870,6 @@ int elab_own_method_at(Compiler *c, int cls, const char *name, LoadPoint p) {
   if (o == ELAB_YES && lr_may_not_have_run(c, v, p)) return ELAB_UNKNOWN;
   return unsure ? ELAB_UNKNOWN : o == LR_STOP ? ELAB_YES : o;
 }
-/* Did cls's own instance table remove `name` (remove_method) with no later
-   definition before load point p? 1 yes, 0 no, -1 unknown at p. */
-int elab_own_removed_at(Compiler *c, int cls, const char *name, LoadPoint p) {
-  if (!lr_ready(c, p) || !name) return -1;
-  const LrDef *v = NULL;
-  int unsure = 0, o = lr_search_own(c, cls, 0, name, p, p.region < 0, 0, &v, &unsure, LR_SHADOW);
-  if (unsure || o == ELAB_UNKNOWN) return -1;
-  if (o == ELAB_NO && v && v->kind == LR_REMOVE)
-    return (v->body || lr_may_not_have_run(c, v, p)) ? -1 : 1;
-  return 0;
-}
 int elab_own_cmethod_at(Compiler *c, int cls, const char *name, LoadPoint p) {
   if (!lr_ready(c, p) || !name) return ELAB_UNKNOWN;
   const LrDef *v = NULL;
@@ -19077,6 +19075,13 @@ static int lr_owner_last(Compiler *c, int key, int owner, const char *name, Load
     for (int i = 0; i < 2 && o == ELAB_NO; i++) {
       const LrHist *bh = lr_hist(r, key, lr_const_owner(lr_bown(anc[i])), name, 0);
       if (bh) o = lr_last_before(c, bh, NULL, p, late, 0, out);
+      /* ...or a reopening's body did (`module Kernel; class Helper`),
+         which is held under the reopening's own record. A builtin's
+         name is Object's own, found first (`class BasicObject; module
+         GC` leaves a bare GC the builtin). */
+      int ak = o == ELAB_NO && !is_builtin_class_name(name) ? comp_core_class(c, anc[i]) : -1;
+      if (ak >= 0 && (bh = lr_hist(r, key, lr_const_owner(ak), name, 0)) != NULL)
+        o = lr_last_before(c, bh, NULL, p, late, 0, out);
     }
   }
   return o;

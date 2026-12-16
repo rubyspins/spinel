@@ -291,22 +291,32 @@ const char *sp_openssl_hmac(const char *name, const char *key, const char *data)
 #endif
 }
 
-/* PBKDF2 (RFC 8018), the whole derivation in libcrypto. The caller has checked the
-   iteration count and the length, and converted the Strings. */
+/* PBKDF2 (RFC 8018). Password and salt are byte strings; only the digest
+   name is NUL-terminated. libcrypto takes int lengths even on a 64-bit host. */
 const char *sp_openssl_pbkdf2(const char *pass, const char *salt, sp_int iterations,
                               sp_int length, const char *name) {
   SP_GC_ROOT_STR(pass);
   SP_GC_ROOT_STR(salt);
-  size_t pass_size = sp_str_byte_len(pass), salt_size = sp_str_byte_len(salt);
-  if (pass_size > INT_MAX || salt_size > INT_MAX || iterations > INT_MAX || length > INT_MAX)
-    sp_raise_cls("OpenSSL::KDF::KDFError", "PKCS5_PBKDF2_HMAC: argument too large");
-  char *out = sp_str_alloc((size_t)length);
+  SP_GC_ROOT_STR(name);
+  size_t pn = sp_str_byte_len(pass), sn = sp_str_byte_len(salt);
+  if (pn > INT_MAX || sn > INT_MAX || iterations > INT_MAX || iterations < INT_MIN ||
+      length > INT_MAX || length < INT_MIN)
+    sp_raise_cls("RangeError", "PBKDF2 argument outside int range");
+  if (memchr(name, 0, sp_str_byte_len(name)))
+    sp_raise_cls("ArgumentError", "string contains null byte");
   int owned = 0;
   const EVP_MD *md = sp_openssl_md_get(name, &owned);
-  int ok = PKCS5_PBKDF2_HMAC(pass, (int)pass_size, (const unsigned char *)salt, (int)salt_size,
-                             (int)iterations, md, (int)length, (unsigned char *)out) == 1;
+  if (length < 0 || iterations <= 0) {
+    if (owned) SP_MD_FREE(md);
+    if (length < 0) sp_raise_cls("ArgumentError", "negative string size (or size too big)");
+    sp_raise_cls("OpenSSL::KDF::KDFError", "iterations must be positive");
+  }
+  char *out = sp_str_alloc((size_t)length);
+  ERR_clear_error();
+  int ok = PKCS5_PBKDF2_HMAC(pass, (int)pn, (const unsigned char *)salt, (int)sn,
+                             (int)iterations, md, (int)length, (unsigned char *)out);
   if (owned) SP_MD_FREE(md);
-  if (!ok) {
+  if (ok != 1) {
     ERR_clear_error();
     sp_raise_cls("OpenSSL::KDF::KDFError", "PKCS5_PBKDF2_HMAC failed");
   }

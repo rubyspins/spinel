@@ -185,6 +185,9 @@ const char *ivar_set_mark(Compiler *c, int cid, const char *ivn, const char *obj
 const char *ivar_write_mark(Compiler *c, int w, char *buf, size_t cap);
 int civ_defined_probed(Compiler *c, const char *nm);
 const char *civ_set_mark(Compiler *c, int cid, const char *nm, char *buf, size_t cap);
+void emit_civ_slot_prelude(Buf *b);
+int civ_slot_shares_module(Compiler *c, int cid, const char *nm);   /* the Module reopening whose slots the Class reopening's ivar nm shares, or -1 */
+int civ_slot_per_builtin(Compiler *c, int cid);   /* a Class or Module reopening: its class-level ivars are a slot per builtin class */
 void emit_civ_slot_decl(Compiler *c, int cid, const char *nm, const char *ctype, TyKind t,
                         const char *init, Buf *b);
 int ie_class_of(Compiler *c, int node);
@@ -2043,6 +2046,8 @@ static inline int cg_is_captured(const char *nm) {
   return g_cap_struct && g_cap_names && nm && nameset_has(g_cap_names, nm);
 }
 int builtin_display_any(Compiler *c);
+int builtin_display_has_to_s(Compiler *c, const char *cls);
+int builtin_display_has(Compiler *c, const char *cls, int inspect);
 /* does pp print a record of class cid by its layout, not by the class's
    own #inspect; does a pp print through sp_pp_inspect (codegen.c) */
 int record_pp_skips_inspect(Compiler *c, int site, int cid);
@@ -2194,8 +2199,9 @@ int obj_conv_method(Compiler *c, int op, TyKind t, const char *conv, TyKind want
    arms share. See codegen.c. */
 int str_cmp_conv_shape(Compiler *c, int node);
 int str_cmp_bound_foreign(Compiler *c, int n);
-/* the parameters of a copy hook after the original (codegen_call_object.c) */
-int emit_init_copy_rest_args(Compiler *c, int id, Scope *m, const char *copyself, const char *arg0, Buf *b);
+/* Invoke the copy hook. freeze is -1 when omitted, mode is the boxed clone mode if known at runtime. */
+void emit_init_copy_call(Compiler *c, int id, Scope *m, const char *self, const char *arg0,
+                         int freeze, const char *mode, Buf *b);
 /* a call on a boxed receiver dispatched by the receiver's class (codegen_call.c) */
 int emit_poly_method_dispatch(Compiler *c, int id, Buf *b);
 void emit_str_cmp_conv(Compiler *c, int node, int tmp, Buf *b);
@@ -2507,13 +2513,14 @@ int emit_poly_rhs_coerced(Compiler *c, TyKind slot, int v, Buf *b);
 int emit_empty_container_for_slot(Compiler *c, int v, TyKind slot, Buf *b);
 /* A frozen literal from its C-escaped bytes: a reference to the one file-scope
    object for that content, whose definition fzl_emit_defs writes. */
+int frozen_literal_id(Compiler *c, int v);
 int emit_frozen_literal_handle(Compiler *c, int v, Buf *b);
 int fzl_intern_raw(const char *content, size_t len);
 void emit_frozen_literal_bytes(Buf *b, int id);
 int fzl_intern(const char *esc, size_t esc_len, size_t raw_len, uint64_t str_hash, int ascii7);
 uint64_t fzl_raw_hash(const char *raw, size_t n, int *ascii7);
 int fzl_text_id(const char *t);
-void emit_str_append_text(Buf *b, const char *sref, const char *t);
+void emit_str_append_text(Compiler *c, int source, Buf *b, const char *sref, const char *t);
 const char *fzl_id_name(int id);
 void fzl_emit_defs(const char *t, Buf *out);
 /* Emit a Ruby string literal. len is the true byte count (may exceed strlen
@@ -2667,6 +2674,8 @@ int emit_reduce_block_expr(Compiler *c, int id, Buf *b);
 int emit_sortby_expr(Compiler *c, int id, Buf *b);
 int emit_sort_cmp_expr(Compiler *c, int id, Buf *b);
 int emit_minmax_cmp_expr(Compiler *c, int id, Buf *b);
+int emit_lazy_size_expr(Compiler *c, int id, Buf *b);
+int emit_lazy_class_expr(Compiler *c, int id, Buf *b);
 int emit_lazy_pipeline_expr(Compiler *c, int id, Buf *b);
 int ie_self_outside(Compiler *c, int node, CgSelfState *out);   /* the self around the instance_eval blocks node is outside of */
 void ie_frame_scope(Compiler *c, int frame, int outside, int *moved);   /* ...and the class-method scope around them */
@@ -3791,6 +3800,7 @@ void emit_brk_wrapped_call(Compiler *c, int id, Buf *b);
 int brk_wrapper_light(Compiler *c, int id);
 int brk_wrapper_surely_light(Compiler *c, int id);
 int is_enum_stream_walk(Compiler *c, int id);
+int is_enum_pull_walk(Compiler *c, int id);
 void emit_array_splice(Compiler *c, int id, int recv, TyKind rt, int start_node, int len_node, int range_node, int rhs_node, Buf *b);
 /* A held Array or String index in one dispatch arm. Close with view_unwind. */
 int bind_boxed_index_arm(Compiler *c, int node, int temp, TyKind kind);
@@ -4003,6 +4013,7 @@ void emit_seed_expr(Compiler *c, int node, Buf *b);
 void emit_int_expr_offt(Compiler *c, int node, Buf *b);
 /* a domain or socket type of Socket.new, Socket.pair, UDPSocket.new */
 void emit_sock_family_arg(Compiler *c, int arg, int is_family, Buf *b);
+void emit_sock_port_arg(Compiler *c, int arg, Buf *b);
 /* TCPSocket.new(host, port, connect_timeout: t); 0 without the keyword */
 int emit_tcp_connect_timeout(Compiler *c, int argc, const int *argv, Buf *b);
 int emit_unresolved_coerced(Compiler *c, int node, TyKind target, Buf *b);

@@ -2553,13 +2553,6 @@ void emit_cvar_set_flag(Compiler *c, int cid, const char *nm, int as_expr, Buf *
    a global carries a gvdef_<g> flag, so every other program's writes stay
    plain stores. */
 int is_c_ident(const char *s);
-static int gvar_runtime_owned(const char *gn) {
-  /* (the run time's globals are defined from the start: $_, $~, $0, $-w,
-     $stdout, $LOAD_PATH, $VERBOSE, $FILENAME and their kin) */
-  return !gn[1] || (!gn[2] && !isalpha((unsigned char)gn[1])) || gn[1] == '-' || is_load_path_global(gn) ||
-         is_loaded_features_global(gn) || is_program_name_global(gn) || comp_gvar_is_interp_flag(gn + 1) ||
-         sp_streq(gn, "$stdin") || sp_streq(gn, "$stdout") || sp_streq(gn, "$stderr") || sp_streq(gn, "$FILENAME");
-}
 /* Is `nm` ("$g") a name of the global whose own name is `canon` (no `$`)? */
 static int gvar_names_canon(Compiler *c, const char *nm, const char *canon) {
   return nm && nm[0] == '$' && nm[1] && sp_streq(comp_resolve_gvar(c, nm + 1), canon);
@@ -2568,8 +2561,7 @@ int gvar_defined_probed(Compiler *c, const char *gn) {
   const NodeTable *nt = c->nt;
   if (!gn || gn[0] != '$' || gvar_runtime_owned(gn)) return 0;
   const char *canon = comp_resolve_gvar(c, gn + 1);
-  { char cn[256]; snprintf(cn, sizeof cn, "$%s", canon);
-    if (gvar_runtime_owned(cn)) return 0; }
+  if (gvar_name_runtime_owned(canon)) return 0;
   int asked = 0;
   NT_FOREACH_KIND(nt, NK_DefinedNode, k) {
     int v = nt_ref(nt, k, "value");
@@ -2604,7 +2596,8 @@ static void gvar_set_flags_rec(Compiler *c, int id, Buf *b) {
   if (k == NK_GlobalVariableWriteNode || k == NK_GlobalVariableOperatorWriteNode ||
       k == NK_GlobalVariableOrWriteNode || k == NK_GlobalVariableTargetNode) {
     HolderRef h;
-    if (gvar_defined_probed(c, nt_str(nt, id, "name")) && holder_of_node_in(c, id, g_class_body_id, &h) && h.lv)
+    if (holder_of_node_in(c, id, g_class_body_id, &h) && h.lv && !h.runtime_owned &&
+        gvar_defined_probed(c, nt_str(nt, id, "name")))
       buf_printf(b, "gvdef_%s = 1; ", h.lv->name);
     return;
   }
@@ -3039,8 +3032,55 @@ const char *civ_set_mark(Compiler *c, int cid, const char *nm, char *buf, size_t
 /* The declaration of class `cid`'s civ_ slot for `nm` (C type `ctype`, or
    kind t's when NULL, starting as `init`), and beside it that flag, when
    the program asks defined? of the name */
+/* See codegen_internal.h. */
+int civ_slot_per_builtin(Compiler *c, int cid) {
+  return cid >= 0 && (cid == comp_core_class(c, CORE_CLASS_REOPEN) || cid == module_reopen_class(c));
+}
+/* What the per-builtin slots' declarations read (emit_civ_slot_decl), ahead
+   of the first: how many slots, the slot of a class value (its id's below
+   zero; sp_class_civ_slot for one the value names), and the class a slot's
+   name reads through outside a method that has its own. */
+void emit_civ_slot_prelude(Buf *b) {
+  buf_printf(b, "#define SP_CIV_NB %d\n#define SP_CIV_NSLOT (SP_CIV_NB + SP_CIV_NAMED_SLOTS)\n"
+                "#define SP_CIV_SLOT(k) (!(k).name && (k).cls_id < 0 && (k).cls_id > -SP_CIV_NB ? -(k).cls_id : sp_class_civ_slot((k), SP_CIV_NB))\n"
+                "static const sp_Class _sp_cls = {0, NULL};\n", 1 - builtin_class_id_lowest());
+}
+/* See codegen_internal.h. */
+int civ_slot_shares_module(Compiler *c, int cid, const char *nm) {
+  int mm = module_reopen_class(c);
+  if (cid < 0 || mm < 0 || cid == mm || cid != comp_core_class(c, CORE_CLASS_REOPEN)) return -1;
+  ClassInfo *ci = &c->classes[cid], *mi = &c->classes[mm];
+  int j = comp_ivar_index(ci, nm), k = comp_ivar_index(mi, nm);
+  if (j < 0 || k < 0 || !comp_ivar_on(mi, k, IVS_CLASS)) return -1;
+  TyKind tj = ci->ivar_types[j] == TY_UNKNOWN ? TY_INT : ci->ivar_types[j];
+  TyKind tk = mi->ivar_types[k] == TY_UNKNOWN ? TY_INT : mi->ivar_types[k];
+  return tj == tk && civ_is_oint(c, cid, j) == civ_is_oint(c, mm, k) ? mm : -1;
+}
 void emit_civ_slot_decl(Compiler *c, int cid, const char *nm, const char *ctype, TyKind t,
                         const char *init, Buf *b) {
+  /* a method of a `class Class` or `class Module` reopening runs on every
+     builtin class and module, each with class-level ivars of its own: a
+     slot per builtin, which the name reads through the class the method
+     runs on (its `_sp_cls`; outside such a method, the reopening's own) */
+  if (civ_slot_per_builtin(c, cid)) {
+    const char *cn = c->classes[cid].name, *iv = iv_c(nm + 1);
+    /* (a class is a module: where Module's reopening holds the name too,
+       in the same form, the two are one variable of the class) */
+    int mm = civ_slot_shares_module(c, cid, nm);
+    if (mm >= 0) buf_printf(b, "#define civ_%s_%s__tab civ_%s_%s__tab\n", cn, iv, c->classes[mm].name, iv);
+    else {
+      buf_puts(b, "static ");
+      if (ctype) buf_puts(b, ctype); else emit_storage_ctype(c, t, b);
+      buf_printf(b, " civ_%s_%s__tab[SP_CIV_NSLOT] = { [0 ... SP_CIV_NSLOT - 1] = %s };\n", cn, iv, init);
+    }
+    buf_printf(b, "#define civ_%s_%s (civ_%s_%s__tab[SP_CIV_SLOT(_sp_cls)])\n", cn, iv, cn, iv);
+    if (civ_defined_probed(c, nm)) {
+      if (mm >= 0) buf_printf(b, "#define civ_%s_%s__set__tab civ_%s_%s__set__tab\n", cn, iv, c->classes[mm].name, iv);
+      else buf_printf(b, "static int civ_%s_%s__set__tab[SP_CIV_NSLOT];\n", cn, iv);
+      buf_printf(b, "#define civ_%s_%s__set (civ_%s_%s__set__tab[SP_CIV_SLOT(_sp_cls)])\n", cn, iv, cn, iv);
+    }
+    return;
+  }
   buf_puts(b, "static ");
   if (ctype) buf_puts(b, ctype); else emit_storage_ctype(c, t, b);
   buf_printf(b, " civ_%s_%s = %s;\n", c->classes[cid].name, iv_c(nm + 1), init);
@@ -5537,12 +5577,15 @@ int fzl_text_id(const char *t) {
 }
 /* `sp_String_append_bin(sref, t)`, with a frozen literal's length and 7-bit
    bit written in as constants (sp_String_append_lit) */
-void emit_str_append_text(Buf *b, const char *sref, const char *t) {
-  int id = fzl_text_id(t);
+void emit_str_append_text(Compiler *c, int source, Buf *b, const char *sref, const char *t) {
+  /* A converted block result or a substitution need not have the
+     literal's length. Always keep the operand's actual evaluation. */
+  int id = source < 0 || arg_ran_first(source, 0) || arg_ran_first(nt_paren_single(c->nt, source), 0)
+           ? -1 : frozen_literal_id(c, source);
   if (id >= 0) buf_printf(b, "sp_String_append_lit(%s, %s, %zu, %d)", sref, t, g_fzl[id].raw_len, g_fzl[id].ascii7);
   else buf_printf(b, "sp_String_append_bin(%s, %s)", sref, t);
 }
-/* The name fzl_text_id's literal goes by after `_fzl_` */
+/* The name a pooled literal goes by after `_fzl_` */
 const char *fzl_id_name(int id) {
   return id >= 0 && id < g_fzl_n ? g_fzl[id].name : "";
 }

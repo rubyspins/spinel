@@ -1,7 +1,7 @@
 /* analyze_nil.c -- whether an object-typed value may be nil (#7444).
 
    The fact covers an object and a builtin held as a pointer that is NULL
-   for nil (a String, an Array, a Hash, an IO: nil_fact_tracked). One fact,
+   for nil (a Symbol, a String, an Array, a Hash, an IO: nil_fact_tracked). One fact,
    decided once by the analysis: for every node, and for every
    slot a value is read back from (a local, a parameter, a block parameter,
    a global, a constant, an ivar, a method's value), whether the value may
@@ -607,7 +607,8 @@ static int nf_derefs(Compiler *c, int n, const char *nm, int depth) {
     int r = nt_ref(nt, n, "receiver");
     const char *cn = nt_str(nt, n, "name");
     if (r >= 0 && cn && !nt_safe_nav(nt, n) && nf_is_read_of(nt, r, nm) &&
-        nt_kind(nt, nt_paren_single(nt, r)) == NK_LocalVariableReadNode && !is_nil_method(cn) &&
+        nt_kind(nt, nt_paren_single(nt, r)) == NK_LocalVariableReadNode &&
+        comp_ntype(c, r) != TY_SYMBOL && !is_nil_method(cn) &&
         !nf_nil_user_method(c, n, cn)) return 1;
     if (r >= 0 && nf_derefs(c, r, nm, depth + 1)) return 1;
     int a = nt_ref(nt, n, "arguments"), an = 0;
@@ -900,6 +901,9 @@ static int nf_call(NF *f, int v) {
     if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode)
       return nf_or(nf_list(f, nt_ref(nt, blk, "body")), nf_next_nil(f, nt_ref(nt, blk, "body"), 0));
   }
+  /* File.open's block form answers its block's last statement too
+     (file_open_answer_block: no `next` or `break`) */
+  if (blk >= 0 && file_open_answer_block(c, v) == blk) return nf_list(f, nt_ref(nt, blk, "body"));
   int pan = nf_bop_argc(nt, av, an);
   NfArgCtx actx = { c, av, pan };
   TyKind res_t = comp_ntype_settled(c, v);
@@ -1211,6 +1215,11 @@ static VoAction nf_elem_node_body(VoWalk *w, int v, int depth, NfElemCtx *ctx) {
         return (mb >= 0 && nf_elem_body(w, f, mb, depth)) ? VO_STOP_1 : VO_STOP_0;
       }
     }
+    /* `then` and File.open with a literal block answer the block's value
+       (nf_call): their elements are its last value's, and a `next`'s
+       (file_open_answer_block takes no block with one) */
+    if (blk >= 0 && pmi < 0 && ((r >= 0 && is_then_alias(nm)) || file_open_answer_block(f->c, v) == blk))
+      return (vo_walk_node(w, body, depth + 1) || nf_next_elem_walk(w, ctx, body, 0, depth)) ? VO_STOP_1 : VO_STOP_0;
     TyKind rt = r >= 0 ? comp_ntype(f->c, r) : TY_UNKNOWN;
     if (r < 0) return VO_STOP_0;
     int pan = nf_bop_argc(nt, av, an);
@@ -2396,7 +2405,7 @@ void an_nil_facts(Compiler *c) {
 }
 
 int nil_fact_tracked(TyKind t) {
-  return ty_is_object(t) || t == TY_STRING || ty_is_array(t) || ty_is_obj_array(t) ||
+  return ty_is_object(t) || t == TY_STRING || t == TY_SYMBOL || ty_is_array(t) || ty_is_obj_array(t) ||
          ty_is_hash(t) || t == TY_IO || t == TY_METHOD;
 }
 

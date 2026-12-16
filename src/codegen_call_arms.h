@@ -149,9 +149,9 @@ void class_value_responds_runtime(int tv, Buf *b);
 void emit_class_value_responds_helper(Compiler *c, const char *const *texts, int ntexts, Buf *protos, Buf *defs);
 extern const char *const comparable_names[];
 int const_name_is_wrong(const char *s);
+void guard_io_builtin_recv(Compiler *c, int id, const char *name, int boxed, Buf *recv);
 void emit_io_pick(Compiler *c, int tv, const CplanIOArms *io, Buf *b);
-void emit_io_pick_public(const CplanIOArms *io, const char *pick, Buf *b);
-void emit_io_reopen_responds(Compiler *c, int id, int tv, const char *qm, int include_all, Buf *b);
+void emit_io_responds(Compiler *c, int tv, const CplanIOArms *io, const char *all, const char *fallback, Buf *b);
 void emit_poly_dispatch_key(Compiler *c, int tv, int cls0_cand, int prim_cand, int exc_cand, Buf *b);
 /* The key the switch of call id's named dispatch of `name` reads off the
    boxed value in _t<tv>, in the plan's key form (PolyPlan.flags, PPF_KEY_*):
@@ -177,6 +177,9 @@ void emit_capture_closed_cells(Compiler *c, int id, const char *mn, int ci, int 
    one of the versions' cells, or what the class answers with none of them,
    written to b. 0, writing nothing, for a call the plan does not answer so. */
 int emit_respond_to_cells(Compiler *c, int id, int recv, TyKind rt, const char *qm, int argc, const int *argv, Buf *b);
+/* Emit the live version tests before the caller's final operand, whose
+   value is tail. Return how many parentheses to close after that operand. */
+int emit_cells_test(Compiler *c, const CplanCells *cs, int tail, Buf *b);
 /* The answer version cells cs give (cplan_presence_cells), the else arm's
    with none live, as one parenthesized C expression to b: 0, writing
    nothing, where a cell is no Integer slot the test can read; b NULL: only
@@ -227,6 +230,7 @@ int emit_vis_word_absent_on(Compiler *c, int id, int cls, Buf *b);
 /* Emit runtime presence check (raising NameError when absent) and version-cell
    write for a versioned method-body remove_method, undef_method, or `undef`.
    Returns 1 if handled, 0 otherwise. */
+void emit_remove_step(Compiler *c, const CplanBodyRemove *step, Buf *b, int indent, int expr);
 int emit_body_remove_undef(Compiler *c, int id, Buf *b, int indent, int expr);
 extern const char *const respond_universal[];
 extern const char *const respond_universal_all[]; /* public and private */
@@ -543,9 +547,9 @@ int refl_builtin_vis(Compiler *c, int ci, const char *m, int inherit, int own, c
    (refl_builtin_vis): Object unless the root names another, Struct or Data for theirs; NULL for a builtin or a module at
    the root, "" for a superclass the rows cannot read (codegen_call_class.c) */
 const char *refl_builtin_root(Compiler *c, int ci);
-int emit_value_methods_reflection(Compiler *c, int id, Buf *b);   /* codegen_call.c */
+int emit_value_methods_reflection(Compiler *c, int id, Buf *b);   /* codegen_call_refl.c */
 void emit_value_methods_helpers(Compiler *c, const char *const *texts, int ntexts, Buf *protos,
-                                Buf *defs);   /* codegen_call.c */
+                                Buf *defs);   /* codegen_call_refl.c */
 int builtin_comparable_owns(const char *cls, const char *m);
 int builtin_comparable_arity(const char *m);
 int builtin_numeric_owns(const char *cls, const char *m);

@@ -172,7 +172,7 @@ int is_each_walk(const char *n);      /* each each_entry reverse_each */
 int is_index_query(const char *n);    /* find_index index rindex */
 int is_itself_name(const char *n);    /* itself */
 int is_each_char_name(const char *n);  /* each_char */
-int adjacent_run_mode(const char *n);  /* 1 splits on false, 2 on true */
+int is_run_grouping(const char *n);   /* chunk_while slice_when slice_before slice_after chunk */
 int is_self_copy(const char *n);      /* freeze dup clone itself: the receiver, or a copy of it */
 int is_step_call(const char *n);       /* step: Numeric#step and Range#step */
 int is_int_step(const char *n);       /* times upto downto: Integer's counting iterators */
@@ -542,6 +542,8 @@ int is_standard_output_global(const char *n); /* $stderr $stdout */
 int is_program_name_global(const char *n); /* $0 $PROGRAM_NAME */
 int is_loaded_features_global(const char *n); /* $" $LOADED_FEATURES */
 int is_load_path_global(const char *n); /* $: $-I $LOAD_PATH */
+int gvar_name_runtime_owned(const char *n); /* bare name (without '$'): runtime-owned global */
+int gvar_runtime_owned(const char *gn);     /* '$'-prefixed runtime-owned global */
 int is_range_or_time_class(const char *n); /* Range Time */
 int is_numeric_class_name(const char *n); /* Float Integer */
 int is_queue_class_name(const char *n); /* Queue SizedQueue */
@@ -618,6 +620,7 @@ int builtin_class_id(const char *name);   /* analyze_util.c: a builtin class's i
 int is_file_constants_name(const char *n);    /* "File::Constants": the module IO includes, a class value known by its name */
 int builtin_class_known(const char *name);   /* ...a row of the table, with an id or without */
 int builtin_class_val_id(const char *name);   /* ...-1 for none: the cls_id of its class value */
+int builtin_class_id_lowest(void);            /* the lowest cls_id a builtin's class value carries (below zero) */
 int is_comparable_module_method(const char *name); /* < <= == > >= between? clamp: Comparable's own */
 int builtin_comparable_owns(const char *cls, const char *name); /* Comparable's, on a class including it */
 int builtin_comparable_arity(const char *name);
@@ -911,6 +914,7 @@ enum {
   LR_PIPE_BLOCK,       /* desugar_dir_surface */
   LR_FOREACH_FIRST,    /* desugar_dir_surface's File.foreach(..).first(n) */
   LR_ENUM_WALK,        /* desugar_enum_walk_calls */
+  LR_QUANT_CALLABLE,   /* desugar_quant_callable_pattern: any?(pattern) with a Proc or a Method for the pattern */
   LR_STR_WALK,         /* the String walk with an index (desugar_iter_receivers) */
   LR_ENUM_NAME,        /* desugar_builtin_enum_calls: a name for a builtins/enumerable.rb definition */
   LR_INDEX_BLOCK,      /* desugar_builtin_enum_calls: Array#index with a block */

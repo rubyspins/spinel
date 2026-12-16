@@ -5865,14 +5865,14 @@ static int array_push_reopened(Compiler *c, int id, const char *nm) {
   return ak >= 0 && call_target(c, id, ak, nm, CT_METHODS, NULL) >= 0;
 }
 static int store_recv_passes_value(Compiler *c, int recv);
-/* Does the def of scope q yield, and yield nothing but its self as the one argument (`def tap2; yield self; self; end`)? */
+/* The positions at which some yield of the def of scope q passes its self (`def tap2; yield self; self; end`: bit 0) */
 /* Not a walk of every yield per ask: tap_param_recv asks every scope at every store receiver, most of a Rails program's analysis */
-static signed char *g_yso;   /* per scope: 0 no yield, 1 only `yield self`, 2 another yield */
+static unsigned *g_yso;   /* per scope: bit i, a yield passes self as argument i */
 static int g_yso_cap, g_yso_count, g_yso_nscopes;
 static const NodeTable *g_yso_nt;
 static unsigned long g_yso_edits;
 static unsigned g_yso_ver, g_yso_gen, g_yso_sedit, g_yso_rewrites;
-static int *g_yso_list, g_yso_nlist, g_yso_lcap;   /* the scopes answering 1, ascending */
+static int *g_yso_list, g_yso_nlist, g_yso_lcap;   /* the scopes with a bit set, ascending */
 static void yields_self_index(Compiler *c) {
   const NodeTable *nt = c->nt;
   if (g_yso_nt == nt && g_yso_ver == nt->version && g_yso_edits == nt->edits && g_yso_count == nt->count &&
@@ -5883,27 +5883,27 @@ static void yields_self_index(Compiler *c) {
   g_yso_nscopes = c->nscopes; g_yso_gen = comp_scope_index_gen(); g_yso_sedit = c->scope_edit_gen;
   g_yso_rewrites = c->nscope_rewrites;
   SP_VEC_ENSURE(g_yso, g_yso_cap, c->nscopes, 256);
-  memset(g_yso, 0, (size_t)c->nscopes);
+  memset(g_yso, 0, sizeof *g_yso * (size_t)c->nscopes);
   NT_FOREACH_KIND(nt, NK_YieldNode, y) {
     Scope *ys = comp_scope_of(c, y);
     if (!ys) continue;
     int a = nt_ref(nt, y, "arguments"), an = 0;
     const int *av = a >= 0 ? nt_arr(nt, a, "arguments", &an) : NULL;
     int yi = (int)(ys - c->scopes);
-    if (an != 1 || nt_kind(nt, av[0]) != NK_SelfNode) g_yso[yi] = 2;
-    else if (!g_yso[yi]) g_yso[yi] = 1;
+    for (int i = 0; i < an && i < 32; i++)
+      if (nt_kind(nt, av[i]) == NK_SelfNode) g_yso[yi] |= 1u << i;
   }
   g_yso_nlist = 0;
   for (int q = 0; q < c->nscopes; q++)
-    if (g_yso[q] == 1) {
+    if (g_yso[q]) {
       SP_VEC_ENSURE(g_yso_list, g_yso_lcap, g_yso_nlist + 1, 64);
       g_yso_list[g_yso_nlist++] = q;
     }
 }
-static int yields_self_only(Compiler *c, int q) {
+static unsigned yields_self_mask(Compiler *c, int q) {
   if (!c->scopes[q].yields) return 0;
   yields_self_index(c);
-  return g_yso[q] == 1;
+  return g_yso[q];
 }
 /* The receiver of the `tap` / `then` call whose block parameter the read
    `recv` is, when nothing assigns the parameter: `[1].tap { |a| a << :s }`
@@ -5926,13 +5926,14 @@ static int tap_param_recv(Compiler *c, int recv) {
       if (pn && sp_streq(pn, nm)) found = found == -1 ? r : -2;
       if (found >= 0 && cplan_object_method_named(c, names[i])) found = -2;
     }
-  /* a program's method that yields its self and nothing else: the block parameter is the receiver the same way */
+  /* a program's method that yields its self: the block parameter at a position a yield passes self is the receiver the same way */
   yields_self_index(c);
   for (int qi = 0; qi < g_yso_nlist && found != -2; qi++) {
     int q = g_yso_list[qi];
     const char *dn = c->scopes[q].name;
     int dd = c->scopes[q].def_node;
-    if (!dn || dd < 0 || !yields_self_only(c, q)) continue;
+    unsigned mask = dn && dd >= 0 ? yields_self_mask(c, q) : 0;
+    if (!mask) continue;
     static const char *const via[] = { NULL, "send", "public_send", "__send__" };
     for (int vi = 0; vi < 4 && found != -2; vi++)
     for (int k = an_calls_named_first(c, via[vi] ? via[vi] : dn); k >= 0 && found != -2; k = an_calls_named_next(k)) {
@@ -5945,8 +5946,10 @@ static int tap_param_recv(Compiler *c, int recv) {
         const char *sn = cn == 1 && nt_kind(nt, cv[0]) == NK_SymbolNode ? nt_str(nt, cv[0], "value") : NULL;
         if (!sn || !sp_streq(sn, dn)) continue;
       }
-      const char *pn = block_param_name(c, blk, 0);
-      if (pn && sp_streq(pn, nm)) found = found == -1 ? r : -2;
+      for (int i = 0; i < 32 && found != -2; i++) {
+        const char *pn = mask >> i & 1 ? block_param_name(c, blk, i) : NULL;
+        if (pn && sp_streq(pn, nm)) found = found == -1 || found == r ? r : -2;
+      }
     }
   }
   return found < 0 ? -1 : found;
@@ -20229,7 +20232,17 @@ static int bare_new_bind_params(Compiler *c, int id, Scope *s) {
      version entry's arm reaches its version), which codegen calls there
      (emit_call_class_method_arms) and whose value the call answers */
   int un = cplan_user_new(c, id, cls);
-  if (un >= 0 && &c->scopes[un] != s && !c->scopes[un].yields) return bind_call_params(c, id, un);
+  if (un >= 0 && !c->scopes[un].yields) {
+    /* (and to each descendant's own `self.new` the call takes where self is
+       that descendant, cplan_bare_new_overrides) */
+    int *ks = sp_xmalloc(sizeof *ks * (size_t)c->nclasses), *ts = sp_xmalloc(sizeof *ts * (size_t)c->nclasses);
+    int nov = cplan_bare_new_overrides(c, id, s, cls, un, ks, ts);
+    changed = bind_call_params(c, id, un);
+    for (int i = 0; i < nov; i++)
+      if (!c->scopes[ts[i]].yields) changed |= bind_call_params(c, id, ts[i]);
+    free(ks); free(ts);
+    return changed;
+  }
   int si = cplan_hook_target(c, id, cls, "initialize", NULL), sl = cplan_hook_target(c, -1, cls, "initialize", NULL);
   int initmi = si >= 0 && si != sl ? si : sl;
   if (initmi >= 0) changed |= bind_call_params(c, id, initmi);
@@ -26420,6 +26433,22 @@ static void ple_mark_tail_literals(Compiler *c, int tail) {
   for (int q = 0; q < pl.nlit; q++) ple_escaped[pl.lit[q]] = 1;
   free(pl.lit);
 }
+typedef struct { Compiler *c; int any; } PleNames;
+static int ple_name_leaf(const VpLeaf *leaf, void *ud) {
+  PleNames *p = ud;
+  NodeKind k = leaf->kind == VPK_EXPR ? nt_kind(p->c->nt, leaf->node) : NK_NONE;
+  if (k == NK_LocalVariableReadNode || k == NK_InstanceVariableReadNode || nt_is_const_ref_kind(k)) p->any = 1;
+  return 0;
+}
+static int ple_ivar_has_reader(Compiler *c, int w) {
+  HolderRef h;
+  if (!holder_of_node_slot(c, w, &h) || h.cid < 0 || !h.name || h.name[0] != '@') return 0;
+  const char *rn = h.name + 1;
+  if (h.cls_slot) return comp_is_sg_reader(&c->classes[h.cid], rn);
+  for (int k = 0; k < c->nclasses; k++)
+    if (comp_is_reader(&c->classes[k], rn) && (k == h.cid || comp_ivar_index(&c->classes[k], h.name) >= 0)) return 1;
+  return 0;
+}
 static void ple_build(Compiler *c) {
   const NodeTable *nt = c->nt;
   int n = nt->count;
@@ -26470,19 +26499,17 @@ static void ple_build(Compiler *c) {
      `attr_reader :b` for one `initialize` writes): the caller of `V.b` has
      the type-erased proc, so the literal escapes. An instance ivar's reader
      may be declared by any class that has the slot (a subclass's). */
-  for (int i = 0; i < ple_npw; i++) {
-    if (ple_pw[i * 4] != 2) continue;
-    HolderRef h;
-    int w = ple_pw[i * 4 + 2];
-    if (!holder_of_node_slot(c, w, &h) || h.cid < 0 || !h.name || h.name[0] != '@') continue;
-    const char *rn = h.name + 1;
-    int hit = 0;
-    if (h.cls_slot) hit = comp_is_sg_reader(&c->classes[h.cid], rn);
-    else
-      for (int k = 0; k < c->nclasses && !hit; k++)
-        hit = comp_is_reader(&c->classes[k], rn) &&
-              (k == h.cid || comp_ivar_index(&c->classes[k], h.name) >= 0);
-    if (hit) ple_escaped[ple_pw[i * 4 + 3]] = 1;
+  for (int i = 0; i < ple_npw; i++)
+    if (ple_pw[i * 4] == 2 && ple_ivar_has_reader(c, ple_pw[i * 4 + 2])) ple_escaped[ple_pw[i * 4 + 3]] = 1;
+  /* (and the literal a name holds, written there: `@h = HANDLER` behind a reader hands out HANDLER's lambda) */
+  NT_FOREACH_KIND(nt, NK_InstanceVariableWriteNode, w) {
+    int val = nt_ref(nt, w, "value");
+    if (val < 0 || val >= n) continue;
+    PleNames pn = { c, 0 };
+    for_each_value_position(nt, val, VP_AND_LEFT | VPS_ALL, ple_name_leaf, &pn);
+    if (!pn.any || !ple_ivar_has_reader(c, w)) continue;
+    PleMark m = { c, -1 };
+    for_each_value_position(nt, val, VP_AND_LEFT | VPS_ALL, ple_mark_leaf, &m);
   }
   NT_FOREACH_KIND(nt, NK_CallNode, id) {
     int ca = nt_ref(nt, id, "arguments");
@@ -27104,10 +27131,10 @@ static int const_recv_cmethod_mi(Compiler *c, int call, int recv, const char *na
    (cplan_forwarded_yield_target), and through a call ymi hands its own `&blk` on
    to -- with the arguments it passes: visit(c, site, argv, argc, ctx) for
    each. Answers the OR of what visit answers. */
-int method_obj_block_sites_each(Compiler *c, int ymi, int call, int depth,
+static int method_obj_body_sites(Compiler *c, int ymi, int call, int depth,
                                 int (*visit)(Compiler *, int, const int *, int, void *), void *ctx) {
   const NodeTable *nt = c->nt;
-  int y = depth > 4 ? -1 : cplan_forwarded_yield_target(c, ymi);
+  int y = cplan_forwarded_yield_target(c, ymi);
   if (y < 0) return 0;
   int changed = 0;
   const int *sites = NULL;
@@ -27132,9 +27159,27 @@ int method_obj_block_sites_each(Compiler *c, int ymi, int call, int depth,
     if (r < 0 || nt_kind(nt, r) == NK_SelfNode) t = comp_self_call_mi(c, u, un);
     else if (ty_is_object(infer_type(c, r))) t = call_target(c, u, ty_object_class(infer_type(c, r)), un, 0, NULL);
     else t = const_recv_cmethod_mi(c, u, r, un);
-    if (t >= 0 && t != y) changed |= method_obj_block_sites_each(c, t, u, depth + 1, visit, ctx);
+    if (t != y) changed |= method_obj_block_sites_each(c, t, u, depth + 1, visit, ctx);
   }
   return changed;
+}
+
+/* Direct, forwarded and unnamed Method blocks all see the same sites.
+   Dispatch selects the handle's nearest method at run time. Each Ruby
+   body supplies yield sites, even when the callable is a proc. */
+int method_obj_block_sites_each(Compiler *c, int ymi, int call, int depth,
+                                int (*visit)(Compiler *, int, const int *, int, void *), void *ctx) {
+  if (depth > 4) return 0;
+  int recv = nt_ref(c->nt, call, "receiver");
+  if (recv >= 0 && infer_type(c, recv) == TY_IO) {
+    CplanIOArms io = cplan_io_arms(c, call, nt_str(c->nt, call, "name"), IO_TARGETS);
+    int changed = 0;
+    for (int i = 0; i < io.n; i++)
+      changed |= method_obj_body_sites(c, io.arm[i].mi, call, depth, visit, ctx);
+    free(io.arm);
+    if (io.block) return changed;
+  }
+  return method_obj_body_sites(c, ymi, call, depth, visit, ctx);
 }
 
 static int bind_method_obj_site(Compiler *c, int site, const int *argv, int argc, void *ctx) {
@@ -28208,18 +28253,20 @@ static int infer_block_params_call_arms(Compiler *c, const NodeTable *nt, int id
       int tmi = method_obj_target_mi(c, bmns[j]);
       if (tmi >= 0 && !method_call_param_shift(c, bmns[j], tmi)) bmns[ntgt++] = tmi;
     }
-    int ymi = -1;
+    int ymi = -1, io_block = 0;
     if (ntgt > 0) {
+      TyKind rt = recv < 0 ? TY_UNKNOWN : infer_type(c, recv);
       if (recv < 0) ymi = comp_self_call_mi(c, id, name);
-      else if (infer_type(c, recv) == TY_STRING) ymi = cplan_user_fresh(c, id).mi;
+      else if (rt == TY_IO) io_block = cplan_io_block(c, id, name).takes;
+      else if (rt == TY_STRING) ymi = cplan_user_fresh(c, id).mi;
       else if (sp_streq(name, "new") && (nt_is_const_ref_kind(nt_kind(nt, recv)))) {
         int cid = nt_str(nt, recv, "name") ? const_node_class_index(c, recv) : -1;
         if (cid >= 0) ymi = cplan_hook_target(c, id, cid, "initialize", NULL);
       }
-      else if (ty_is_object(infer_type(c, recv))) ymi = call_target(c, id, ty_object_class(infer_type(c, recv)), name, 0, NULL);
+      else if (ty_is_object(rt)) ymi = call_target(c, id, ty_object_class(rt), name, 0, NULL);
       else ymi = const_recv_cmethod_mi(c, id, recv, name);
     }
-    if (ymi >= 0 && cplan_forwarded_yield_target(c, ymi) >= 0) {
+    if (io_block || (ymi >= 0 && cplan_forwarded_yield_target(c, ymi) >= 0)) {
       for (int j = 0; j < ntgt; j++) changed |= bind_method_obj_block_sites(c, ymi, bmns[j], id);
       free(bmns);
       return changed | 2;
@@ -28665,11 +28712,23 @@ static int cs_proc_arm(const VpLeaf *leaf, void *ud) {
     a->changed = 1;
   return 0;
 }
+static int *cpn_walk, *cpn_depth, cpn_cap, cpn_cur;
 static int cs_type_proc_name(Compiler *c, int recv, const int *argv, int argc, int depth) {
   const NodeTable *nt = c->nt;
   int changed = 0;
   NodeKind rk = nt_kind(nt, recv);
   if (rk == NK_NONE) return 0;
+  if (depth == 0) cpn_cur++;
+  if (recv >= cpn_cap) {
+    int ncap = nt->count > recv ? nt->count : recv + 1;
+    cpn_walk = realloc(cpn_walk, ncap * sizeof *cpn_walk);
+    cpn_depth = realloc(cpn_depth, ncap * sizeof *cpn_depth);
+    memset(cpn_walk + cpn_cap, 0, (ncap - cpn_cap) * sizeof *cpn_walk);
+    cpn_cap = ncap;
+  }
+  /* a node this call site's walk already reached no deeper reaches nothing new: walking it again made a chain of defs' arms exponential */
+  if (cpn_walk[recv] == cpn_cur && cpn_depth[recv] <= depth) return 0;
+  cpn_walk[recv] = cpn_cur; cpn_depth[recv] = depth;
   /* The receiver is itself a proc/lambda literal -- e.g. a desugared inline
      `&->(x){...}` clone, whose params no var write would let us find -- so type
      its own params directly from the call args. */
@@ -28798,13 +28857,13 @@ static TyKind scan_block_param_type(Compiler *c, int id) {
   return TY_STRING;
 }
 
-/* Does plan p bind a String's, Symbol's, Float's or other builtin class's
-   reopening of tap, then or yield_self (`class Symbol; def then =
-   yield(5)`)? The method's yield, if any, types the block parameter;
-   typing it as the receiver as well never settled. (Object's and the
-   other roots' are cplan_root_reopen_call's.) */
-static int reopen_tap_plan(Compiler *c, int id, const CallPlan *p) {
+/* A user-defined tap, then or yield_self need not yield its receiver.
+   Leave the parameter to the method's block binding so inference settles. */
+static int user_tap_plan(Compiler *c, int id, const CallPlan *p) {
+  if (cplan_root_reopen_call(c, id, p)) return 1;
+  if (p->mi >= 0 && p->via == UC_INST && p->chain) return !c->scopes[p->mi].entry;
   if (p->mi < 0 || p->via != UC_REOPEN || cplan_root_reopen_owner(c, p)) return 0;
+  /* An IO receiver runs only a non-yielding reopen (reopen_override_block_ok). */
   int recv = nt_ref(c->nt, id, "receiver");
   if (recv >= 0 && comp_ntype(c, recv) == TY_IO)
     return cplan_io_block(c, id, nt_str(c->nt, id, "name")).overrides;
@@ -28982,12 +29041,10 @@ int infer_block_params(Compiler *c) {
     if (!yields_self && !has_tramp1 && !sp_streq(cname, "instance_eval")) continue;
     mtab_push_in(c, id);   /* (the call's own trampoline question) */
     TyKind rt = infer_type(c, recv);
-    /* a program's method on a root class that the plan binds takes the
-       block: its own yield types the parameter, not the receiver */
     int ver_tap_entry = 0;
     if (yields_self) {
       const CallPlan p = cplan_user_fresh(c, id);
-      if (cplan_root_reopen_call(c, id, &p) || reopen_tap_plan(c, id, &p)) continue;
+      if (user_tap_plan(c, id, &p)) continue;
       if (p.mi >= 0 && c->scopes[p.mi].entry) ver_tap_entry = 1;
     }
     /* An untyped receiver leaves the param untyped too -- body usage is what
@@ -29187,7 +29244,10 @@ int infer_block_params(Compiler *c) {
     if (nt_int(nt, id, "rt_probe", 0)) continue;  /* analysis-only respond_to? probe */
     int recv = nt_ref(nt, id, "receiver");
     /* (a boxed receiver may be a proc too: `#: untyped` on the attribute that holds it) */
-    if (recv < 0 || (infer_type(c, recv) != TY_PROC && infer_type(c, recv) != TY_POLY)) continue;
+    if (recv < 0) continue;
+    TyKind rt = infer_type(c, recv);
+    /* (not a boxed `[]`: that is nearly always a Hash or an Array, and following every one stalled a Rails app's analysis) */
+    if (rt != TY_PROC && (rt != TY_POLY || best == 2)) continue;
     int call_args = nt_ref(nt, id, "arguments");
     int argc = 0; const int *argv = NULL;
     if (call_args >= 0) argv = nt_arr(nt, call_args, "arguments", &argc);
@@ -29296,7 +29356,7 @@ int infer_block_params(Compiler *c) {
     if ((is_then_alias(name)) && p0) {
       /* (a program's method the plan binds yields it: its yield types it) */
       const CallPlan rp = cplan_user_fresh(c, id);
-      if (cplan_root_reopen_call(c, id, &rp) || reopen_tap_plan(c, id, &rp)) continue;
+      if (user_tap_plan(c, id, &rp)) continue;
       Scope *bs = comp_scope_of(c, block);
       LocalVar *plv = scope_local(bs, p0);
       if (plv && lv_is_handle_of(c, plv, rt)) continue;
