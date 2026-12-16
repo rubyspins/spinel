@@ -24784,6 +24784,21 @@ static int module_ffi_or_native_owns(Compiler *c, int ci, const char *name) {
   return c->n_native_funcs > 0 && comp_native_find(c, mod, name) >= 0;
 }
 
+/* Does class ci, or a class it descends from, declare `name` as a native
+   (C-backed) instance method? Such a method is not a scope, so call_target
+   does not see it, but it answers ahead of Object's private top-level def
+   of the same name (StringScanner#check with a `def check` at the top). */
+static int class_native_owns(Compiler *c, int ci, const char *name) {
+  if (ci < 0 || !name) return 0;
+  for (int i = 0; i < c->n_native_methods; i++) {
+    int k = c->native_methods[i].class_id;
+    if (c->native_methods[i].kind == 0 && c->native_methods[i].name && sp_streq(c->native_methods[i].name, name) &&
+        (k == ci || is_descendant(c, ci, k)))
+      return 1;
+  }
+  return 0;
+}
+
 /* Decision half of root/Object-reopening visibility refusal: sets out->kind =
    CVR_ROOT and fills its payload if refused, returning 1; returns 0 otherwise. */
 static int cplan_resolve_root_vis_refusal(Compiler *c, int id, int vrecv, TyKind vrt, int vcid,
@@ -24839,6 +24854,7 @@ static int cplan_resolve_root_vis_refusal(Compiler *c, int id, int vrecv, TyKind
   }
   else if (vcid >= 0) {
     if (vcid == oci && !stamped) return 0;
+    if (class_native_owns(c, vcid, vnm)) return 0;
     cname = class_ruby_name(c, vcid) ? class_ruby_name(c, vcid) : c->classes[vcid].name;
     boxed = rr.may_nil || is_immediate_class_name(cname);
   }

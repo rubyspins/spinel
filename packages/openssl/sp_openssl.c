@@ -1741,6 +1741,37 @@ const char *sp_ec_public_bytes(const char *curve, const char *priv) {
   return sp_ec_pub_buf;
 }
 
+/* k * P, uncompressed, for EC::Point#mul; an empty point means the group's
+   generator, which is EC::Group#generator (k = 1). k is any non-negative
+   big-endian scalar, as CRuby's Point#mul takes any BN: it is not a private
+   key, so it is not range-checked like sp_ec_scalar. A product at infinity
+   has no octets here and raises. */
+const char *sp_ec_point_mul(const char *curve, const char *point, const char *scalar) {
+  int flen = 0;
+  EC_GROUP *g = sp_ec_group(curve, &flen);
+  BIGNUM *k = NULL;
+  EC_POINT *p = NULL, *r = NULL;
+  size_t n = 0;
+
+  sp_ssl_errbuf[0] = 0;
+  if (!g) return sp_ec_fail("unknown or unsupported curve");
+  k = BN_bin2bn((const unsigned char *)scalar, (int)sp_str_byte_len(scalar), NULL);
+  if (k && sp_str_byte_len(point) > 0) p = sp_ec_peer(g, point, flen);
+  if (k && (sp_str_byte_len(point) == 0 || p) && (r = EC_POINT_new(g)) &&
+      (p ? EC_POINT_mul(g, r, NULL, p, k, NULL) : EC_POINT_mul(g, r, k, NULL, NULL, NULL)) &&
+      !EC_POINT_is_at_infinity(g, r))
+    n = EC_POINT_point2oct(g, r, POINT_CONVERSION_UNCOMPRESSED,
+                           (unsigned char *)sp_ec_pub_buf, (size_t)(1 + 2 * flen), NULL);
+
+  EC_POINT_free(r);
+  EC_POINT_free(p);
+  BN_clear_free(k);
+  EC_GROUP_free(g);
+  if (n != (size_t)(1 + 2 * flen)) return sp_ec_fail("EC_POINT_mul");
+  sp_ffi_bin_len = (int)n;
+  return sp_ec_pub_buf;
+}
+
 /* ECDH: the X coordinate of d * peer, field-width. That is the raw shared
    secret every protocol here means -- ECDH_compute_key's default KDF is the
    identity, so this is the same answer CRuby's dh_compute_key returns. */

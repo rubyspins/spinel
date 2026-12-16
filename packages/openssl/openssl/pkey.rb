@@ -86,6 +86,13 @@ module OpenSSL
         class Error < OpenSSLError; end
         def curve_name = @curve_name.dup
         def order = BN.new(Native.ec_group_order(@curve_name))
+        # The base point. Point#mul below is the only arithmetic on it.
+        def generator
+          point = Point.allocate
+          point.instance_variable_set(:@curve_name, String.new(@curve_name))
+          point.instance_variable_set(:@bytes, String.new(Native.ec_point_mul(@curve_name, "".b, "\x01".b).b))
+          point
+        end
         def initialize(curve)
           curve = curve.is_a?(Group) ? curve.curve_name : OpenSSL.send(:comparison_string, curve)
           raise ArgumentError, "string contains null byte" if curve.include?("\0")
@@ -119,6 +126,23 @@ module OpenSSL
           @curve_name = String.new(curve)
           @bytes = String.new(bytes)
           self
+        end
+
+        # k * self, for a non-negative Integer or BN k: CRuby's one-argument
+        # form, which SigV4a uses to derive a public key. CRuby's
+        # multi-scalar forms are not offered.
+        def mul(scalar)
+          raise Error, "EC point is not initialized" if @curve_name.nil? || @bytes.nil?
+          number = scalar.is_a?(BN) ? (scalar.instance_variable_get(:@value) || 0) : scalar
+          raise TypeError, "expected an Integer or OpenSSL::BN" unless number.is_a?(::Integer)
+          raise Error, "negative scalar" if number < 0
+          raise Error, "EC_POINT_mul" if number == 0
+          bytes = Native.ec_point_mul(@curve_name, @bytes, Native.bn_string(number, 2)).b
+          raise Error, Native.last_error if bytes.empty?
+          point = Point.allocate
+          point.instance_variable_set(:@curve_name, String.new(@curve_name))
+          point.instance_variable_set(:@bytes, String.new(bytes))
+          point
         end
 
         def to_octet_string(form)
@@ -170,7 +194,20 @@ module OpenSSL
       # An empty private half means "public only"; the two are never both
       # absent, and the private one wins when both are given, since the public
       # half derives from it.
-      def initialize(curve, private_key_bytes, public_key_bytes = "", point_conversion_form = 4, encoding_flags = 0)
+      #
+      # With one argument it is CRuby's EC.new(der_or_pem): the key is read
+      # as PKey.read reads it, and must be an EC key.
+      def initialize(curve, private_key_bytes = nil, public_key_bytes = "", point_conversion_form = 4, encoding_flags = 0)
+        if private_key_bytes.nil?
+          key = OpenSSL::PKey.read(curve)
+          raise ECError, "not an EC key" unless key.is_a?(EC)
+          @curve = key.curve
+          @point_conversion_form = key.instance_variable_get(:@point_conversion_form)
+          @encoding_flags = key.instance_variable_get(:@encoding_flags)
+          @private_key_bytes = key.private_key_bytes
+          @public_key_bytes = key.public_key_bytes
+          return
+        end
         @curve = curve
         @point_conversion_form = point_conversion_form
         @encoding_flags = encoding_flags

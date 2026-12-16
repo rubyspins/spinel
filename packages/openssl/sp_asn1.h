@@ -93,6 +93,7 @@ const char *sp_openssl_asn1_der(sp_int tag, const char *data, sp_int unused) {
     if (bits && sp_asn1_bits_set(bits, data, size, (int)unused))
       length = i2d_ASN1_BIT_STRING(bits, NULL);
   } else if (tag == V_ASN1_SEQUENCE) length = ASN1_object_size(1, (int)size, V_ASN1_SEQUENCE);
+  else if (tag == V_ASN1_OCTET_STRING) length = ASN1_object_size(0, (int)size, V_ASN1_OCTET_STRING);
   int ok = length > 0 && sp_x509_room(&sp_asn1_out, (size_t)length);
   if (ok) {
     unsigned char *out = (unsigned char *)sp_asn1_out.p;
@@ -100,7 +101,8 @@ const char *sp_openssl_asn1_der(sp_int tag, const char *data, sp_int unused) {
     else if (integer) ok = i2d_ASN1_INTEGER(integer, &out) == length;
     else if (bits) ok = i2d_ASN1_BIT_STRING(bits, &out) == length;
     else {
-      ASN1_put_object(&out, 1, (int)size, V_ASN1_SEQUENCE, V_ASN1_UNIVERSAL);
+      int constructed = tag == V_ASN1_SEQUENCE;
+      ASN1_put_object(&out, constructed, (int)size, (int)tag, V_ASN1_UNIVERSAL);
       memcpy(out, data, size);
     }
   }

@@ -1,3 +1,4 @@
+#include <sys/stat.h>
 /* codegen_call_module.c -- emit_call_body's arms of the builtin modules and their class methods (GC, Process, Math, Marshal, File, Dir, Time, ...).
    Moved from emit_call_body (codegen_call.c) unchanged: each function holds
    a run of its arms, in their order, and answers 1 when one emitted the call
@@ -425,6 +426,37 @@ static int emit_file_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         if (argc == 1) {
           /* binread answers BYTES (CRuby names them ASCII-8BIT); read answers text */
           int bin_r = is_bin || read_bin;
+          /* A library reading a file it ships beside its code, at a path that
+             folds at compile time (aws-sigv4's
+             File.read(File.expand_path('../VERSION', __dir__))): the bytes are
+             read now and compiled in, so the binary does not need the
+             library's directory where it runs. Only in a file require found
+             (not the program's own, which may mean a file beside the binary),
+             and only for a regular file of at most 1 MiB that exists now. */
+          int fid = (int)nt_int(nt, id, "node_file", 0);
+          char *folded = nt_file_tier(nt, fid) != SP_LIB_NONE ? an_fold_path_str(c, argv[0]) : NULL;
+          struct stat fst;
+          /* opened first and checked through the descriptor (fstat), so the
+             file read is the one checked */
+          FILE *fp = folded ? fopen(folded, "rb") : NULL;
+          if (fp && fstat(fileno(fp), &fst) == 0 && S_ISREG(fst.st_mode) && fst.st_size <= 1024 * 1024) {
+            char *data = sp_xmalloc((size_t)fst.st_size + 1);
+            size_t got = data ? fread(data, 1, (size_t)fst.st_size, fp) : 0;
+            int more = data && got == (size_t)fst.st_size && fgetc(fp) != EOF;
+            fclose(fp); fp = NULL;
+            if (data && got == (size_t)fst.st_size && !more) {
+              data[got] = 0;
+              if (bin_r) buf_puts(b, "sp_str_as_binary(");
+              else if (read_utf8) buf_puts(b, "sp_str_as_text(");
+              emit_str_literal_n(b, data, got, 0);
+              if (bin_r || read_utf8) buf_puts(b, ")");
+              free(data); free(folded);
+              return 1;
+            }
+            free(data);
+          }
+          if (fp) fclose(fp);
+          free(folded);
           /* an encoding: of UTF-8 is that whatever Encoding.default_external is */
           if (bin_r) buf_puts(b, "sp_str_as_binary(");
           else if (read_utf8) buf_puts(b, "sp_str_as_text(");
