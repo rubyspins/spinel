@@ -1267,6 +1267,13 @@ cli-opts-test: $(SPINEL) $(SPINEL_TIMEOUT)
 	$(SPINEL) -I test/require_load_path test/require_load_path/main.rb -o "$$tmp/lp" >"$$tmp/lp.out" 2>&1 && \
 	  "$$tmp/lp" 2>&1 | cmp -s - test/require_load_path/main.rb.expected || \
 	  { echo "cli-opts-test: FAIL (a file reached by -I require and by require_relative loaded twice, or a require naming the .rb found nothing)"; ok=0; }; \
+	mkdir -p "$$tmp/vgem/lib" "$$tmp/vapp"; echo "1.2.3" > "$$tmp/vgem/VERSION"; echo "beside" > "$$tmp/vapp/data.txt"; \
+	printf 'module VGem\n  VERSION = File.read(File.expand_path("../VERSION", __dir__)).strip\nend\n' > "$$tmp/vgem/lib/vgem.rb"; \
+	printf 'require "vgem"\nputs VGem::VERSION\nputs File.read(File.expand_path("data.txt", __dir__))\n' > "$$tmp/vapp/main.rb"; \
+	$(SPINEL) --strict-require -I "$$tmp/vgem/lib" "$$tmp/vapp/main.rb" -o "$$tmp/vapp/main" >"$$tmp/vapp.out" 2>&1 && \
+	  echo "9.9.9" > "$$tmp/vgem/VERSION" && echo "changed" > "$$tmp/vapp/data.txt" && \
+	  [ "$$("$$tmp/vapp/main" | tr '\n' ' ')" = "1.2.3 changed " ] || \
+	  { echo "cli-opts-test: FAIL (a library's File.read of a file it ships was not compiled in, or a program's own File.read was)"; sed -n 1,3p "$$tmp/vapp.out"; ok=0; }; \
 	mkdir -p "$$tmp/shadow/openssl"; printf 'module OpenSSL\n  def self.whoami = "project"\nend\n' > "$$tmp/shadow/openssl/openssl.rb"; \
 	printf 'require "openssl"\nputs OpenSSL.whoami\n' > "$$tmp/shadow.rb"; \
 	$(SPINEL) -I "$$tmp/shadow" "$$tmp/shadow.rb" -o "$$tmp/shadowbin" >"$$tmp/shadow.out" 2>&1 && [ "$$("$$tmp/shadowbin")" = "project" ] || \

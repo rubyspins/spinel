@@ -112,6 +112,7 @@ module OpenSSL
     native_func :ec_generate,     [:string],                   :cbinstr, "sp_ec_generate"
     native_func :ec_public_bytes, [:string, :string],          :cbinstr, "sp_ec_public_bytes"
     native_func :ec_dh,           [:string, :string, :string], :cbinstr, "sp_ec_dh"
+    native_func :ec_point_mul,    [:string, :string, :string], :cbinstr, "sp_ec_point_mul"
 
     # PKey.read: an EC or RSA key out of PEM or DER, as the half it carries
     # and the key's bytes. See openssl/pkey.rb.

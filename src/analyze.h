@@ -1618,6 +1618,8 @@ int an_subtree_may_lend_local(Compiler *c, int node, const char *vn);
 int refl_im_params_call(Compiler *c, int id);
 int an_indexed_each_source(const NodeTable *nt, int recv);
 void an_node_dir(const NodeTable *nt, int id, char *dir, size_t cap);
+/* A compile-time string (literal, String#+, __dir__, File.expand_path of those), malloc'd, or NULL. */
+char *an_fold_path_str(Compiler *c, int nid);
 const char *an_memo_reader_ivar(Compiler *c, int mi);
 
 /* Infer (and cache) the type of node `id`. Used during analysis; codegen

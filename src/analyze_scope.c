@@ -7364,6 +7364,10 @@ static char *ffi_fold_str(Compiler *c, int nid) {
   return NULL;
 }
 
+/* ffi_fold_str for codegen: File.read of a library's own file (see
+   codegen_call_module.c FOP_READ) folds its path the same way. */
+char *an_fold_path_str(Compiler *c, int nid) { return ffi_fold_str(c, nid); }
+
 /* Append `add` to a semicolon-joined per-module list, allocating the string or
    growing it in place. The ffi_lib and ffi_cflags merges share this. */
 void ffi_semi_append(char **slot, const char *add) {
