@@ -177,6 +177,12 @@ static int ic_calls(Compiler *c, int id, IcSink *s, IcMode mode) {
         if (qc ? sp_streq(qc, "Queue") : !ic_plain_receiver(c, id)) ic_push(s, "to_int", id, BCR_ARG, 0, NULL);
       }
     }
+    /* The socket extension converts direction, level and option names. */
+    if ((s->roles & BCR_ARG) && (sp_streq(name, "shutdown") || sp_streq(name, "getsockopt") ||
+                                 sp_streq(name, "setsockopt")) && !ic_plain_receiver(c, id)) {
+      ic_push(s, "to_str", id, BCR_ARG, 0, NULL);
+      ic_push(s, "to_int", id, BCR_ARG, 0, NULL);
+    }
     const BopCallback *any = NULL;
     int nany = bop_name_callbacks(name, &any);   /* the union over every receiver: no callback in it, none in a class's */
     if (nany == 0) return s->n;
@@ -208,12 +214,25 @@ int ic_node_calls_name(Compiler *c, int id, const char *name, int class_side) {
   return n == IC_ANY ? ic_core_callback(name, class_side) : n > 0;
 }
 
+/* A node whose === rows test a pattern it holds: an `in` clause, a pattern of patterns, a `=>` or `in` test */
+static int ic_pattern_host_kind(NodeKind k) {
+  switch (k) {
+  case NK_InNode: case NK_ArrayPatternNode: case NK_FindPatternNode: case NK_HashPatternNode: case NK_AlternationPatternNode:
+  case NK_CapturePatternNode: case NK_MatchPredicateNode: case NK_MatchRequiredNode:
+    return 1;
+  default:
+    return 0;
+  }
+}
 int ic_operand_host(Compiler *c, int op) {
   const NodeTable *nt = c->nt;
   const int *par = op >= 0 ? comp_parent_map(c) : NULL;
   for (int up = par ? par[op] : -1; up >= 0; up = par[up]) {
     NodeKind k = nt_kind(nt, up);
-    if (k == NK_CallNode || k == NK_SuperNode || k == NK_ForwardingSuperNode || k == NK_YieldNode || k == NK_WhenNode) return up;
+    if (k == NK_CallNode || k == NK_SuperNode || k == NK_ForwardingSuperNode || k == NK_YieldNode || k == NK_WhenNode ||
+        k == NK_EmbeddedStatementsNode || k == NK_EmbeddedVariableNode || ic_pattern_host_kind(k)) return up;
+    /* (`in K if g`: the guard's wrapper of the clause's pattern K) */
+    if (nt_is_cond_kind(k) && par[up] >= 0 && nt_kind(nt, par[up]) == NK_InNode && nt_unguarded_pattern(nt, up) == op) continue;
     if (k != NK_ArgumentsNode && k != NK_ParenthesesNode && k != NK_StatementsNode && k != NK_KeywordHashNode && k != NK_AssocNode) break;
   }
   return op;
@@ -321,6 +340,50 @@ int ic_runs_program_method(Compiler *c, int id) {
   return ic_plain_class(c, cls) && !object_instance_method_name(name);
 }
 
+/* Does program-method call `id` hand an object to a String parameter? The call converts the object through #to_str
+   (emit_obj_conv): the callback is the call's own, and the method the call runs never names it. */
+int ic_call_converts_to_str(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const char *name = nt_str(nt, id, "name");
+  if (!c->ic || !c->ic->typed || !name) return 0;
+  int an = 0; const int *av = nt_call_args(nt, id, &an);
+  int has_obj = 0;
+  for (int a = 0; a < an && !has_obj; a++) {
+    if (nt_kind(nt, av[a]) != NK_KeywordHashNode) { has_obj = ty_is_object(comp_ntype(c, av[a])); continue; }
+    int en = 0; const int *el = nt_arr(nt, av[a], "elements", &en);
+    for (int e = 0; el && e < en && !has_obj; e++) {
+      int val = nt_ref(nt, el[e], "value");
+      has_obj = val >= 0 && ty_is_object(comp_ntype(c, val));
+    }
+  }
+  if (!has_obj) return 0;
+  /* (the method the call plan binds, and the parameters the call's layout gives each argument) */
+  int mi = cplan_user_fresh(c, id).mi;
+  if (mi < 0) return 0;
+  Scope *m = &c->scopes[mi];
+  ArgLayout L;
+  call_layout(c, m, av, an, &L);
+  int hit = 0;
+  for (int i = 0; i < m->nparams && !hit; i++) {
+    LocalVar *lv = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
+    if (!lv || lv->type != TY_STRING) continue;
+    if (L.from[i] == ARG_BY_NAME && L.kwh >= 0) {
+      /* (a keyword the hash names by a literal symbol binds the parameter of that name) */
+      int en = 0; const int *el = nt_arr(nt, L.kwh, "elements", &en);
+      for (int e = 0; el && e < en && !hit; e++) {
+        int key = nt_ref(nt, el[e], "key"), val = nt_ref(nt, el[e], "value");
+        hit = key >= 0 && val >= 0 && nt_kind(nt, key) == NK_SymbolNode && nt_str(nt, key, "value") &&
+              sp_streq(nt_str(nt, key, "value"), m->pnames[i]) && ty_is_object(comp_ntype(c, val));
+      }
+      continue;
+    }
+    int a = layout_plain_arg(c, m, av, &L, i);
+    hit = a >= 0 && ty_is_object(comp_ntype(c, a));
+  }
+  arg_layout_free(&L);
+  return hit;
+}
+
 /* A value of a builtin type (cr_ty_builtin_value) calls a method of its
    builtin class, never one of a program's class: unless the program reopened a
    builtin class with a method of that name (the name is not one only plain
@@ -347,6 +410,9 @@ static int ic_boxed_builtin(Compiler *c, int node, const char *name) {
 
 static int ic_may_be_object(Compiler *c, int node, const char *name) {
   if (node < 0) return 1;
+  /* A yield shared by multiple splat sites may be builtin at the
+     first site and need a program object's to_a at another. */
+  if (nt_kind(c->nt, node) == NK_YieldNode && nt_int(c->nt, node, "splat_value", 0)) return 1;
   return !ic_builtin_only(c, comp_ntype(c, node), name) && !ic_boxed_builtin(c, node, name);
 }
 

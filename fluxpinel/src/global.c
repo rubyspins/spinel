@@ -363,8 +363,9 @@ static void fx_builtin_consts(void) {
     { "FNM_DOTMATCH", SP_FNM_DOTMATCH }, { "FNM_CASEFOLD", SP_FNM_CASEFOLD },
     { "FNM_EXTGLOB", SP_FNM_EXTGLOB }, { "FNM_SYSCASE", 0 }, { "FNM_SHORTNAME", 0 },
   };
+  FxClass *fconst = fx_builtin("File::Constants");
   for (size_t i = 0; i < sizeof file_ints / sizeof file_ints[0]; i++)
-    fx_const_set(file, sp_sym_intern(file_ints[i].name), sp_box_int(file_ints[i].v));
+    fx_const_set(fconst, sp_sym_intern(file_ints[i].name), sp_box_int(file_ints[i].v));
 
   /* the encoding bits that Regexp#options reports; re.c sets the others */
   FxClass *re = fx_builtin("Regexp");
@@ -760,7 +761,25 @@ static int fx_io_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp
       }
     }
     int rc;
-    FX_UNLOCKED(rc = buf ? ioctl(fd, req, buf) : ioctl(fd, req, val));
+    int ie = 0;
+#ifdef FIONBIO
+    extern void sp_io_nb_lock(void), sp_io_nb_unlock(void), sp_io_nb_flags_cleared(void);
+    int nb_req = (req == (unsigned long)FIONBIO);
+#endif
+    FX_UNLOCKED({
+#ifdef FIONBIO
+      if (nb_req) sp_io_nb_lock();
+#endif
+      rc = buf ? ioctl(fd, req, buf) : ioctl(fd, req, val);
+      ie = errno;
+#ifdef FIONBIO
+      if (nb_req) {
+        if (rc >= 0) sp_io_nb_flags_cleared();
+        sp_io_nb_unlock();
+      }
+#endif
+    });
+    errno = ie;
     if (rc < 0) {
       int e = errno;
       free(buf);

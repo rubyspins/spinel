@@ -208,7 +208,11 @@ typedef struct {
 static sp_int fx_sort_cmp(const FxSortCtx *c, sp_int i, sp_int j) {
   if (L.ctl != FX_CTL_NONE) return 0;
   sp_RbVal a = c->vals->data[i], b = c->vals->data[j];
-  if (c->blk) return fx_cmp_result(fx_y2(c->blk, a, b), a, b);
+  if (c->blk) {
+    /* a break or a return of the block: the sort ends with no more calls */
+    sp_RbVal y = fx_y2(c->blk, a, b);
+    return L.ctl != FX_CTL_NONE ? 0 : fx_cmp_result(y, a, b);
+  }
   if (c->keys) return fx_cmp(c->keys->data[i], c->keys->data[j]);
   return fx_cmp(a, b);
 }
@@ -1808,6 +1812,8 @@ static sp_RbVal fx_script_lines(const pm_node_t *n) {
   return sp_box_poly_array(a);
 }
 
+static int fx_proc_frozen(sp_RbVal r) { return r.tag == SP_TAG_OBJ && r.cls_id == SP_BUILTIN_PROC && r.v.p && ((FxProc *)r.v.p)->p.frozen; }
+
 static int fx_proc_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                         sp_RbVal *out) {
   FxProc *p = (FxProc *)r.v.p;
@@ -1819,6 +1825,18 @@ static int fx_proc_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, 
   if (FX_IS("curry") && argc <= 1) { *out = fx_curry(r, argc, argv); return 1; }
   if ((FX_IS(">>") || FX_IS("<<")) && argc == 1) { *out = fx_compose(r, name, argv[0], p->b.lambda); return 1; }
   if (argc == 0 && FX_IS("to_proc")) { *out = r; return 1; }
+  /* dup and clone: a Proc of its own with the same block */
+  if (argc == 0 && (FX_IS("dup") || FX_IS("clone"))) {
+    SP_GC_ROOT_RBVAL(r);
+    FxProc *q = (FxProc *)sp_gc_alloc(sizeof *q, NULL, fx_proc_scan);
+    *q = *(FxProc *)r.v.p;
+    q->p.cap = q;
+    if (FX_IS("dup")) q->p.frozen = 0;
+    q->p.origin = sp_proc_root(&((FxProc *)r.v.p)->p);
+    q->b.proc = q;
+    *out = sp_box_obj(q, SP_BUILTIN_PROC);
+    return 1;
+  }
   if (argc == 0 && FX_IS("lambda?")) { *out = sp_box_bool(p->b.lambda); return 1; }
   /* inspect and to_s of a Proc of a block: the file and the line, as
      CRuby writes them; any other Proc has the text of the runtime */
@@ -1864,6 +1882,8 @@ static int fx_is_method_value(sp_RbVal v) {
   return v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_METHOD && v.v.p;
 }
 
+static const char *fx_method_value_inspect(const FxMethodValue *mv);
+
 static void fx_method_value_scan(void *p) {
   FxMethodValue *mv = (FxMethodValue *)p;
   sp_mark_rbval(mv->recv);
@@ -1907,7 +1927,8 @@ static sp_RbVal fx_method_value_make(sp_RbVal recv, const FxMethod *m, sp_sym na
 /* The class or module that owns the method: of the program, else the one
    that gave an UnboundMethod, else the class of the receiver. */
 static const FxClass *fx_method_value_owner(const FxMethodValue *mv) {
-  if (mv->m) return mv->m->owner;
+  /* a class method of a class: the singleton class of the class */
+  if (mv->m) return mv->m->single ? fx_meta_of(mv->m->owner) : mv->m->owner;
   if (mv->klass) return mv->klass;
   /* a private method of Kernel (puts, format, require) that the class of
      the receiver does not replace */
@@ -1959,9 +1980,23 @@ static int fx_method_value_arity(const FxMethodValue *mv) {
   }
 }
 
+/* what p, to_s and interpolation print: rendered when asked, since the
+   receiver's inspect can raise or change, as CRuby's is run each time */
+static const char *fx_method_desc_hook(void *bm) {
+  return fx_method_value_inspect((const FxMethodValue *)bm);
+}
+
 /* The parameters of a def, as Method#inspect writes them. */
 static void fx_params_text(sp_String *o, const pm_parameters_node_t *ps) {
   if (!ps) return;
+  /* an unnamed *, ** and & together are written as (...) */
+  if (!ps->requireds.size && !ps->optionals.size && !ps->posts.size && !ps->keywords.size && ps->rest &&
+      PM_NODE_TYPE_P(ps->rest, PM_REST_PARAMETER_NODE) && !((const pm_rest_parameter_node_t *)ps->rest)->name &&
+      ps->keyword_rest && PM_NODE_TYPE_P(ps->keyword_rest, PM_KEYWORD_REST_PARAMETER_NODE) &&
+      !((const pm_keyword_rest_parameter_node_t *)ps->keyword_rest)->name && ps->block && !ps->block->name) {
+    sp_String_append(o, "...");
+    return;
+  }
   int n = 0;
 #define FX_SEP() (n++ ? sp_String_append(o, ", ") : (void)0)
   for (size_t i = 0; i < ps->requireds.size; i++) {
@@ -2129,22 +2164,30 @@ static sp_RbVal fx_method_value_params(const FxMethodValue *mv) {
   return sp_box_poly_array(a);
 }
 
-/* #<Method: C#name(params) file:line>; C.name for a method of a class,
-   and C(Owner)#name when another class defines it. A builtin method
-   shows (*) for its parameters. An UnboundMethod shows the class or
-   module that gave it. */
+/* #<Method: C#name(params) file:line>, as CRuby writes it: C.name for a
+   singleton method (the receiver of an object's), C(Owner)#name when
+   another class defines it, name(original) for an alias. A builtin method
+   shows (*) for its parameters, since the table has no parameter lists.
+   An UnboundMethod shows the class or module that defines the method. */
 static const char *fx_method_value_inspect(const FxMethodValue *mv) {
   const FxMethod *m = mv->m;
   sp_String *o = sp_String_new(mv->bm.unbound ? "#<UnboundMethod: " : "#<Method: ");
   SP_GC_ROOT(o);
-  int single = !mv->bm.unbound && mv->recv.tag == SP_TAG_CLASS && m && m->owner != fx_class_of(mv->recv);
-  const FxClass *k = mv->bm.unbound ? mv->klass : fx_class_of(mv->recv);
+  int meta = !mv->bm.unbound && m && mv->recv.tag == SP_TAG_CLASS && fx_find_smethod(fx_class_value(mv->recv), mv->name) == m;
+  int single = !mv->bm.unbound && m && m->owner && (m->owner->singleton || meta);
+  const FxClass *k = mv->bm.unbound ? (m ? m->owner : mv->klass) : fx_class_of(mv->recv);
   if (single) {
     sp_String_append(o, sp_poly_inspect(mv->recv));
+    const FxClass *home = m->owner->attached ? m->owner->attached : m->owner;
+    if (mv->recv.tag == SP_TAG_CLASS && home != fx_class_value(mv->recv)) {
+      sp_String_append(o, "(");
+      sp_String_append(o, home->name);
+      sp_String_append(o, ")");
+    }
     sp_String_append(o, ".");
   } else {
     sp_String_append(o, k->name);
-    if (m && m->owner != k) {
+    if (!mv->bm.unbound && m && m->owner != k) {
       sp_String_append(o, "(");
       sp_String_append(o, m->owner->name);
       sp_String_append(o, ")");
@@ -2152,9 +2195,11 @@ static const char *fx_method_value_inspect(const FxMethodValue *mv) {
     sp_String_append(o, "#");
   }
   sp_String_append(o, sp_sym_to_s(mv->name));
+  if (m && m->orig) sp_String_append(o, sp_sprintf("(%s)", sp_sym_to_s(m->orig)));
   sp_String_append(o, "(");
   if (!m) sp_String_append(o, "*");
   else if (m->kind == FX_M_DEF) fx_params_text(o, m->def->parameters);
+  else if (m->kind == FX_M_WRITER) sp_String_append(o, "_");
   sp_String_append(o, ")");
   if (m && m->kind == FX_M_DEF) {
     const pm_node_t *d = (const pm_node_t *)m->def;

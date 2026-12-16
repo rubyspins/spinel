@@ -43,7 +43,7 @@ static char *op_recv_text(Compiler *c, const BopCtx *x) {
           (BOPX_BOXED_USE, op_row_boxed). The
           kind is the row's result, or the call's type when the row has none.
           For a String Array's element, the handle $O names: the bytes of
-          it (SP_STR_B) unless the call is the raw read (typed_elem_read_raw)
+          it (sp_strbuf_read) unless the call is the raw read (typed_elem_read_raw)
      $h   the receiver held across the arguments (hold_recv_open, rooted
           in a temp of its C type): the hold opens before anything else is
           emitted or any temp is taken, and closes after the row's text
@@ -68,6 +68,9 @@ static char *op_recv_text(Compiler *c, const BopCtx *x) {
           class than a Numeric is "X can't be coerced into Float"
           (emit_float_coerce_expr)
      $iN  argument N as an sp_int (emit_int_expr)
+     $kN  argument N as an Array mutator's index, an sp_int that converts
+          after the frozen check of the receiver in _t$t
+          (emit_index_after_frozen)
      $oN  argument N as an IO offset, an sp_int whose nil CRuby words by
           NUM2OFFT (emit_int_expr_offt)
      $sN  argument N as a String (emit_str_expr)
@@ -141,7 +144,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
   int tn[7] = { 0, 0, 0, 0, 0, 0, 0 };
   Buf hb; memset(&hb, 0, sizeof hb);
   int held = strstr(tmpl, "$h") &&
-             hold_recv_open(c, x->recv, 0, c_type_name(x->rt), "SP_GC_ROOT", b, &hb);
+             hold_recv_open(c, x->recv, x->rt, b, &hb);
   for (int k = 0; k < 7; k++) {
     char pat[3] = { '$', tnames[k], 0 };
     if (strstr(tmpl, pat)) tn[k] = ++g_tmp;
@@ -162,16 +165,9 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
   for (const char *p = tmpl; *p; p++) {
     const char *tk = p[0] == '$' && p[1] ? strchr(tnames, p[1]) : NULL;
     if (p[0] == '$' && p[1] == 'r') {
-      /* (one-String mode: a String row's receiver is its bytes face,
-         whichever face its text has -- an `a || b` of handles) */
       int rface = x->rt == TY_STRING;
       if (!r && x->rtext) {
-        /* The ordinary bytes view of a native call has already read
-           its handle. A held temp may still be a handle itself. */
-        int read = rface && x->recv >= 0 && !arg_ran_first(x->recv, 0) &&
-                   repr_as_ty(c, x->recv) == TY_STRING && repr_native_call_handle(c, x->recv);
-        if (rface && !read) { Buf fb; memset(&fb, 0, sizeof fb); buf_printf(&fb, "SP_STR_B(%s)", x->rtext); r = fb.p; }
-        else r = sp_xstrdup(x->rtext);
+        r = sp_xstrdup(x->rtext);
         buf_puts(b, r);
       }
       else if (!r) {
@@ -184,7 +180,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       p++;
     }
     else if (p[0] == '$' && p[1] == 'S') {
-      if (x->rtext) buf_printf(b, "SP_STR_HDL(%s)", x->rtext);
+      if (x->rtext) buf_printf(b, x->t0 ? "%s" : "sp_strface_h_bytes(%s)", x->rtext);
       else emit_str_form_handle(c, x->recv, b);
       p++;
     }
@@ -220,7 +216,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       p++;
     }
     else if (p[0] == '$' && p[1] == 'g') {
-      emit_recv_rooted(c, x->recv, tn[0], "SP_GC_ROOT", b);
+      emit_recv_rooted(c, x->recv, tn[0], x->rt, b);
       p++;
     }
     else if (p[0] == '$' && p[1] == 'C') {
@@ -258,7 +254,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       /* a String Array's element is its handle: the node's text where it
          is the raw read, else the bytes */
       else if (typed_elem_is_handle(x->rt) && !typed_elem_read_raw(x->rt, x->id))
-        buf_puts(b, p[1] == '<' ? "SP_STR_B(" : ")");
+        buf_puts(b, p[1] == '<' ? "sp_strbuf_read(" : ")");
       p++;
     }
     /* `$[` ... `$]`: a row answering the plain value, lifted (sp_oint_of)
@@ -285,7 +281,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       buf_printf(b, "%d", tn[tk - tnames]);
       p++;
     }
-    else if (p[0] == '$' && p[1] && strchr("ebfFicoqsj", p[1]) &&
+    else if (p[0] == '$' && p[1] && strchr("ebfFikcoqsj", p[1]) &&
              p[2] >= '0' && p[2] <= '9' && p[2] - '0' < argc) {
       int a = argv[p[2] - '0'];
       switch (p[1]) {
@@ -297,6 +293,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
       case 'f': emit_float_expr(c, a, b); break;
       case 'F': emit_float_coerce_expr(c, a, b); break;
       case 'i': emit_int_expr(c, a, b); break;
+      case 'k': emit_index_after_frozen(c, a, tn[0], x->rt, 0, b); break;
       case 'o': emit_int_expr_offt(c, a, b); break;
       case 's': emit_str_expr(c, a, b); break;
       case 'c': emit_complex_coerce(c, a, b); break;
@@ -562,6 +559,27 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_FIBER_TRANSFER] = emit_op_fiber_transfer,
   [BOPE_FIBER_RAISE] = emit_op_fiber_raise,
   [BOPE_RATIONAL_ROUND] = emit_op_rational_round,
+  [BOPE_INT_ROUND] = emit_op_int_round,
+  [BOPE_INT_CHR] = emit_op_int_chr,
+  [BOPE_INT_AREF] = emit_op_int_aref,
+  [BOPE_INT_DIVMOD] = emit_op_int_divmod,
+  [BOPE_INT_DIV] = emit_op_int_div,
+  [BOPE_INT_GCD_LCM] = emit_op_int_gcd_lcm,
+  [BOPE_INT_MODULO] = emit_op_int_modulo,
+  [BOPE_INT_REMAINDER] = emit_op_int_remainder,
+  [BOPE_INT_GCDLCM] = emit_op_int_gcdlcm,
+  [BOPE_INT_CLAMP] = emit_op_int_clamp,
+  [BOPE_INT_DIGITS] = emit_op_int_digits,
+  [BOPE_INT_BITS] = emit_op_int_bits,
+  [BOPE_INT_CEILDIV] = emit_op_int_ceildiv,
+  [BOPE_INT_POW] = emit_op_int_pow,
+  [BOPE_INT_COERCE] = emit_op_int_coerce,
+  [BOPE_INT_EQL] = emit_op_int_eql,
+  [BOPE_FLOAT_TO_I] = emit_op_float_to_i,
+  [BOPE_FLOAT_CLAMP] = emit_op_float_clamp,
+  [BOPE_FLOAT_FDIV] = emit_op_float_fdiv,
+  [BOPE_FLOAT_EQL] = emit_op_float_eql,
+  [BOPE_FLOAT_EQQ] = emit_op_float_eqq,
   [BOPE_POLY_CASE_OPTIONS] = emit_op_poly_case_options,
   [BOPE_STR_SET_N] = emit_op_str_set_n,
   [BOPE_STR_AFFIX_ANY] = emit_op_str_affix_any,
@@ -706,6 +724,8 @@ static int emit_selected_op(Compiler *c, const BopCtx *x, int observe, Buf *b) {
 static int emit_builtin_op_ex(Compiler *c, int id, int recv, TyKind rt, const char *name,
                               const char *rtext, int t0, int stage, int observe, Buf *b) {
   if (recv < 0 && rt != BOP_KERNEL) return 0;
+  /* (grapheme_clusters, renamed chars: emit_scalar_call walks clusters) */
+  if (rt == TY_STRING && name && sp_streq(name, "chars") && node_is_grapheme(c->nt, id)) return 0;
   int argc = 0;
   const BuiltinOp *op = cplan_builtin_op_row(c, id, rt, name, stage, &argc);
   BopCtx x = { id, recv, argc, rt, name, op, rtext, t0 };
@@ -749,7 +769,10 @@ int emit_builtin_handle_call(Compiler *c, int id, Buf *b) {
   if (explicit_kernel) { buf_puts(b, "((void)("); emit_expr_for_effect(c, recv, b); buf_puts(b, "), "); }
   Repr r = repr_of(c, id);
   int box = !native_handle_wanted(c, id) && r.kind == RK_BOXED;
-  if (box) buf_puts(b, "SP_STR_BOX(");
+  /* (the row's handle read as its bytes where the call is: no native handle asked for) */
+  int wrap_b = !box && call_handle_read_as_bytes(c, id);
+  if (box) buf_puts(b, "sp_strface_box_h(");
+  else if (wrap_b) buf_puts(b, "sp_strbuf_read(");
   TyKind rt = op->recv == BOP_BOXED_FALLBACK ? TY_POLY : op->recv;
   BopCtx x = { id, recv, argc, rt, op->name, op, NULL, 0 };
   if (!emit_selected_op(c, &x, g_arm.send_split != id, b)) {
@@ -758,7 +781,7 @@ int emit_builtin_handle_call(Compiler *c, int id, Buf *b) {
     view_unwind(mark);
     return 0;
   }
-  if (box) buf_puts(b, ")");
+  if (box || wrap_b) buf_puts(b, ")");
   if (explicit_kernel) buf_puts(b, ")");
   return 1;
 }
@@ -776,7 +799,7 @@ int emit_builtin_boxed_fallback(Compiler *c, int id, int recv, const char *name,
   TyKind result = bop_native_result(op, TY_POLY);
   BopCtx x = { id, recv, argc, TY_POLY, name, op, rtext, 0 };
   if (ret_h ? (slot == TY_STRING && slot_h) : (!slot_h && result == slot)) return emit_selected_op(c, &x, 0, b);
-  if (ret_h) buf_puts(b, slot == TY_POLY ? "SP_STR_BOX(" : "SP_STR_B(");
+  if (ret_h) buf_puts(b, slot == TY_POLY ? "sp_strface_box_h(" : "sp_strbuf_read(");
   else buf_puts(b, slot_h ? "sp_poly_as_strbuf(" : "sp_poly_to_s(");
   emit_selected_op(c, &x, 0, b);
   buf_puts(b, ")");
@@ -817,7 +840,7 @@ int emit_builtin_op_arm_boxed(Compiler *c, int id, int recv, TyKind rt, const ch
   BopCtx x = { id, recv, argc, rt, name, op, NULL, 0 };
   if (!emit_selected_op(c, &x, 0, &ab)) { free(ab.p); return 0; }
   if (res == TY_POLY) buf_puts(b, ab.p ? ab.p : "sp_box_nil()");
-  else emit_boxed_text(c, res, ab.p ? ab.p : "", b);
+  else emit_boxed_repr(c, repr_rendered(c, res, bop_returns_handle(op)), ab.p ? ab.p : "", b);
   free(ab.p);
   return 1;
 }
@@ -832,7 +855,7 @@ int emit_builtin_kernel_dispatch_arm(Compiler *c, int id, const char *name, TyKi
   if (read) {
     Buf arm = {0};
     int emitted = emit_selected_op(c, &x, 0, &arm);
-    if (emitted) buf_printf(b, "SP_STR_B(%s)", arm.p);
+    if (emitted) buf_printf(b, "sp_strbuf_read(%s)", arm.p);
     free(arm.p);
     return emitted;
   }

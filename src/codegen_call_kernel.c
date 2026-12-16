@@ -294,8 +294,12 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
     if (op == KCONV_INTEGER) {
       const char *fn = kr.big ? "sp_poly_Integer_big" : kr.kind == RK_BOXED ? "sp_kernel_Integer_val" : "sp_poly_Integer_ex";
       int ko = !kr.big && kr.kind != RK_BOXED && kr.as_ty == TY_INT;
-      buf_printf(b, "%s%s(sp_PolyArray_get(_ka%d, 0), _ka%d->len > 1 ? sp_poly_arg_int_chk(sp_PolyArray_get(_ka%d, 1)) : 0, 1)%s; })",
-                 ko ? "sp_oint_arg(" : "", fn, ta, ta, ta, ko ? ")" : "");
+      /* (the value read first and held: the base's #to_int runs after it, as CRuby reads its arguments in order,
+         and may change the Array) */
+      buf_printf(b, "sp_RbVal _kv%d = sp_PolyArray_get(_ka%d, 0); SP_GC_ROOT_RBVAL(_kv%d); "
+                    "sp_int _kb%d = _ka%d->len > 1 ? sp_poly_arg_int_chk(sp_PolyArray_get(_ka%d, 1)) : 0; ",
+                 ta, ta, ta, ta, ta, ta);
+      buf_printf(b, "%s%s(_kv%d, _kb%d, 1)%s; })", ko ? "sp_oint_arg(" : "", fn, ta, ta, ko ? ")" : "");
     }
     else {
       int fb = kr.kind == RK_BOXED;
@@ -360,9 +364,8 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
         else buf_printf(b, result.kind == RK_BOXED ? "sp_poly_flo_domain_ck(%s.v); sp_box_f_to_int(%s.v); })"
                                           : "sp_poly_flo_domain_ck(%s.v); sp_float_fit_i(%s.v); })", ref, ref);
       }
-      /* (a String the share rule holds as a handle reads as its bytes: it
-         fell to the TypeError below, `Integer($&)` held in a local under
-         --int-overflow=promote) */
+      /* Integer reads the bytes of a String argument, including a
+         local holding $& under --int-overflow=promote. */
       else if (at == TY_STRING && repr_of(c, id).kind == RK_BOXED) {   /* promote mode: a Bignum past sp_int */
         buf_puts(b, "sp_str_to_i_promote(");
         emit_expr(c, av[0], b);
@@ -383,6 +386,8 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
                         : "; sp_poly_flo_domain_ck(_t%d); sp_float_fit_i(_t%d); })", tf, tf);
       }
       else if (at == TY_NIL) { buf_puts(b, "((void)("); emit_expr_for_effect(c, av[0], b); buf_puts(b, "), sp_raise_cls(\"TypeError\", \"can't convert nil into Integer\"), (sp_int)0)"); }  /* #2514 */
+      /* (boxed, promote mode's: a String past sp_int is a Bignum) */
+      else if (at == TY_POLY && repr_of(c, id).kind == RK_BOXED) emit_kconv_call(c, id, av, ac, 1, b);
       else if (at == TY_POLY) { buf_puts(b, "sp_poly_Integer("); emit_expr(c, av[0], b); buf_puts(b, ")"); }
       else if (at == TY_INT || at == TY_UNKNOWN) { buf_puts(b, "("); emit_expr(c, av[0], b); buf_puts(b, ")"); }
       /* Kernel#Integer converts anything answering #to_int, and a Rational or
@@ -536,9 +541,10 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
         return 1;
       }
       buf_printf(b, "({ sp_%sArray *_t%d = sp_%sArray_new(); SP_GC_ROOT(_t%d); ", ak, t, ak, t);
-      if (at == TY_STRING) {   /* (a String Array holds the String's handle, of either face) */
-        Buf sb; memset(&sb, 0, sizeof sb); emit_expr(c, av[0], &sb);
-        emit_kind_push(c, b, ak, t, sb.p ? sb.p : "NULL"); free(sb.p);
+      if (at == TY_STRING) {
+        emit_array_entry(b, ak, "push"); buf_printf(b, "(_t%d, ", t);
+        emit_strbuf_handle_of(c, av[0], b);
+        buf_puts(b, ")");
       }
       else {
         emit_elem_entry(b, 0, array_kind_ty(ak), ak, "push", ""); buf_printf(b, "(_t%d, ", t);
@@ -682,9 +688,9 @@ int emit_op_kernel_format(Compiler *c, const BopCtx *x, Buf *b) {
      optcarrot-layout-sensitive. Only a format whose representation may be nil
      (repr_of's may_nil) is checked. */
   if (!repr_of(c, av[0]).may_nil)
-    buf_printf(b, "%s(SP_STR_B(_t%d), _t%d)", str_format_fn(c, av[0]), tf, ta);
+    buf_printf(b, "%s(_t%d, _t%d)", str_format_fn(c, av[0]), tf, ta);
   else
-    buf_printf(b, "sp_str_format_polyarr(sp_str_arg_not_nil(SP_STR_B(_t%d)), _t%d)", tf, ta);
+    buf_printf(b, "sp_str_format_polyarr(sp_str_arg_not_nil(_t%d), _t%d)", tf, ta);
   return 1;
   return 0;
 }
@@ -773,7 +779,7 @@ int emit_op_kernel_rand(Compiler *c, const BopCtx *x, Buf *b) {
       int tf = ++g_tmp, tn = ++g_tmp;
       buf_printf(b, "({ double _t%d = ", tf); emit_float_expr(c, av[0], b);
       buf_printf(b, "; if (!isfinite(_t%d)) sp_raise_cls(\"FloatDomainError\","
-                    " isnan(_t%d) ? \"NaN\" : \"Infinity\");", tf, tf);
+                    " isnan(_t%d) ? \"NaN\" : _t%d < 0 ? \"-Infinity\" : \"Infinity\");", tf, tf, tf);
       buf_printf(b, " sp_int _t%d = (sp_int)_t%d; if (_t%d < 0) _t%d = -_t%d;"
                     " _t%d > 0 ? sp_box_int(sp_krand_below(_t%d))"
                     " : sp_box_float(sp_krand_float()); })",
@@ -983,13 +989,14 @@ int emit_op_kernel_process(Compiler *c, const BopCtx *x, Buf *b) {
   }
 }
 
-/* Kernel#select, #gets and #readline (BOPE_KERNEL_INPUT) */
+/* Kernel#select, #gets, #readline and #readlines (BOPE_KERNEL_INPUT) */
 int emit_op_kernel_input(Compiler *c, const BopCtx *x, Buf *b) {
-  enum { KIN_NONE = 0, KIN_SELECT, KIN_GETS, KIN_READLINE };
+  enum { KIN_NONE = 0, KIN_SELECT, KIN_GETS, KIN_READLINE, KIN_READLINES };
   static const KernelOpRow k_input_ops[] = {
-    {"select",   KIN_SELECT},
-    {"gets",     KIN_GETS},
-    {"readline", KIN_READLINE},
+    {"select",    KIN_SELECT},
+    {"gets",      KIN_GETS},
+    {"readline",  KIN_READLINE},
+    {"readlines", KIN_READLINES},
   };
   int id = x->id, recv = x->recv, argc = x->argc;
   const char *name = x->name;
@@ -1002,6 +1009,12 @@ int emit_op_kernel_input(Compiler *c, const BopCtx *x, Buf *b) {
     return recv < 0 ? emit_io_select(c, argc, argv, b) : 0;
 
   if (!kernel_fn_reaches(c, id, recv, name)) return 0;
+  /* Kernel#readlines is ARGF.readlines: every line left, under the
+     separator, limit and chomp: it is given */
+  if (op == KIN_READLINES) {
+    if (!emit_argf_line_args(c, name, argc, argv, b)) buf_puts(b, "sp_argf_readlines()");
+    return 1;
+  }
   /* Kernel#gets reads the next line of ARGF, as `ARGF.gets` does; nil at
      end of input. Only the bare form (a separator, limit or `chomp:`
      would be dropped here), and only in the programs comp_bare_gets_is_argf
@@ -1287,9 +1300,11 @@ int emit_op_kernel_output(Compiler *c, const BopCtx *x, Buf *b) {
       }
       /* nil while $VERBOSE is nil (warn_text 2: the program assigns it),
          once the messages have run */
-      LocalVar *verb = nt_int(nt, id, "warn_text", 0) == 2 ? comp_gvar(c, "VERBOSE") : NULL;
-      if (verb && verb->type == TY_POLY) buf_printf(b, "if (sp_poly_nil_p(gv_VERBOSE)) _t%d = NULL; ", ta);
-      else if (verb && verb->type == TY_NIL) buf_printf(b, "_t%d = NULL; ", ta);
+      HolderRef vh;
+      if (nt_int(nt, id, "warn_text", 0) == 2 && holder_gvar(c, "VERBOSE", &vh)) {
+        if (vh.r.as_ty == TY_POLY) buf_printf(b, "if (sp_poly_nil_p(gv_VERBOSE)) _t%d = NULL; ", ta);
+        else if (vh.r.as_ty == TY_NIL) buf_printf(b, "_t%d = NULL; ", ta);
+      }
       buf_printf(b, "_t%d; })", ta);
       return 1;
     }
@@ -1446,6 +1461,7 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
       g_ie_res_poly = (bt == TY_POLY);   /* box a scalar `break <v>` into the poly slot */
       char lb_buf[32]; snprintf(lb_buf, sizeof lb_buf, "_t%d", t);
       g_loop_break_var = lb_buf;
+      g_loop_break_ty = bt;
       int lbody = nt_ref(nt, blk, "body");
       emit_stmts(c, lbody, g_pre, ind + 1);
       if (frame) g_exc_frame_depth--;
@@ -1457,6 +1473,10 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
         emit_indent(g_pre, g_indent); buf_puts(g_pre, "else {\n");
         emit_indent(g_pre, g_indent + 1); buf_puts(g_pre, "sp_exc_top--;\n");
         emit_indent(g_pre, g_indent + 1); buf_puts(g_pre, "sp_gc_nroots = sp_exc_rootmark[sp_exc_top];\n");
+        /* a non-local unwind (a break to a scope outside the loop) passes
+           through, as in the statement form (codegen_iter.c) */
+        emit_indent(g_pre, g_indent + 1);
+        buf_puts(g_pre, "if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();\n");
         emit_indent(g_pre, g_indent + 1);
         buf_puts(g_pre, "if (!sp_exc_cls_matches((const char *)sp_last_exc_cls, \"StopIteration\")) { sp_pending_exc_obj = sp_exc_obj[sp_exc_top]; sp_raise_cls(sp_exc_cls[sp_exc_top], sp_exc_msg[sp_exc_top]); }\n");
         /* the loop's value is the exhausted iteration's result (#3588) */
@@ -1604,8 +1624,9 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
         LocalVar *clv = csc ? scope_local(csc, bp0) : NULL;
         emit_indent(g_pre, g_indent);
         /* (one representation: in the parameter slot's face) */
-        buf_printf(g_pre, "lv_%s = %s_ctagh%d);\n", rename_local(bp0),
-                   str_slot_face_open(repr_of_slot(c, clv).handle), t);
+        int clh = repr_of_slot(c, clv).handle;
+        buf_printf(g_pre, "lv_%s = %s_ctagh%d%s;\n", rename_local(bp0),
+                   str_handle_face_open(clh), t, str_handle_face_close(clh));
       }
     }
     if (tag_kind >= 0) {
@@ -1636,9 +1657,7 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
     emit_block_lead(c, body, bn - 1, g_pre, g_indent + 1);
     if (bn > 0) {
       int last = bb[bn - 1];
-      const char *lnm = nt_kind(nt, last) == NK_CallNode ? nt_str(nt, last, "name") : NULL;
-      int last_throw = (lnm && is_throw_name(lnm) && nt_ref(nt, last, "receiver") < 0 &&
-                        cplan_user_fresh(c, last).mi < 0);
+      int last_throw = cplan_kernel_diverges(c, last, g_ie_class_id, g_emitting_class_id);
       Repr lr = repr_of(c, last);
       TyKind lt = lr.as_ty;
       /* TY_NIL includes a tail `loop { throw ... }` (a break-less loop
@@ -1659,7 +1678,8 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
           emit_unbox_text(c, bt, ub.p ? ub.p : "sp_box_nil()", &cvb);
           free(ub.p);
         }
-        else emit_expr(c, last, &cvb);
+        /* (an object of a class below the catch's value's: the store spells the cast) */
+        else emit_expr_slot(c, last, bt, &cvb);
         g_indent = sv_ind;
         emit_indent(g_pre, g_indent + 1);
         buf_printf(g_pre, "_t%d = %s;\n", t, cvb.p ? cvb.p : "0");
@@ -1690,7 +1710,7 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
     }
     else {
       buf_printf(g_pre, "_t%d = ", t);
-      emit_unbox_text(c, bt, "sp_catch_val[sp_catch_top]", g_pre);
+      emit_unbox_nilable_text(c, bt, "sp_catch_val[sp_catch_top]", g_pre);
       buf_puts(g_pre, ";\n");
     }
     emit_indent(g_pre, g_indent); buf_puts(g_pre, "}\n");
@@ -1730,11 +1750,11 @@ int emit_op_kernel_flow(Compiler *c, const BopCtx *x, Buf *b) {
     if (nt_kind(nt, argv[0]) != NK_SplatNode &&
         repr_of(c, argv[0]).as_ty == TY_STRING &&
         (recv < 0 ? !cplan_has_method(c, id, -1, name, CT_INCLUDED)
-                  : an_kernel_backtick_recv(c, id, recv, 0, g_poly_builtin_arm && g_pd_skip == id))) {
+                  : an_kernel_backtick_recv(c, id, recv, 0, view_builtin_arm_call(id)))) {
       /* self in the default can be a BasicObject subclass's instance, which
          has no Kernel#`: it raises, as CRuby does */
       Buf gb; memset(&gb, 0, sizeof gb);
-      if (recv >= 0 && g_poly_builtin_arm && g_pd_skip == id) {
+      if (recv >= 0 && view_builtin_arm_call(id)) {
         Buf rb; memset(&rb, 0, sizeof rb);
         emit_expr(c, recv, &rb);
         const char *rv = rb.p ? rb.p : "sp_box_nil()";
@@ -1810,10 +1830,10 @@ int emit_op_kernel_require(Compiler *c, const BopCtx *x, Buf *b) {
       return 1;
     }
     Repr ar = repr_of(c, av[0]);
-    buf_puts(b, "sp_require_search(sp_str_or_empty(SP_STR_B(");
+    buf_puts(b, "sp_require_search(sp_str_or_empty(");
     if (ar.as_ty == TY_STRING) emit_expr(c, av[0], b);
     else { buf_puts(b, "sp_poly_arg_path("); emit_boxed(c, av[0], b); buf_puts(b, ")"); }
-    buf_puts(b, ")), sp_load_candidates, sp_nload_candidates, ");
+    buf_puts(b, "), sp_load_candidates, sp_nload_candidates, ");
     if (rel) {
       const char *fp = eval_fp;
       if (!fp) {
@@ -2318,7 +2338,7 @@ int emit_call_kernel_flow_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
         /* the default is an argument: it evaluates whether or not the
            variable is set, before the lookup */
         if (argc >= 2) {
-          buf_puts(b, "; "); emit_ctype_h(c, fpoly ? TY_POLY : TY_STRING, fhandle, b);
+          buf_puts(b, "; "); emit_repr_ctype(c, repr_rendered(c, fpoly ? TY_POLY : TY_STRING, fhandle), b);
           buf_printf(b, " _t%d = ", td);
           if (fhandle) emit_strbuf_handle_of(c, argv[1], b);
           else if (fpoly) emit_boxed(c, argv[1], b);
@@ -2326,9 +2346,9 @@ int emit_call_kernel_flow_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
           if (fhandle) buf_printf(b, "; SP_GC_ROOT(_t%d)", td);
         }
         /* the name is checked after the default evaluates, as CRuby does */
-        buf_printf(b, "; const char *_t%d = getenv(%s%s_t%d%s%s); ", tk, env_str_checked(c, argv[0]) ? "sp_env_chk(" : "",
-                   "SP_STR_B(", tky, ")", env_str_checked(c, argv[0]) ? ", 0)" : "");
-        emit_ctype_h(c, fpoly ? TY_POLY : TY_STRING, fhandle, b);
+        buf_printf(b, "; const char *_t%d = getenv(%s_t%d%s); ", tk, env_str_checked(c, argv[0]) ? "sp_env_chk(" : "",
+                   tky, env_str_checked(c, argv[0]) ? ", 0)" : "");
+        emit_repr_ctype(c, repr_rendered(c, fpoly ? TY_POLY : TY_STRING, fhandle), b);
         buf_printf(b, " _t%d = _t%d ? ", tv, tk);
         if (fhandle) buf_printf(b, "sp_String_new_shared(sp_env_str(_t%d)) : ", tk);
         else if (fpoly) buf_printf(b, "sp_box_str_new(sp_env_str(_t%d)) : ", tk);
@@ -2337,7 +2357,7 @@ int emit_call_kernel_flow_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
         else
           /* no default: CRuby raises KeyError naming the key. Route it through
              sp_raise_key_not_found so the key is staged for #key (#3027). */
-          buf_printf(b, "(sp_raise_key_not_found(SP_STR_BOX(_t%d)), %s)", tky,
+          buf_printf(b, "(sp_raise_key_not_found(sp_box_str_new(_t%d)), %s)", tky,
                      fhandle ? "(sp_String *)0" : fpoly ? "sp_box_nil()" : "(const char *)0");
         buf_printf(b, "; _t%d; })", tv);
         return 1;

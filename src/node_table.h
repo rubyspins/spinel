@@ -32,18 +32,24 @@
    sp_field_disc("receiver") is computed at compile time. */
 #if defined(__GNUC__) || defined(__clang__)
 #define NT_INLINE static inline __attribute__((always_inline))
+/* The by-name scans behind the fast paths stay out of line: inlined at each
+   of the ~25k call sites they cost the C compiler far more than the call
+   costs at run time. */
+#define NT_COLD static __attribute__((noinline, unused))
+/* Folded by the compiler's front end for a literal key, with no loop to
+   unroll at each inlined call site. */
+#define NT_KEY_EQ(a, b) (__builtin_strcmp((a), (b)) == 0)
 #else
 #define NT_INLINE static inline
+#define NT_COLD static
+#define NT_KEY_EQ(a, b) (strcmp((a), (b)) == 0)
 #endif
 #define SP_FIELD_DISC(k, klen) ((unsigned)(unsigned char)(k)[0] | ((unsigned)(klen) << 8))
 NT_INLINE unsigned sp_field_disc(const char *k) {
   return SP_FIELD_DISC(k, __builtin_strlen(k));
 }
 NT_INLINE int nt_key_eq(const char *a, const char *b) {
-  for (;; a++, b++) {
-    if (*a != *b) return 0;
-    if (*a == 0) return 1;
-  }
+  return NT_KEY_EQ(a, b);
 }
 /* A call rename nt_node_swap_str or nt_node_restore_str made: the name it
    replaced and the one it set, or cut when either did not fit. */
@@ -131,17 +137,12 @@ typedef struct {
 _Static_assert(sizeof(void *) == 8 ? sizeof(SpNode) == 128 : sizeof(SpNode) <= 128,
                "SpNode fits in 2 cache lines (128 bytes)");
 
-/* Parse inputs for each closed autoload registration. The Compiler's copy
-   adds the load record's slot and declaration ownership. */
-typedef struct { int node, file, slot, first; char *name, *path; } AutoloadRegistration;
-
 /* Candidate graph file ids for a computed LoadNode (`how == "set"`).
    Stored off-node instead of dynamic `"cand_%d"` int fields (and off
    `nd->a[]`, which nt_child_next iterates as child node ids). */
 typedef struct { int node; int *files; int n; } LoadCands;
 
 typedef struct {
-  AutoloadRegistration *autoloads; int nautoloads, cautoloads;
   LoadCands *load_cands; int nload_cands, cload_cands;
   SpNode *nodes;
   int count;           /* number of allocated node slots */
@@ -215,6 +216,7 @@ typedef struct {
      it (elab_adopted): without either, the record places only the nodes
      appended since (lr_points_extend). */
   int elab_mark;
+  int elab_low_edit;   /* lowest id >= elab_mark edited since last build/extend, or INT_MAX */
   unsigned char elab_touched, elab_adopted;
   /* The last NT_RENAME_LOG of the renames rename_version counts, by that
      count: the name each replaced and the one it set (nt_renames_spare). */
@@ -722,11 +724,6 @@ void nt_dump(const NodeTable *nt, FILE *out);
 /* A hash of every node's type, content and fields (SPINEL_LOWER_CHECK). */
 unsigned long long nt_content_hash(const NodeTable *nt);
 
-void nt_add_autoload(NodeTable *nt, int node, int file, const char *name, const char *path);
-/* Does a registration of the program name constant `name`? A defined? of it
-   is then the run time's question until the load record answers it at the
-   read (elab_autoload_read): "constant" while the registration is pending. */
-int nt_autoload_named(const NodeTable *nt, const char *name);
 void nt_add_load_cands(NodeTable *nt, int node, const int *files, int n);
 const int *nt_load_cands(const NodeTable *nt, int node, int *out_n);
 void nt_free(NodeTable *nt);
@@ -843,6 +840,8 @@ void nt_low_watch(NodeTable *nt);
 void nt_sof_watch(NodeTable *nt);
 /* Start watching the nodes below the count for the load record (elab_mark). */
 void nt_elab_watch(NodeTable *nt);
+/* Reset elab_low_edit after an incremental lr_points_extend. */
+void nt_elab_ext_watch(NodeTable *nt);
 /* A new ConstantPathNode `parent::name` (`::name` for parent -1), its place
    copied from like, named and linked as it is made. Its making bumps no
    const_ver, as nt_new_node's append of a constant read does not: no
@@ -916,12 +915,12 @@ NT_INLINE unsigned short nt_str_cflag(const char *key) {
 NT_INLINE int nt_is_name_key(const char *key) {
   return nt_key_eq(key, "name");
 }
-static inline const char *nt_str_cold(const SpNode *nd, const char *key, unsigned d) {
+NT_COLD const char *nt_str_cold(const SpNode *nd, const char *key, unsigned d) {
   for (int j = 0; j < nd->ns; j++)
     if (nd->s[j].disc == d && sp_streq(nd->s[j].key, key)) return nd->s[j].val;
   return NULL;
 }
-static inline const char *nt_str_d(const NodeTable *nt, int id, const char *key, unsigned d) {
+NT_COLD const char *nt_str_d(const NodeTable *nt, int id, const char *key, unsigned d) {
   NT_WORK();
   if (id < 0 || id >= nt->count) return NULL;
   return nt_str_cold(&nt->nodes[id], key, d);
@@ -944,12 +943,12 @@ NT_INLINE const char *nt_str(const NodeTable *nt, int id, const char *key) {
 /* Overwrite an existing string field's value (no-op if the key is absent).
    Returns 1 if the field was found and updated. */
 int         nt_set_str(NodeTable *nt, int id, const char *key, const char *val);
-static inline size_t nt_str_len_cold(const SpNode *nd, const char *key, unsigned d) {
+NT_COLD size_t nt_str_len_cold(const SpNode *nd, const char *key, unsigned d) {
   for (int j = 0; j < nd->ns; j++)
     if (nd->s[j].disc == d && sp_streq(nd->s[j].key, key)) return nd->s[j].val_len;
   return 0;
 }
-static inline size_t nt_str_len_d(const NodeTable *nt, int id, const char *key, unsigned d) {
+NT_COLD size_t nt_str_len_d(const NodeTable *nt, int id, const char *key, unsigned d) {
   if (id < 0 || id >= nt->count) return 0;
   return nt_str_len_cold(&nt->nodes[id], key, d);
 }
@@ -999,12 +998,12 @@ NT_INLINE int nt_cflag_slot(const char *key) {
   if (nt_key_eq(key, "implicit_it")) return 13;
   return -1;
 }
-static inline long long nt_int_cold(const SpNode *nd, const char *key, unsigned d, long long dflt) {
+NT_COLD long long nt_int_cold(const SpNode *nd, const char *key, unsigned d, long long dflt) {
   for (int j = 0; j < nd->ni; j++)
     if (nd->i[j].disc == d && sp_streq(nd->i[j].key, key)) return nd->i[j].val;
   return dflt;
 }
-static inline long long nt_int_d(const NodeTable *nt, int id, const char *key, unsigned d, long long dflt) {
+NT_COLD long long nt_int_d(const NodeTable *nt, int id, const char *key, unsigned d, long long dflt) {
   NT_WORK();
   if (id < 0 || id >= nt->count) return dflt;
   return nt_int_cold(&nt->nodes[id], key, d, dflt);
@@ -1082,6 +1081,12 @@ static inline int nt_param_repeated(const NodeTable *nt, int id) {
 static inline int nt_range_excl(const NodeTable *nt, int id) {
   return nt_kind(nt, id) == NK_RangeNode && (nt_int(nt, id, "flags", 0) & NT_RANGE_EXCLUDE_END) != 0;
 }
+/* Does range literal id build without raising: an end absent or nil, or
+   both ends literals of one family that compares (two numbers, two Strings,
+   two Symbols)? Any other pair makes Range.new ask `<=>`, and an answer of
+   nil raises ArgumentError (`1.."a"`); an end that is no literal makes the
+   call nt_implied_calls lists. */
+int nt_range_lit_builds(const NodeTable *nt, int id);
 /* A range a desugar builds says whether it excludes its end the way the
    parser does. */
 static inline void nt_range_set_excl(NodeTable *nt, int id, int excl) {
@@ -1200,6 +1205,15 @@ static inline int nt_const_id(const NodeTable *nt, int id) {
 static inline void nt_mark_builtin_call(NodeTable *nt, int id) {
   nt_pass_flag_set(nt, id, NT_PF_BUILTIN_ONLY);
 }
+/* Call id is Kernel's own module function, called bare: no receiver (a constant the caller drops it from, it blanks),
+   and no method the program defines of the name answers it (kernel_recv: a reopening's pass that gives a bare call
+   self leaves it, and `def warn(m) = Kernel.warn(m)` did not call itself). */
+static inline void nt_set_kernel_fn_call(NodeTable *nt, int id) {
+  nt_node_set_ref(nt, id, "receiver", -1);
+  nt_node_set_int(nt, id, "kernel_mod_call", 1);
+  nt_node_set_int(nt, id, "kernel_recv", 1);
+  nt_mark_builtin_call(nt, id);
+}
 /* Is some call marked (nt_mark_builtin_call)? 0 says none is. */
 static inline int nt_any_builtin_call(const NodeTable *nt) {
   return nt->builtin_marks != 0;
@@ -1230,7 +1244,7 @@ NT_INLINE int nt_hot_ref_slot(const char *key) {
   if (nt_key_eq(key, "value"))      return 5;
   return -1;
 }
-static inline int nt_ref_d(const NodeTable *nt, int id, const char *key, unsigned d) {
+NT_COLD int nt_ref_d(const NodeTable *nt, int id, const char *key, unsigned d) {
   NT_WORK();
   if (id < 0 || id >= nt->count) return -1;
   const SpNode *nd = &nt->nodes[id];
@@ -1264,7 +1278,7 @@ NT_INLINE unsigned nt_hot_arr_tag(const char *key) {
   if (nt_key_eq(key, "elements"))  return NT_HARR_ELEMS;
   return NT_HARR_NONE;
 }
-static inline const int *nt_arr_cold(const SpNode *nd, const char *key, unsigned d, int *out_n) {
+NT_COLD const int *nt_arr_cold(const SpNode *nd, const char *key, unsigned d, int *out_n) {
   for (int j = 0; j < nd->na; j++)
     if (nd->a[j].disc == d && sp_streq(nd->a[j].key, key)) {
       if (out_n) *out_n = nd->a[j].n;
@@ -1272,7 +1286,7 @@ static inline const int *nt_arr_cold(const SpNode *nd, const char *key, unsigned
     }
   return NULL;
 }
-static inline const int *nt_arr_d(const NodeTable *nt, int id, const char *key, unsigned d, int *out_n) {
+NT_COLD const int *nt_arr_d(const NodeTable *nt, int id, const char *key, unsigned d, int *out_n) {
   NT_WORK();
   if (out_n) *out_n = 0;
   if (id < 0 || id >= nt->count) return NULL;
@@ -1304,6 +1318,15 @@ static inline int nt_block_tail_jump(const NodeTable *nt, int blk) {
   int bn = 0;
   const int *bd = nt_arr(nt, nt_ref(nt, blk, "body"), "body", &bn);
   return bn > 0 && nt_is_jump(nt, bd[bn - 1]) ? bd[bn - 1] : -1;
+}
+/* The pattern pat stands for: `in PATTERN if GUARD` (or `unless GUARD`)
+   parses as an If/UnlessNode wrapping the real pattern, the wrapper an `in`
+   clause's pattern; any other pattern stands for itself */
+static inline int nt_unguarded_pattern(const NodeTable *nt, int pat) {
+  if (!nt_is_cond_kind(nt_kind(nt, pat)) || nt_ref(nt, pat, "predicate") < 0) return pat;
+  int st = nt_ref(nt, pat, "statements"), n = 0;
+  const int *body = st >= 0 ? nt_arr(nt, st, "body", &n) : NULL;
+  return n >= 1 ? body[0] : pat;
 }
 /* ---- an argument list's shape ----
    Prism sets ArgumentsNodeFlags on an ArgumentsNode (CONTAINS_SPLAT,
@@ -1779,9 +1802,8 @@ void nt_decl_in(NodeTable *nt, int id, int scope);
 void nt_rekey_scope(NodeTable *nt, int id, int from, int to);
 
 /* The name a class or module header's constant path is keyed by: the one
-   qualify_colliding_classes gave a colliding header ("qc_name"), else the
-   one the program wrote. (Interim, #10793: the readers move to the class
-   the node opens.) */
+   elab_prov_apply gave a colliding header ("qc_name"), else the one the
+   program wrote. */
 static inline const char *nt_key_name(const NodeTable *nt, int n) {
   const char *q = nt_str(nt, n, "qc_name");
   return q ? q : nt_str(nt, n, "name");

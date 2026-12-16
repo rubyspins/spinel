@@ -39,6 +39,10 @@ int is_object_class_name(const char *n);   /* Object alone: the top level's cons
 int is_object_root(const char *n);    /* Object Kernel BasicObject: the classes every object has */
 int is_send_family(const char *n);    /* send __send__ public_send */
 extern const char *const send_family_names[];   /* the names is_send_family answers, NULL-terminated */
+extern const char *const method_object_maker_names[];   /* the names is_method_object_maker answers, NULL-terminated */
+const char *method_defined_name_at(int i);   /* method_defined? and its public_/private_/protected_ forms, NULL past the last */
+const char *method_list_name_at(int i);   /* the lists a class answers of its instances' methods (the instance-method lists, then methods and its prefixed forms), NULL past the last */
+const char *singleton_list_name_at(int i);   /* the lists an object answers of its own methods (singleton_methods, methods and its prefixed forms), NULL past the last */
 int is_public_send(const char *n);    /* public_send, which enforces visibility */
 extern const char *const dyn_ivar_set_names[]; /* send __send__ public_send instance_variable_set: may set an ivar by a name they are handed, NULL-terminated */
 int is_dyn_ivar_set_name(const char *n); /* a name in dyn_ivar_set_names */
@@ -71,7 +75,15 @@ const char *builtin_name_kw_taken(const char *name, int npos);
    or a BALK of a library the program requires.
    The `**` split's gate. */
 int builtin_name_kwless(const char *name);
-/* Accepted positional counts projected from builtin_arity.inc (builtin_names.c). */
+/* What a builtin method does with a block, as CRuby 4.0 was seen to (builtin_arity.inc's class-side rows):
+   unproved (no row, or the probe could not tell), ignores it (and warns), runs it during the call (with self
+   rebound, class_eval-style), or keeps it (the answer reaches it). */
+typedef enum { BU_UNPROVED, BU_IGNORES, BU_IGNORES_WARNS, BU_RUNS, BU_RUNS_SELF, BU_KEEPS } BlockUse;
+/* The minimum of a class-side row that records only the block use of a method taking any count (Dir.[]): the
+   readers of counts, and of the names a class answers, skip it */
+enum { SP_ARITY_BLOCK_ONLY = -2 };
+/* Accepted positional counts projected from builtin_arity.inc (builtin_names.c); a class-side row's block use,
+   and for BU_RUNS the values a step yields (-1: they differ) and the first one's class (NULL: it differs). */
 typedef struct {
   const char *cls;
   const char *m;
@@ -83,6 +95,9 @@ typedef struct {
   int blk_max;
   const char *blk_lo_exp;
   const char *blk_hi_exp;
+  BlockUse blk_use;
+  int blk_nyield;
+  const char *blk_ycls;
   const char *feature;
 } SpAritySpec;
 int builtin_method_arity(const char *cls, const char *m, int *out);
@@ -106,10 +121,18 @@ int builtin_cmethod_takes_argc(const char *cls, const char *name, int argc);
 int builtin_cmethod_known_any(const char *name);
 int builtin_cmethod_name_any(const char *name);
 int builtin_cmethod_span(const char *cls, const char *name, int *lo, int *hi);
+/* The class-side row (builtin_arity.inc) of builtin class cls's own class method `name`, found on its singleton
+   chain as CRuby looks it up (File.foreach is IO's), of the core or a library the program has: NULL for none. */
+const SpAritySpec *builtin_cmethod_row(const char *cls, const char *name);
+/* What that method does with a block, as its row says: BU_UNPROVED where there is no row, or the probe could not
+   tell. For BU_RUNS, *nyield the values a step yields (-1: they differ) and *ycls the first one's class (NULL: it
+   differs); either may be NULL. */
+BlockUse builtin_cmethod_block_use(const char *cls, const char *name, int *nyield, const char **ycls);
 int builtin_kernel_fn_span(const char *name, int with_block, int *lo, int *hi);
 int builtin_super_cmethod_known(const char *cls, const char *name);
 void builtin_cmethod_each(const char *cls, void (*fn)(void *, const char *), void *ud);
 int builtin_io_method_known(const char *m);
+int builtin_stat_method_known(const char *m);
 const SpAritySpec *builtin_arity_spec_find(const char *cls, const char *name, int cside, int every_lib);
 int builtin_arity_spec_row(const char *cls, const char *name, int cside,
                            int with_block, int argc, char *exp, size_t n);
@@ -217,6 +240,7 @@ int is_map_alias(const char *n); /* map collect: Enumerable transformation alias
 int is_instance_eval_family(const char *n); /* instance_eval instance_exec */
 int is_reflective_access(const char *n); /* instance_variable_get/set, class_variable_get/set, const_get/set, remove_* */
 int is_unspelled_ivar_writer(const char *n); /* instance_variable_set, instance_eval/exec, define_singleton_method, Marshal, YAML, Psych */
+int is_object_reach_reflection(const char *n); /* the ivar reflections, sends and method lookups, instance_eval/exec, to_enum, method */
 int is_name_checked_call(const char *n); /* CRuby's answer turns on the name given: a NameError for one not allowed or not there */
 int is_reflective_listing(const char *n); /* instance_variables class_variables constants */
 int is_local_reflection(const char *n); /* eval binding local_variable_get/set local_variables */
@@ -237,6 +261,7 @@ int is_substitution(const char *n); /* gsub sub */
 int is_substitution_bang(const char *n); /* gsub! sub! */
 int is_str_reassign_mutator(const char *n); /* prepend << concat replace delete_prefix! delete_suffix! */
 int is_element_at_alias(const char *n); /* [] at */
+int is_uniq_family(const char *n); /* uniq uniq! */
 int is_map_bang_alias(const char *n); /* collect! map! */
 int is_each_or_pair(const char *n); /* each each_pair */
 int is_proc_constructor(const char *n); /* lambda proc */
@@ -289,6 +314,7 @@ int is_object_copy(const char *n);   /* dup clone */
 int is_ivar_set_name(const char *n); /* instance_variable_set */
 int is_marshal_dump(const char *recv, const char *meth); /* Marshal.dump */
 int is_marshal_load(const char *recv, const char *meth); /* Marshal.load */
+int is_marshal_load_hook(const char *n, int cmethod); /* marshal_load (instance), _load (class method): what rebuilds an object from a stream */
 int is_object_loader(const char *recv, const char *meth, int argc); /* Marshal.load/restore, YAML/Psych.load family, JSON.load, JSON.parse with options, ObjectSpace._id2ref */
 int is_method_bind_name(const char *n); /* bind bind_call */
 int is_source_location_name(const char *n); /* source_location */
@@ -303,6 +329,8 @@ int class_object_builtin_responds(const char *n, int is_module, int exc, int rec
 int is_enumerator_maker(const char *n); /* to_enum enum_for */
 int is_allocate_name(const char *n); /* allocate */
 int is_ivar_remove_name(const char *n); /* remove_instance_variable */
+int is_ivar_list_name(const char *n); /* instance_variables */
+int is_format_call_name(const char *n); /* format sprintf printf: formats its operands, %p among them (String#% too: is_mod_operator on a String receiver) */
 int is_ivar_presence_read(const char *n); /* instance_variables instance_variable_defined? remove_instance_variable inspect p pp */
 int is_bivar_keyed_class(const char *n);  /* Array Hash Random */
 int is_string_class_name(const char *n);   /* String */
@@ -327,6 +355,7 @@ int is_encoding_mutator(const char *n); /* encode! force_encoding */
    refusal), encode!'s two encodings and its option hash */
 int encoding_mutator_max_argc(const char *n);
 int is_range_end_reader(const char *n); /* end last */
+int is_range_end_value(const char *n); /* end last max, without a count */
 int is_raise_alias(const char *n); /* fail raise */
 int is_unary_plus(const char *n); /* +@ */
 int is_loop_name(const char *n); /* loop */
@@ -338,6 +367,9 @@ int is_lazy_first(const char *n); /* first */
 int is_local_time(const char *n); /* getlocal localtime */
 int is_line_read(const char *n); /* gets readline */
 int is_open_constructor(const char *n); /* new open */
+/* Does class method cls.n, given a block, yield a handle it closes when the block ends any way (File.open,
+   Dir.open)? */
+int cmethod_block_closes_handle(const char *cls, const char *n);
 
 int is_succ_alias(const char *n); /* next succ */
 int is_path_reader(const char *n); /* path to_path */
@@ -356,7 +388,6 @@ int is_identifier_method_name(const char *n); /* a method name written as an ide
 int is_binary_operator(const char *n); /* == != eql? equal? === =~ <=> < <= > >= + - * / % ** << >> & | ^ */
 int is_object_receiver_handoff(const char *n); /* to_enum enum_for instance_eval instance_exec method public_method */
 int is_div_or_mod(const char *n); /* % / */
-int is_div_or_modulo(const char *n); /* div modulo: the named floored quotient and remainder */
 int is_div_name(const char *n); /* div: the named floored quotient */
 int is_divmod_name(const char *n); /* divmod: the [quotient, modulo] pair */
 int is_modulo_name(const char *n); /* modulo: the named method, not the % operator */
@@ -430,6 +461,7 @@ int is_block_self_call(const char *recv, const char *n); /* those, define_method
 int is_class_relatives_query(const char *n); /* ancestors superclass subclasses descendants included_modules */
 int is_ancestry_list_name(const char *n);     /* ancestors included_modules: the lists a class's mixins are in */
 int is_class_query(const char *n); /* class */
+int is_nil_query(const char *n); /* nil? */
 int is_method_owner_query(const char *n); /* owner */
 int is_instance_method_name(const char *n); /* instance_method public_instance_method */
 int is_method_relocating_call(const char *n); /* alias_method remove_method instance_method public_instance_method */
@@ -547,6 +579,7 @@ BownKind builtin_owner_kind(const char *owner);
 int builtin_table_known(const char *name);   /* CRuby's method tables hold the class or module, in a library the program has */
 const char *builtin_ancestor_at(const char *cls, int i);   /* the i-th ancestor (0: cls) in CRuby's lookup order, NULL past the last */
 int builtin_owns_instance_method(const char *cls, const char *m);   /* cls's own instance method m, any visibility (CRuby's tables) */
+int builtin_owns_public_instance_method(const char *cls, const char *m);   /* cls's own public instance method m (CRuby's tables) */
 const char *builtin_next_class_answering(int *i, const char *m);   /* the next class of the tables, from table *i, that Spinel has as a value and that answers m ahead of Object */
 int builtin_id_below_object_answers(int id, const char *m);   /* the builtin class with run-time id `id` does */
 int builtin_id_has_instance_method(int id, const char *m);   /* ...or an ancestor of its has m, any visibility, no undefine ahead */
@@ -555,6 +588,7 @@ int is_include_name(const char *n);
 int is_prepend_name(const char *n);
 int is_load_name(const char *n);
 int is_require_name(const char *n); /* require, require_relative */
+int builtin_private_object_method(const char *n);
 int is_require_relative_name(const char *n);
 int is_extend_name(const char *n);
 int is_stdlib_const_name(const char *n);       /* a standard library's top-level constant */
@@ -581,6 +615,8 @@ int is_comparable_builtin_name(const char *n);
 typedef enum { BDC_BUILTIN, BDC_IDENTITY, BDC_EQUAL } BuiltinDefaultCmp;
 BuiltinDefaultCmp builtin_default_cmp(int family);   /* asks builtin_class_id */
 int builtin_class_id(const char *name);   /* analyze_util.c: a builtin class's id, 0 for none */
+int is_file_constants_name(const char *n);    /* "File::Constants": the module IO includes, a class value known by its name */
+int builtin_class_known(const char *name);   /* ...a row of the table, with an id or without */
 int builtin_class_val_id(const char *name);   /* ...-1 for none: the cls_id of its class value */
 int is_comparable_module_method(const char *name); /* < <= == > >= between? clamp: Comparable's own */
 int builtin_comparable_owns(const char *cls, const char *name); /* Comparable's, on a class including it */
@@ -591,6 +627,7 @@ int builtin_numeric_owns(const char *cls, const char *name); /* Numeric's, on In
 int builtin_numeric_arity(const char *name, int *out);
 
 int is_gated_exception_accessor(const char *n); /* accessors owned by specific exception classes */
+int is_enc_error_reader(const char *n);         /* the readers of the Encoding conversion errors */
 const char *const *gated_exception_accessor_owners(const char *n); /* the builtin classes that define it, NULL-terminated; NULL when n is not gated */
 int is_symbol_exception_accessor(const char *n); /* exception accessors that can return a Symbol */
 
@@ -671,17 +708,32 @@ typedef enum {
   OSA_KERNEL_FALSE, OSA_FROZEN, OSA_SELF
 } ObjectSuperArm;
 ObjectSuperArm object_super_arm(const char *n);
-/* The same of a `super` in a class method: Class#subclasses, Class#superclass, Module#ancestors, Module#include?.
+/* The same of a `super` in a class method: Class#subclasses, Class#superclass, Module#ancestors, Module#include?,
+   Object#instance_variable_get, Object#instance_variable_set, Object#instance_variable_defined?.
    CSA_NONE for any other name. */
-typedef enum { CSA_NONE, CSA_SUBCLASSES, CSA_SUPERCLASS, CSA_ANCESTORS, CSA_INCLUDE_P } ClassSuperArm;
+typedef enum {
+  CSA_NONE, CSA_SUBCLASSES, CSA_SUPERCLASS, CSA_ANCESTORS, CSA_INCLUDE_P,
+  CSA_IVAR_GET, CSA_IVAR_SET, CSA_IVAR_DEFINED_P
+} ClassSuperArm;
 ClassSuperArm class_super_arm(const char *n);
 int is_backtick_name(const char *n);   /* ` (Kernel#`) */
 int is_with_name(const char *n);   /* with (Data#with) */
 int builtin_module_method_known(const char *m);   /* one of Module's own methods a class answers, and no object's */
 int kernel_private_method(const char *name);   /* one of the methods Kernel defines private */
+void kernel_fn_alias_add(const char *name);   /* the program aliases a Kernel function by name on every object */
+int kernel_fn_alias_name(const char *name);   /* ...one of those names */
+const char *kernel_fn_too_few(const char *m, int argc);   /* the count CRuby's ArgumentError says Kernel function m expects, where argc is too few */
+const char *kernel_fn_counted_at(int i);   /* the i-th name kernel_fn_too_few holds, NULL past the last */
 const char *kernel_private_method_at(int i);   /* ...the i-th of them, NULL past the last */
 int is_object_method_name(const char *nm);   /* one of Object's public or private instance methods, Kernel's private ones too */
 const char *builtin_method_owner(const char *cls, const char *m);   /* the class or module defining builtin cls's m */
+/* One of the methods every builtin class keeps private (initialize, initialize_copy, initialize_dup,
+   initialize_clone, respond_to_missing?), as instance_method and method see it: the module or class that
+   defines it, its Method#arity, its parameters (builtin_method_params' form) and the location CRuby's
+   #inspect adds for one written in Ruby (NULL for a C method). respond_to? and the public method facts
+   do not read it. */
+typedef struct { const char *owner, *m; int arity; const char *params, *loc; } BuiltinPrivMethod;
+const BuiltinPrivMethod *builtin_private_method(const char *cls, const char *m);   /* NULL where cls has no such m */
 const char *builtin_bool_method_owner(const char *cls, const char *m);   /* ...a true's or false's m, of class cls when known; NULL where it is not known */
 const char *builtin_function_owner(const char *m);   /* the module defining the function a receiverless method(:m) binds */
 extern const char INITIALIZE_NAME[];   /* "initialize" */
@@ -693,6 +745,7 @@ int is_struct_core_name(const char *n, int kind);   /* a name a Struct (kind 1) 
 int is_method_presence_query(const char *n); /* 1: respond_to? *method_defined? (public_)instance_method (public_)method; 2: (public_)instance_methods (public_)methods, answered for the whole program; 3: private_/protected_instance_methods, private_/protected_methods, singleton_methods, answered by the receiver's chain */
 int is_instance_method_list(const char *n); /* (public_|private_|protected_)instance_methods */
 int method_list_vis_mask(const char *n); /* the visibilities a method list shows, 1 << SP_VIS_* each: public and protected for instance_methods, methods, singleton_methods; the prefixed forms one; 0 for no list */
+int is_method_list(const char *n);   /* any method list, whatever visibilities it shows */
 int is_chain_method_list(const char *n); /* methods, public_methods and the instance-method lists: lists of a chain's methods (not singleton_methods) */
 int is_instance_method_table_read(const char *n); /* is_instance_method_list names, instance_method */
 int is_class_value_reflection(const char *n); /* a listing, const_defined?, class_variable_get/set/defined?: from the receiver's class */
@@ -712,9 +765,8 @@ int core_class_value_name_any(const char *m); /* some core class or module answe
 typedef struct { const char *name; int module; unsigned flags; const char *const *inst; const unsigned short *iflags; int ninst;
                  const char *const *sing; const unsigned short *sflags; int nsing; const char *const *ancestors; const unsigned short *aflags; int nanc;
                  const char *const *undef; int nundef; const char *const *sundef; int nsundef; } BuiltinMethodTable;
-/* Does CRuby's builtin class or module cls, or an ancestor of it, have a
-   method `name` (sg: on its class side: its singleton methods and its
-   ancestors', then Class's or Module's instance methods)? A name CRuby
+/* Does CRuby's builtin class or module cls, or an ancestor of it, have an
+   instance method `name` (its class side: builtin_singleton)? A name CRuby
    undefines on the way (Complex#floor, Rational.allocate) is not there. A builtin the tables
    do not hold (a builtin class row, a reopened builtin) answers 1, unknown, so
    it never raises; 0 for any other name. With certain, only a method CRuby
@@ -722,7 +774,10 @@ typedef struct { const char *name; int module; unsigned flags; const char *const
    version CRuby ships: a reader that drops a method_missing or a
    NoMethodError because of the answer needs it sure, and an unknown builtin
    is none. */
-int builtin_method_answers(const char *cls, const char *name, int sg, int certain);
+int builtin_method_answers(const char *cls, const char *name, int certain);
+/* Does CRuby's method table hold builtin class or module cls? Where it does not, builtin_method_answers' 0 and builtin_singleton's
+   any say nothing: the builtin may have the method. */
+int builtin_method_table_has(const char *cls);
 /* The first name of the group of builtin cls's instance methods that CRuby's
    Method#== calls one method, name itself when it has no alias. */
 const char *builtin_method_canonical(const char *cls, const char *name);
@@ -731,18 +786,26 @@ const char *builtin_method_alias_group(const char *cls, const char *canonical);
 /* One number for every name that is an alias of another in any builtin class. */
 unsigned builtin_name_group_hash(const char *name);
 char *builtin_method_class_canon_map(const char *name, int (*skip)(void *, const char *), void *ud);
-/* The builtin class or module whose own singleton methods hold public `name`
-   first on the class side of builtin class or module cls, in a library the
-   program has, as CRuby's lookup finds it ahead of Class's or Module's
-   instance methods: cls's own or a superclass's (Array.new; File.open, IO's;
-   Class.constants, Module's), a module's own (Kernel.global_variables). NULL
-   where none holds it there, or an undefine ends the lookup first
-   (Rational.allocate). */
-const char *builtin_singleton_owner(const char *cls, const char *name);
-/* Does builtin class cls (or a superclass) undefine class method `name`
-   ahead of Class's instance methods (Integer.new, Rational.allocate), so a
-   class object of it does not answer the Class method of the name? */
-int builtin_singleton_undefines(const char *cls, const char *name);
+/* What CRuby's own tables say of the class side of builtin class or module cls for `name`: its singleton chain (a
+   class's own and its superclasses' singleton methods, a module's own), then Class's or Module's instance methods,
+   walked once for each answer asked in `want`. certain (BSG_CERTAIN): the lookup finds a public method, in the
+   libraries the program requires, as builtin_method_answers' certain does (0 where the tables hold no such builtin).
+   any (BSG_ANY): it finds the method at any visibility or in any library, or the builtin has no table of its own and
+   may have it (a core class the tables leave out, a reopened builtin). owner, with BSG_CHAIN or BSG_CERTAIN: the
+   builtin whose own singleton holds the public method ahead of Class's or Module's instance methods (cls's own or a
+   superclass's: Array.new, File.open, IO's; Class.constants, Module's; a module's own: Kernel.global_variables), NULL
+   where none holds it there. undefines, likewise: a class (or a superclass) undefines the name ahead of Class's
+   instance methods (Integer.new, Rational.allocate), so its class object does not answer the Class method of the
+   name. BSG_OWN narrows the chain owner and undefines read to cls's own singleton methods, a superclass's left out
+   (what singleton_methods(false) lists). Each is 0 unless its bit is in want. */
+typedef struct {
+  int certain;
+  int any;
+  const char *owner;
+  int undefines;
+} BuiltinSingleton;
+enum { BSG_CHAIN = 1, BSG_CERTAIN = 2, BSG_ANY = 4, BSG_OWN = 8 };
+BuiltinSingleton builtin_singleton(const char *cls, const char *name, unsigned want);
 /* Does a builtin answer `name` on a self of the kind: main (Kernel's,
    Object's and main's own methods), a module (also Module's) or a class
    (also Class's)? */
@@ -763,6 +826,9 @@ extern const char RT_BODY_METHOD_NAME[];  /* the class method a run-time site's 
 extern const char ORPHANED_CALL_NAME[];   /* the name a desugar gives a call node it leaves out of the tree: one no pass
                                             matches (is_compiler_call_name) */
 int is_define_singleton_method_name(const char *n); /* define_singleton_method */
+extern const char *const block_return_binder_names[];   /* lambda define_method define_singleton_method: a builtin's
+                                                          literal block's `return` leaves only the block, NULL-terminated */
+int is_block_return_binder_name(const char *n);   /* a name in block_return_binder_names */
 int is_singleton_class_name(const char *n); /* singleton_class */
 int is_reopen_self_name(const char *n);       /* __self: the receiver of a method a builtin's reopening defines */
 int is_math_fn_name(const char *n);         /* sqrt sin log ...: Math's module functions */
@@ -772,6 +838,7 @@ int is_ffi_decl_name(const char *n);        /* ffi_lib attach_function attach_va
 int is_method_defined_query(const char *n); /* method_defined? public_/private_/protected_method_defined? */
 int method_defined_vis_mask(const char *n); /* the visibilities that query counts: 1 public, 2 protected, 4 private; 0 for any other name */
 int is_method_presence_name_query(const char *n);   /* respond_to? or a method_defined? query above */
+int is_method_presence_reader(const char *n);   /* a presence query above or a method list: reads whether a method of a name is there, runs it not */
 int is_undef_method_name(const char *n);  /* undef_method */
 int is_remove_method_name(const char *n); /* remove_method */
 int is_check_funcall_name(const char *n);   /* respond_to? respond_to_missing? method_missing: what rb_check_funcall asks */
@@ -841,12 +908,15 @@ int boxed_stat_reader(const char *n); /* mtime, atime, ftype */
 enum {
   LR_SYSTEM_OPTIONS,   /* desugar_system_options */
   LR_POPEN_BLOCK,      /* desugar_io_popen_block */
+  LR_PIPE_BLOCK,       /* desugar_dir_surface */
   LR_FOREACH_FIRST,    /* desugar_dir_surface's File.foreach(..).first(n) */
   LR_ENUM_WALK,        /* desugar_enum_walk_calls */
   LR_STR_WALK,         /* the String walk with an index (desugar_iter_receivers) */
   LR_ENUM_NAME,        /* desugar_builtin_enum_calls: a name for a builtins/enumerable.rb definition */
   LR_INDEX_BLOCK,      /* desugar_builtin_enum_calls: Array#index with a block */
   LR_WITH_OBJECT,      /* a stored Enumerator's with_object */
+  LR_STR_STOP,         /* a String's each_char walk an early answer may leave (desugar_str_stop_calls) */
+  LR_STR_CHAIN,        /* each_char's Enumerator handed on to an early answer (desugar_str_chain_call) */
   LR_TO_SET,           /* to_set -> Set.new(recv.to_a) */
   LR_BT_LOCATIONS      /* desugar_backtrace_locations */
 };
@@ -904,7 +974,8 @@ const PackageFact *package_fact_at(int i);   /* the i-th row, NULL past the last
    Data, below which a program's class is an object of its own; BC_SG_BOOT
    a module CRuby 4.0 boots with its singleton class made (its module
    functions'), as Comparable and Enumerable are not; BC_OSTRUCT
-   OpenStruct, a constant only after `require "ostruct"` (builtin_row);
+   OpenStruct, a constant only after `require "ostruct"` (builtin_row), and
+   BC_MONITOR Monitor, one only where the monitor library is in;
    BC_TAGGED a class whose boxed value carries a tag of its own
    (SP_TAG_INT, SP_TAG_CLASS, SP_TAG_ENCODING ...), not SP_TAG_OBJ.
    BC_EMPTY_NEW a class whose `new` with no arguments builds a usable empty
@@ -924,7 +995,7 @@ const PackageFact *package_fact_at(int i);   /* the i-th row, NULL past the last
    capacity: 10)`); its subclasses' `new` runs it. */
 enum { BC_CLASS = 1, BC_MODULE = 2, BC_EXCEPTION = 4, BC_SOCKET = 8, BC_PLAIN = 16, BC_SG_BOOT = 32, BC_OSTRUCT = 64,
        BC_TAGGED = 128, BC_EMPTY_NEW = 256, BC_NEW_KEYWORDS = 512, BC_INIT_NO_KEYWORDS = 1024,
-       BC_KEYWORDS_NEW_OWN = 2048 };
+       BC_KEYWORDS_NEW_OWN = 2048, BC_MONITOR = 4096 };
 typedef struct { const char *name; int id; unsigned flags; } BuiltinClass;
 const BuiltinClass *builtin_class_at(int i);   /* the i-th row, NULL past the last */
 int is_native_class_name(const char *n);       /* any row: a class Spinel has without a library */
@@ -981,6 +1052,7 @@ int is_checked_gvar_name(const char *n);   /* a global whose write CRuby checks 
    calls each), what a Struct's to_a and deconstruct read (its members; CRuby
    calls nothing), so it answers for each, to_a and deconstruct. */
 int synth_stands_for(const char *name, int i, const char **proto);
+int is_noarg_display_name(const char *n);   /* to_s inspect: a def of one with all-optional parameters gets a `__noarg` sibling */
 int is_method_list_call(const char *n);    /* attr attr_reader attr_writer attr_accessor remove_method undef_method: every argument names a method */
 /* The builtin classes whose `allocate` raises TypeError "allocator undefined for K" in CRuby: the predicate, and the i-th name (NULL past the end) for a
    caller that emits one compare each. */

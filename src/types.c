@@ -18,7 +18,9 @@ static const PolyFace ty_poly_face_tbl[] = {
   {"seed", PF_RANDOM, 0, -1, -1},
   /* String value-form mutators: the non-bang transform runs against the
      unboxed contents and the result is written back through the box. */
-  {"gsub!", PF_STRING | PF_STR_BANG, 0, -1, -1}, {"sub!", PF_STRING | PF_STR_BANG, 0, -1, -1},
+  /* (gsub!(pattern) with no block is no edit: an Enumerator, as gsub's) */
+  {"gsub!", PF_STRING | PF_STR_BANG, 0, -1, 1}, {"gsub!", PF_STRING | PF_STR_BANG, 0, 0, 0},
+  {"gsub!", PF_STRING | PF_STR_BANG, 2, -1, 0}, {"sub!", PF_STRING | PF_STR_BANG, 0, -1, -1},
   {"upcase!", PF_STRING | PF_STR_BANG, 0, -1, -1}, {"downcase!", PF_STRING | PF_STR_BANG, 0, -1, -1},
   {"capitalize!", PF_STRING | PF_STR_BANG, 0, -1, -1}, {"swapcase!", PF_STRING | PF_STR_BANG, 0, -1, -1},
   {"strip!", PF_STRING | PF_STR_BANG, 0, -1, -1}, {"lstrip!", PF_STRING | PF_STR_BANG, 0, -1, -1},
@@ -75,8 +77,7 @@ static const PolyFace ty_poly_face_tbl[] = {
   {"minmax", PF_RANGE | PF_FRANGE | PF_SRANGE, 0, 0, -1},
   /* The Enumerable names a boxed receiver shares with Array: its elements
      (a hash's [key, value] pairs) materialize into a poly array once. */
-  {"minmax", PF_ENUM, 0, -1, -1}, {"tally", PF_ENUM, 0, -1, -1}, {"product", PF_ENUM, 0, -1, -1},
-  {"combination", PF_ENUM, 0, -1, -1}, {"permutation", PF_ENUM, 0, -1, -1},
+  {"minmax", PF_ENUM, 0, -1, -1}, {"tally", PF_ENUM, 0, -1, -1},
   {"group_by", PF_ENUM, 0, -1, 1}, {"partition", PF_ENUM, 0, -1, 1},
   {"each_with_object", PF_ENUM, 0, -1, 1}, {"chunk_while", PF_ENUM, 0, -1, 1},
   {"slice_when", PF_ENUM, 0, -1, 1},
@@ -88,6 +89,9 @@ static const PolyFace ty_poly_face_tbl[] = {
   {"flatten!", PF_ARRAY | PF_MUT | PF_VAL_SELF, 0, 1, 0}, {"fill", PF_ARRAY | PF_MUT | PF_VAL_SELF, 1, 3, 0},
   {"fill", PF_ARRAY | PF_MUT | PF_VAL_SELF, 0, 2, 1},
   {"to_ary", PF_ARRAY, 0, 0, 0}, {"transpose", PF_ARRAY, 0, 0, 0},
+  /* (no Enumerable names: a Hash, a String or a Range has none of them) */
+  {"product", PF_ARRAY, 0, -1, -1},
+  {"combination", PF_ARRAY, 0, -1, -1}, {"permutation", PF_ARRAY, 0, -1, -1},
   /* and the Enumerable names that had no arm at all */
   {"grep", PF_ENUM, 1, 1, -1}, {"minmax_by", PF_ENUM, 0, 0, 1},
   /* The String mutators String alone owns. */
@@ -313,9 +317,8 @@ int ty_is_hash(TyKind t) {
   return 0;
 }
 TyKind ty_hash_of(TyKind key, TyKind val) {
-  /* Under the one-String mode a String handle keys and fills the same Hash
-     kinds as the bytes: the typed containers hold the handle
-     (string-one-repr-design.md). */
+  /* Select the Hash by Ruby type. The runtime keeps frozen String
+     keys as bytes and stores String values as handles. */
   for (unsigned i = 0; i < sizeof hash_tbl / sizeof hash_tbl[0]; i++)
     if (hash_tbl[i].key == key && hash_tbl[i].val == val) return hash_tbl[i].kind;
   return TY_UNKNOWN;
@@ -558,7 +561,7 @@ static int yield_site_listed(const char *name, TyKind recv) {
      concrete own-kind row (K-033). Before this entry, neither site was
      ever answered here, so the whole yield stayed unwidened and the
      second site's value got forced through the first site's own concrete
-     representation (SP_STR_B on a freshly re-interned Symbol, reading as
+     representation (a String read on a freshly re-interned Symbol, reading as
      NULL) -- a silently wrong value, not a compile failure, because
      String's and Symbol's C representations both happen to coexist inside
      the same narrow (non-poly) slot without the compiler ever noticing
@@ -937,6 +940,7 @@ int ty_recv_builtin_result(const char *name, int argc, TyKind arg0, TyKind arg1,
    forward mapping would cascade the nested type through the fixpoint and
    destabilize it). */
 
+int (*g_ty_obj_lca)(int a, int b);
 TyKind ty_unify(TyKind a, TyKind b) {
   if (a == b) return a;
   if (a == TY_UNKNOWN) return b;
@@ -989,13 +993,26 @@ TyKind ty_unify(TyKind a, TyKind b) {
      to poly stripped every IO method from an `h = nil; h = <accept>` slot. */
   if (a == TY_NIL && b == TY_IO) return b;
   if (b == TY_NIL && a == TY_IO) return a;
+  if (g_ty_obj_lca && ty_is_object(a) && ty_is_object(b)) {
+    int k = g_ty_obj_lca(ty_object_class(a), ty_object_class(b));
+    if (k >= 0) return ty_object(k);
+  }
   return TY_POLY;
 }
 
-/* Numeric accumulator promotion: a fold accumulator seeded with one numeric
-   type but reassigned to another (e.g. `[1.5].reduce(0){|a,x| a+x}` -- an int
-   seed folded over floats) takes the wider numeric type (float > bigint > int)
-   rather than widening to poly. Non-numeric mixes fall back to ty_unify. */
+/* A fold passes the seed, then the previous block result. An object
+   returned by the block can be a nullable element, even when it has
+   the seed's class. Keep the boxed parameter and slot in agreement. */
+TyKind fold_accumulator_type(TyKind seed, TyKind value) {
+  if (seed == TY_NIL || value == TY_POLY || ty_is_object(value) ||
+      value == TY_RATIONAL || value == TY_COMPLEX) return TY_POLY;
+  if (ty_is_numeric(value) || ty_is_object(seed)) return ty_unify(seed, value);
+  return seed;
+}
+
+/* Numeric operands of an arithmetic operation promote to the wider type
+   (float > bigint > int). A block accumulator instead takes successive
+   Ruby values, so its slot uses ty_unify. */
 TyKind ty_promote_numeric(TyKind a, TyKind b) {
   if (a == b) return a;
   if (a == TY_UNKNOWN) return b;
