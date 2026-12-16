@@ -8654,7 +8654,6 @@ static int cvb_name_written(const NodeTable *nt, const char *m) {
   return 0;
 }
 static int disp_raise_parts(Compiler *c, const char *name, int em, int recv, int args, int ar, int vcall);
-static int spl_call(NodeTable *nt, int recv, const char *name, const int *argv, int argc, int blk);
 /* `r.m(args)` on a boxed receiver, where m is a class method of a builtin
    class the value can be (Time.now, Time.at): the dispatch knows the
    program's class methods only, so a Time read back out of an Array raised
