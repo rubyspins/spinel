@@ -71,6 +71,12 @@ typedef struct {
   int *touch_count, *lv_touch_count;
   int *touch_log;
   unsigned long global_moves, slot_global_moves;
+  unsigned long owner_moves;   /* every move of an owner's version, by any setter */
+  /* comp_global_ver as of its last move that was no transient one: the
+     moves infer_type makes for a probe that takes a call's block off and
+     puts it back (transient set) leave it */
+  unsigned long global_real_ver;
+  int transient;
   unsigned table_gen;
   unsigned vis_gen;          /* bumped when a visibility or an undef table changes */
   unsigned instantiated_gen; /* bumped whenever a class's instantiated flag may have moved */
@@ -88,26 +94,41 @@ static inline unsigned long comp_settled_ty_edits(void) { return comp_ty_edits -
 #define comp_lv_touch_count    (g_cver.lv_touch_count)
 #define comp_touch_log         (g_cver.touch_log)
 #define comp_global_moves      (g_cver.global_moves)
+#define comp_owner_moves       (g_cver.owner_moves)
 #define comp_slot_global_moves (g_cver.slot_global_moves)
 #define comp_table_gen         (g_cver.table_gen)
 #define comp_vis_gen           (g_cver.vis_gen)
 #define comp_instantiated_gen  (g_cver.instantiated_gen)
 static inline void comp_touch_note(int key) { if (comp_touch_log) comp_touch_log[comp_ty_edits & (COMP_TOUCH_LOG_CAP - 1)] = key; }
-static inline void comp_touch_global_r(int why) { (void)why; comp_global_moves++; comp_global_ver = ++comp_ty_edits; comp_touch_note(-1); }
+static inline void comp_touch_global_r(int why) {
+  (void)why; comp_global_moves++; comp_owner_moves++; comp_global_ver = ++comp_ty_edits; comp_touch_note(-1);
+  if (!g_cver.transient) g_cver.global_real_ver = comp_global_ver;
+}
 static inline void comp_touch_global(void) { comp_touch_global_r(0); }
 static inline void comp_touch_scope(int idx) {
-  if (idx >= 0 && idx < comp_scope_ver_cap) { comp_scope_ver[idx] = ++comp_ty_edits; comp_touch_note(idx); if (comp_touch_count) comp_touch_count[idx]++; }
+  if (idx >= 0 && idx < comp_scope_ver_cap) { comp_owner_moves++; comp_scope_ver[idx] = ++comp_ty_edits; comp_touch_note(idx); if (comp_touch_count) comp_touch_count[idx]++; }
   else comp_touch_global();
 }
 static inline void comp_touch_class(int idx) {
-  if (idx >= 0 && idx < comp_class_ver_cap) { comp_class_ver[idx] = ++comp_ty_edits; comp_touch_note(-(idx + 2)); }
+  if (idx >= 0 && idx < comp_class_ver_cap) { comp_owner_moves++; comp_class_ver[idx] = ++comp_ty_edits; comp_touch_note(-(idx + 2)); }
   else comp_touch_global();
 }
 extern int imemo_dep_on;   /* an inference that records what it reads is open */
+#define IMEMO_STEP_DEPS 512   /* the owners a step (imemo_step_open) lists, at most */
 #define IMEMO_DEPS_MAX 16   /* the owners one kept answer lists; more leave it program-wide */
 void imemo_dep_scope(int idx);
 void imemo_dep_class(int idx);
 void imemo_dep_global(void);
+/* A record of the owners a whole step reads (a pass's work on one scope),
+   opened and closed around it like an inference's own: the owners its
+   inferences and lookups note join it. close answers their count, -1 for
+   the program (more than fit, or a reader of every owner). */
+int imemo_step_open(int scope);
+int imemo_step_close(int rec, int *dep);
+/* no owner in dep[0..n) (n < 0: none at all) has moved past edit count at */
+int imemo_owners_stand(const int *dep, int n, unsigned long at);
+/* the node table's edits less those of the probes that put the tree back as it was */
+unsigned long an_nt_net_edits(const NodeTable *nt);
 #define IMEMO_DEP_SCOPE(i) do { if (imemo_dep_on) imemo_dep_scope(i); } while (0)
 #define IMEMO_DEP_CLASS(i) do { if (imemo_dep_on) imemo_dep_class(i); } while (0)
 #define IMEMO_DEP_GLOBAL() do { if (imemo_dep_on) imemo_dep_global(); } while (0)
@@ -116,6 +137,10 @@ void imemo_dep_struct(void);   /* the method tables' and classes' shape, as the 
 void imemo_dep_scopes(void);   /* the scopes' names and shapes, as the by-name scope memos stamp them */
 #define IMEMO_DEP_SCOPES() do { if (imemo_dep_on) imemo_dep_scopes(); } while (0)
 int imemo_group_key(const void *ent);
+/* A group of the scopes sc[0], sc[stride], ... (n of them): its version is
+   the latest of theirs and of the class structure's (IMEMO_KEY_STRUCT), so
+   one key stands for a list too long for an answer's owners. -1 for none. */
+int imemo_group_key_scopes(const int *sc, int n, int stride);
 void imemo_group_reset(void);
 void imemo_dep_group(int key);
 unsigned long comp_pc_group_ver(const void *ent);
@@ -1263,6 +1288,9 @@ typedef struct {
                           1 also marks a builtin Comparable superclass. */
   int cmp_prepended;    /* 1: direct prepend Comparable; 2: a prepended module
                           reaches it, behind that module's own methods. */
+  int cmp_extended;     /* Comparable is on its singleton chain: `extend
+                          Comparable` in a body, `include Comparable` in its
+                          `class << self`, `K.extend(Comparable)` */
   int enum_prepended;   /* its bodies `prepend Enumerable`: in front of the class itself */
   /* The attr_reader / attr_accessor names this class's own bodies declare,
      as against readers[], which also holds those a module it includes and a
@@ -2501,16 +2529,15 @@ int subtree_ivar_writes(Compiler *c, int id, int cls, int depth, IvarWriteFn add
 int comp_lvw_first(Compiler *c, const char *name);
 int comp_mixes_in(Compiler *c, int m, int k, int prepends);   /* is module k m, or does m include it (prepends: or prepend it), through m's own mixins? */
 int comp_class_singleton_has_module(Compiler *c, int ci, int mod);
+int comp_class_singleton_has_comparable(Compiler *c, int ci);
 int comp_class_extends_any(Compiler *c, int ci);
 int comp_lvw_next(const Compiler *c, int w);
 int comp_lvw_first_sc(Compiler *c, int scope_idx, const char *name);
 int comp_lvw_next_sc(const Compiler *c, int w);
 int comp_lvw_any_sc(Compiler *c, int scope_idx, const char *name);
-int comp_collect_array_lits(Compiler *c, int x, int *out, int cap, int mode, int *inline_lit);
 int comp_scall_first(Compiler *c, int scope_idx);
 int comp_scall_next(const Compiler *c, int u);
 int comp_bcall_first(Compiler *c, int scope_idx);
-int comp_bcall_next(const Compiler *c, int u);
 /* the ReturnNodes of a scope, in node order (one index per node-table
    version) */
 int comp_ret_first(Compiler *c, int scope_idx);
@@ -2786,10 +2813,6 @@ int const_visibility_call_is_builtin(Compiler *c, int call, int k);   /* ... whe
 int comp_class_ref_from_core(const Compiler *c, int core);
 int comp_class_ref_core(const Compiler *c, int ref);
 const char *comp_class_ref_name(const Compiler *c, int ref);
-int comp_class_ref_parent(Compiler *c, int ref);
-int comp_class_ref_enclosing(const Compiler *c, int ref);
-int comp_class_ref_is_module(Compiler *c, int ref);
-int comp_class_ref_is_a(Compiler *c, int sub, int anc);
 void comp_node_set_class(Compiler *c, int id, int ref);
 static inline int comp_node_explicit_class(const Compiler *c, int id) {
   if (id < 0) return -1;
@@ -2959,6 +2982,10 @@ int ostruct_boxed_delete_call(Compiler *c, int id);
 /* a member writer `o.k = v` on such a value (analyze_infer_recv.c) */
 int ostruct_boxed_member_write(Compiler *c, int id);
 int chain_is_lazy_valued(Compiler *c, int node);      /* CallNode chain evaluating to a Lazy */
+/* The first call directly on node, or -1. Follows the written stages of
+   a lazy chain, without looking through parentheses. */
+int an_lazy_next_call(const NodeTable *nt, int node);
+int an_lazy_past_window(const NodeTable *nt, int call); /* an unfused stage follows this window */
 int an_lazy_terminal_fuses(const NodeTable *nt, int id); /* a terminal the lazy emitters fuse a chain into */
 int an_lazy_each_fuses(Compiler *c, int id);          /* an `each { }` the lazy emitters fuse a staged chain into */
 int an_lazy_sn_guard_src(Compiler *c, int id);      /* the node a `&.` lazy terminal's guard tests, or -1 */

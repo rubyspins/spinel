@@ -1,5 +1,5 @@
 # Definite-length, universal decoding. libcrypto owns parsing, encoding and
-# OID interpretation; Ruby builds the four supported node types. OctetString
+# OID interpretation; Ruby decodes four node types. OctetString
 # and explicit context-specific ASN1Data encode but are not decoded.
 module OpenSSL
   module Native
@@ -128,18 +128,7 @@ module OpenSSL
           child = child.to_der if child.respond_to?(:to_der)
           data << OpenSSL.send(:comparison_string, child)
         end
-        n = data.bytesize
-        length = if n < 0x80
-                   [n].pack("C")
-                 else
-                   octets = []
-                   while n > 0
-                     octets.unshift(n & 0xff)
-                     n >>= 8
-                   end
-                   ([0x80 | octets.length] + octets).pack("C*")
-                 end
-        [0xa0 | @tag].pack("C") + length + data
+        Native.asn1_der(0xa0 | @tag, data, 0)
       end
     end
     class Primitive < ASN1Data; end

@@ -188,7 +188,7 @@ static int ct_gives_const(const NodeTable *nt, const int *parent, int id, char *
     path = id; leaf = nt_str(nt, id, "name");
     break;
   case NK_CallNode: {
-    if (!nt_str(nt, id, "name") || !is_const_set_name(nt_str(nt, id, "name")) || nt_within(parent, id, loop)) break;
+    if (!nt_name_is(nt, id, SYM_CONST_SET) || nt_within(parent, id, loop)) break;
     int an = 0, args = nt_ref(nt, id, "arguments"), rv = nt_ref(nt, id, "receiver");
     /* (at the loop's point, in the walk: a const_set on self in another
        class or module body sets that one's constant, never the loop's) */
@@ -554,7 +554,7 @@ static int ct_core_method_changed(const NodeTable *nt, const int *parent, int co
       /* through a receiver the scan cannot place (a variable, a call's
          answer): where the call spells the method */
       if (!mine && !self_recv && !nt_is_const_ref_kind(nt_kind(nt, r)) &&
-          !(nt_kind(nt, r) == NK_CallNode && is_new_name(nt_str(nt, r, "name")))) {
+          !(nt_kind(nt, r) == NK_CallNode && nt_name_is(nt, r, SYM_NEW))) {
         const char *sent = call_sent_name(nt, id, NULL);
         if (sent && is_core_change_call(sent))
           for (int i = 0; i < n; i++) if (ct_unplaced_change_reaches(nt, count, id, sent, ran[i].meth)) return 1;
@@ -815,15 +815,13 @@ int ct_method_defined(const NodeTable *nt, const char *meth) {
    a use that leaves it as it is (or no use), -1 any other use */
 static int ct_table_use(const NodeTable *nt, const int *parent, int id, const char *name, int loop) {
   NodeKind k = nt_kind(nt, id);
+  uint32_t t = nt_kind_traits(k);
+  if ((t & NTK_CONST) && (t & NTK_ASSIGN_W)) return ct_eq(nt_str(nt, id, "name"), name) ? 1 : 0;
+  if ((t & NTK_CONST_SLOT) && (t & NTK_ANY_WRITE)) {
+    int cn = (t & NTK_TARGET) ? id : nt_ref(nt, id, "target");
+    return ct_eq(nt_str(nt, cn, "name"), name) ? -1 : 0;
+  }
   switch (k) {
-  case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantAndWriteNode:
-  case NK_ConstantOperatorWriteNode:
-    return ct_eq(nt_str(nt, id, "name"), name) ? 1 : 0;
-  case NK_ConstantTargetNode: case NK_ConstantPathTargetNode:
-    return ct_eq(nt_str(nt, id, "name"), name) ? -1 : 0;
-  case NK_ConstantPathWriteNode: case NK_ConstantPathOrWriteNode: case NK_ConstantPathAndWriteNode:
-  case NK_ConstantPathOperatorWriteNode:
-    return ct_eq(nt_str(nt, nt_ref(nt, id, "target"), "name"), name) ? -1 : 0;
   case NK_ConstantReadNode: case NK_ConstantPathNode: {
     if (!ct_eq(nt_str(nt, id, "name"), name)) return 0;
     int p = parent[id];
@@ -1913,8 +1911,8 @@ static int ct_block_closed(const NodeTable *nt, int node, int lv) {
   if (k == NK_BreakNode && lv == 1) return 0;
   if ((k == NK_LocalVariableReadNode || nt_is_lvar_write_kind(k) || k == NK_LocalVariableTargetNode) &&
       nt_int(nt, node, "depth", 0) >= lv) return 0;
-  if (k == NK_DefinedNode || (k == NK_CallNode && (is_local_reflection(nt_str(nt, node, "name")) ||
-                                                  is_block_given_name(nt_str(nt, node, "name")))))
+  if (k == NK_DefinedNode || (k == NK_CallNode && (nt_name_has(nt, node, BN_LOCAL_REFLECTION) ||
+                                                  nt_name_is(nt, node, SYM_BLOCK_GIVEN_P))))
     return 0;
   if (k == NK_YieldNode || k == NK_ForwardingSuperNode || k == NK_SuperNode) return 0;
   int inner = lv + (nt_is_block_kind(k) != 0);
@@ -2135,7 +2133,7 @@ static int ct_bind(CtBind *b, int id, int lv, int par, int gpar) {
   case NK_NumberedParametersNode: case NK_ItParametersNode:
     return 0;
   case NK_CallNode:   /* block_given? there asks of the macro call, not of the defined method */
-    if (is_local_reflection(nt_str(nt, id, "name")) || is_block_given_name(nt_str(nt, id, "name"))) return 0;
+    if (nt_name_has(nt, id, BN_LOCAL_REFLECTION) || nt_name_is(nt, id, SYM_BLOCK_GIVEN_P)) return 0;
     /* a local's value calls self's name, to_s or inspect: in a class body
        they are written on self, as cb_walk_give_self writes
        the body's own */

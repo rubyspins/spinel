@@ -592,6 +592,16 @@ forwarding-large-ast-test: $(SPINEL)
 
 test-run: forwarding-large-ast-test
 
+# Exercise the binding count without compiling a 65,536-argument Ruby program.
+.PHONY: view-mark-test
+view-mark-test: build/view-mark-test
+	build/view-mark-test
+
+build/view-mark-test: tools/view_mark_test.c $(filter-out build/csrc/main.o,$(SPINEL_OBJ)) $(SP_PARSE_OBJ) build/csrc/re_lit_check.o $(RE_OBJ) $(PRISM_LIB) $(INLINE_RBS_LIBS) $(PLATFORM_OBJ)
+	$(CC) $(CFLAGS) -Isrc -I$(PRISM_INC) $^ $(PLATFORM_LIBS) -lm $(LDFLAGS) $(SPINEL_LDFLAGS) -o $@
+
+test-run: view-mark-test
+
 # ied_walk walks an elsif ladder with its own stack: the 260-arm ladders
 # of test/elsif_ladder_flat_deep.rb compile under a 3 MiB stack.
 # One of test-run's legs.
@@ -616,6 +626,15 @@ tree-walk-stack-test: $(SPINEL)
 	@SPINEL="$(SPINEL)" sh tools/tree_walk_stack_test.sh
 
 test-run: tree-walk-stack-test
+
+# The type inference and the scope walk keep little stack per link of a call
+# chain: a 7000-link << chain compiles under an 8 MiB stack. One of
+# test-run's legs.
+.PHONY: call-chain-stack-test
+call-chain-stack-test: $(SPINEL)
+	@SPINEL="$(SPINEL)" sh tools/call_chain_stack_test.sh
+
+test-run: call-chain-stack-test
 
 # main_body_split cuts a large top level even when a file required in a
 # dropped branch has a method with a `return`, and keeps it whole for a real
@@ -4015,4 +4034,3 @@ bench: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SPINEL_TIMEOUT)
 	rm -rf build/bench-results; \
 	echo "Benchmarks: $$pass pass, $$fail fail, $$err error, $$skip skip"; \
 	if [ $$fail -ne 0 ] || [ $$err -ne 0 ]; then exit 1; fi
-

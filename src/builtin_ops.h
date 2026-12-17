@@ -174,6 +174,7 @@ typedef enum {
   BOPE_HASH_ASSOC,        /* assoc / rassoc */
   BOPE_HASH_COMPACT,      /* Hash#compact */
   /* Array (codegen_call_array.c) */
+  BOPE_ARRAY_BSEARCH,     /* Array#bsearch / #bsearch_index */
   BOPE_ARRAY_SHIFT_N,     /* Array#shift(n) / #pop(n) */
   BOPE_ARRAY_CYCLE_N,     /* Array#cycle(n) without a block, materialized */
   BOPE_ARRAY_LAST,        /* Array#last */
@@ -190,17 +191,19 @@ typedef enum {
   BOPE_ARRAY_MINMAX,      /* Array#minmax without a block */
   BOPE_ARRAY_SORT,        /* Array#sort */
   BOPE_ARRAY_UNIQ,        /* Array#uniq */
+  BOPE_ARRAY_FILL, /* Array#fill with a value or a block */
   BOPE_ARRAY_NMIN,        /* Array#min(n) / #max(n) without a block */
   BOPE_ARRAY_SUM0,        /* Array#sum without a seed or a block */
   BOPE_ARRAY_COMPACT_BANG, /* Array#compact! / #flatten! with no depth */
   BOPE_ARRAY_FLATTEN,     /* Array#flatten / #flatten(depth) / #flatten!(depth) */
-  BOPE_ARRAY_PUSH,        /* Array#push / << / append of one value (poly) */
   BOPE_ARRAY_INSERT_N,    /* Array#insert(i, v...) (poly) */
   BOPE_ARRAY_TRANSPOSE,   /* Array#transpose (poly) */
   BOPE_ARRAY_NIL_RECV,    /* Array#length / size / count / empty? / to_a / entries: a receiver that may be nil is tested */
   BOPE_ARRAY_ASSOC,       /* Array#assoc / #rassoc (poly) */
   BOPE_ARRAY_COMBINATION, /* Array#combination / #permutation and the repeated forms, blockless */
   BOPE_ARRAY_PRODUCT,     /* Array#product without a block */
+  BOPE_ARRAY_VALUES_AT, /* Array#values_at with indices */
+  BOPE_ARRAY_FETCH_VALUES, /* Array#fetch_values with indices */
   BOPE_ARRAY_FETCH_VALUES0, /* Array#fetch_values with no keys (typed) */
   BOPE_ARRAY_PRED0,       /* Array#all? / any? / none? / one? with no pattern or block */
   BOPE_ARRAY_DIG_N,       /* Array#dig with two or more keys (typed) */
@@ -900,10 +903,6 @@ int bop_share_named(TyKind fam, const char *name);
    written to out[0..max), their count answered, 0 when no row names it. */
 int bop_share_kinds(const char *name, int *out, int max);
 /* Hand and iterator contracts only: generated observations cover typed receivers. */
-/* A String method whose value is its receiver, or nil: a bang method that
-   answers it, or nil when it changed nothing (`strip!`, `gsub!`), and,
-   given a block, an iterator that answers it (`each_char`, `scan`, `tap`). */
-int bop_share_self_answer(const char *name, int has_block);
 
 /* ---- What a builtin iterator yields to its block, and answers (#6765) ----
    One row per receiver family, name and run of argument counts: where each

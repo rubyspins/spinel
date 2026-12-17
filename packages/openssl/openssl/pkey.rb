@@ -1,7 +1,7 @@
 # OpenSSL::PKey::EC keeps its curve and key bytes in Ruby, with one-shot
 # libcrypto calls. Group#order exposes a BN with exact Integer conversion;
-# public_key exposes a Point with X9.62 octet encoding. Group and point
-# arithmetic remain outside this subset. The raw-byte accessors and ECDH
+# public_key exposes a Point with X9.62 octet encoding. Group#generator and
+# single-scalar Point#mul use libcrypto. The raw-byte accessors and ECDH
 # interface below retain their existing spellings.
 #
 # A key is its bytes, so nothing on the C side outlives a call: there is no
@@ -82,16 +82,13 @@ module OpenSSL
 
     class EC
       class Group
-        # Curve metadata only; group arithmetic is outside this subset.
         class Error < OpenSSLError; end
         def curve_name = @curve_name.dup
         def order = BN.new(Native.ec_group_order(@curve_name))
-        # The base point. Point#mul below is the only arithmetic on it.
         def generator
-          point = Point.allocate
-          point.instance_variable_set(:@curve_name, String.new(@curve_name))
-          point.instance_variable_set(:@bytes, String.new(Native.ec_point_mul(@curve_name, "".b, "\x01".b).b))
-          point
+          bytes = Native.ec_point_mul(@curve_name, "".b, "1")
+          raise Error, Native.last_error if bytes.empty?
+          Point.new(self, bytes)
         end
         def initialize(curve)
           curve = curve.is_a?(Group) ? curve.curve_name : OpenSSL.send(:comparison_string, curve)
@@ -128,21 +125,15 @@ module OpenSSL
           self
         end
 
-        # k * self, for a non-negative Integer or BN k: CRuby's one-argument
-        # form, which SigV4a uses to derive a public key. CRuby's
-        # multi-scalar forms are not offered.
+        # The single-scalar form. Like #to_octet_string this keeps the
+        # point at infinity as its one-byte X9.62 encoding.
         def mul(scalar)
           raise Error, "EC point is not initialized" if @curve_name.nil? || @bytes.nil?
-          number = scalar.is_a?(BN) ? (scalar.instance_variable_get(:@value) || 0) : scalar
-          raise TypeError, "expected an Integer or OpenSSL::BN" unless number.is_a?(::Integer)
-          raise Error, "negative scalar" if number < 0
-          raise Error, "EC_POINT_mul" if number == 0
-          bytes = Native.ec_point_mul(@curve_name, @bytes, Native.bn_string(number, 2)).b
+          number = scalar.is_a?(BN) ? scalar.to_i : scalar
+          raise TypeError, "Cannot convert into OpenSSL::BN" unless number.is_a?(::Integer)
+          bytes = Native.ec_point_mul(@curve_name, @bytes, Native.bn_string(number, 10))
           raise Error, Native.last_error if bytes.empty?
-          point = Point.allocate
-          point.instance_variable_set(:@curve_name, String.new(@curve_name))
-          point.instance_variable_set(:@bytes, String.new(bytes))
-          point
+          Point.new(Group.new(@curve_name), bytes)
         end
 
         def to_octet_string(form)
@@ -194,13 +185,15 @@ module OpenSSL
       # An empty private half means "public only"; the two are never both
       # absent, and the private one wins when both are given, since the public
       # half derives from it.
-      #
-      # With one argument it is CRuby's EC.new(der_or_pem): the key is read
-      # as PKey.read reads it, and must be an EC key.
+      # A single argument is a DER or PEM key. Constructing an empty
+      # key from a curve name remains outside this subset.
       def initialize(curve, private_key_bytes = nil, public_key_bytes = "", point_conversion_form = 4, encoding_flags = 0)
         if private_key_bytes.nil?
           key = OpenSSL::PKey.read(curve)
-          raise ECError, "not an EC key" unless key.is_a?(EC)
+          unless key.is_a?(EC)
+            type = key.is_a?(RSA) ? "rsaEncryption" : "ED25519"
+            raise ECError, "incorrect pkey type: #{type}"
+          end
           @curve = key.curve
           @point_conversion_form = key.instance_variable_get(:@point_conversion_form)
           @encoding_flags = key.instance_variable_get(:@encoding_flags)
@@ -357,16 +350,15 @@ module OpenSSL
 
     end
 
-    # CRuby's spelling, for EC and RSA keys. A private EC key in PEM or DER,
+    # CRuby's spelling, for EC, RSA and Ed25519 keys. A private EC key in PEM or DER,
     # SEC1 ("EC PRIVATE KEY") or PKCS#8 ("PRIVATE KEY", the form certbot
     # writes), answers a PKey::EC with both halves; a public key ("PUBLIC
     # KEY") answers one that is public only. The C reads the key and hands
     # back its curve and bytes, so the EC is the same object
     # EC.from_private_bytes builds. An RSA key, PKCS#1 or PKCS#8, private or
-    # public, answers a PKey::RSA the same way.
+    # public, answers a PKey::RSA the same way. Ed25519 keys use PKey.
     #
-    # Any other kind of key raises a PKeyError that names EC and RSA as the
-    # kinds this reads, where CRuby would answer a PKey::DSA or DH. There is
+    # Other key types raise a PKeyError. There is
     # no passphrase argument, so an encrypted PEM is a key that does not
     # parse.
     def self.read(data)

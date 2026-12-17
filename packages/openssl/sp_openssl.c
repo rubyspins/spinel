@@ -22,6 +22,7 @@
 # define _GNU_SOURCE /* dirfd, struct stat st_mtim/st_ctim under strict -std=c11 */
 #endif
 #include "spinel/runtime.h"
+#include "sp_sched.h"
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
@@ -312,9 +313,40 @@ const char *sp_openssl_pbkdf2(const char *pass, const char *salt, sp_int iterati
     sp_raise_cls("OpenSSL::KDF::KDFError", "iterations must be positive");
   }
   char *out = sp_str_alloc((size_t)length);
+  unsigned char *key = (unsigned char *)out;
+#ifdef SP_THREADS
+  /* A collection on another worker need not wait for the derivation.
+     While outside the world libcrypto must touch only native storage. */
+  SP_GC_ROOT_STR(out);
+  size_t n = pn + sn + (size_t)length;
+  if (n < pn + sn || n == SIZE_MAX) {
+    if (owned) SP_MD_FREE(md);
+    sp_raise_cls("RangeError", "PBKDF2 buffer too large");
+  }
+  unsigned char *buf = OPENSSL_malloc(n + 1);
+  if (!buf) {
+    if (owned) SP_MD_FREE(md);
+    sp_raise_cls("NoMemoryError", "PBKDF2 buffer allocation failed");
+  }
+  memcpy(buf, pass, pn);
+  memcpy(buf + pn, salt, sn);
+  key = buf + pn + sn;
+  const char *password = (const char *)buf;
+  const unsigned char *salt_bytes = buf + pn;
+#else
+  const char *password = pass;
+  const unsigned char *salt_bytes = (const unsigned char *)salt;
+#endif
   ERR_clear_error();
-  int ok = PKCS5_PBKDF2_HMAC(pass, (int)pn, (const unsigned char *)salt, (int)sn,
-                             (int)iterations, md, (int)length, (unsigned char *)out);
+  sp_native_enter();
+  int ok = PKCS5_PBKDF2_HMAC(password, (int)pn, salt_bytes, (int)sn,
+                             (int)iterations, md, (int)length, key);
+  sp_native_leave();
+#ifdef SP_THREADS
+  if (ok == 1) memcpy(out, key, (size_t)length);
+  OPENSSL_cleanse(buf, n);
+  OPENSSL_free(buf);
+#endif
   if (owned) SP_MD_FREE(md);
   if (ok != 1) {
     ERR_clear_error();
@@ -1721,6 +1753,37 @@ sp_RbVal sp_ec_group_order(const char *curve) {SP_GC_ROOT_STR(curve);
 }
 
 static SP_TLS sp_x509_out sp_ec_octets_out;
+static size_t sp_ec_write_point(const EC_GROUP *group, const EC_POINT *point, sp_int form) {
+  size_t length = EC_POINT_point2oct(group, point, (point_conversion_form_t)form, NULL, 0, NULL);
+  if (!length || length > INT_MAX || !sp_x509_room(&sp_ec_octets_out, length)) return 0;
+  return EC_POINT_point2oct(group, point, (point_conversion_form_t)form,
+                            (unsigned char *)sp_ec_octets_out.p, length, NULL);
+}
+
+/* Empty input selects the generator. The point at infinity is a single
+   zero byte, both as input and as the product of a zero scalar. */
+const char *sp_ec_point_mul(const char *curve, const char *bytes, const char *decimal) {
+  EC_GROUP *group = curve ? EC_GROUP_new_by_curve_name(OBJ_txt2nid(curve)) : NULL;
+  EC_POINT *point = group ? EC_POINT_new(group) : NULL;
+  BIGNUM *k = NULL;
+  size_t length = 0;
+  sp_ssl_errbuf[0] = 0;
+  if (point && bytes && decimal && BN_dec2bn(&k, decimal)) {
+    size_t n = sp_str_byte_len(bytes);
+    int ok = n ? EC_POINT_oct2point(group, point, (const unsigned char *)bytes, n, NULL) &&
+                 EC_POINT_is_on_curve(group, point, NULL) == 1 &&
+                 EC_POINT_mul(group, point, NULL, point, k, NULL)
+               : EC_POINT_mul(group, point, k, NULL, NULL, NULL);
+    if (ok) length = sp_ec_write_point(group, point, POINT_CONVERSION_UNCOMPRESSED);
+  }
+  BN_clear_free(k);
+  EC_POINT_free(point);
+  EC_GROUP_free(group);
+  if (!length) return sp_ec_fail("EC_POINT_mul");
+  sp_ffi_bin_len = (int)length;
+  return sp_ec_octets_out.p;
+}
+
 const char *sp_ec_point_octets(const char *curve, const char *bytes, sp_int form) {
   EC_GROUP *group = curve ? EC_GROUP_new_by_curve_name(OBJ_txt2nid(curve)) : NULL;
   EC_POINT *point = group ? EC_POINT_new(group) : NULL;
@@ -1729,11 +1792,7 @@ const char *sp_ec_point_octets(const char *curve, const char *bytes, sp_int form
   if (point && bytes && (form == 2 || form == 4 || form == 6) &&
       EC_POINT_oct2point(group, point, (const unsigned char *)bytes, sp_str_byte_len(bytes), NULL) &&
       EC_POINT_is_on_curve(group, point, NULL) == 1) {
-    length = EC_POINT_point2oct(group, point, (point_conversion_form_t)form, NULL, 0, NULL);
-    if (length && length <= INT_MAX && sp_x509_room(&sp_ec_octets_out, length))
-      length = EC_POINT_point2oct(group, point, (point_conversion_form_t)form,
-                                (unsigned char *)sp_ec_octets_out.p, length, NULL);
-    else length = 0;
+    length = sp_ec_write_point(group, point, form);
   }
   EC_POINT_free(point);
   EC_GROUP_free(group);
@@ -1838,37 +1897,6 @@ const char *sp_ec_public_bytes(const char *curve, const char *priv) {
 
   EC_POINT_free(pub);
   BN_clear_free(d);
-  EC_GROUP_free(g);
-  if (n != (size_t)(1 + 2 * flen)) return sp_ec_fail("EC_POINT_mul");
-  sp_ffi_bin_len = (int)n;
-  return sp_ec_pub_buf;
-}
-
-/* k * P, uncompressed, for EC::Point#mul; an empty point means the group's
-   generator, which is EC::Group#generator (k = 1). k is any non-negative
-   big-endian scalar, as CRuby's Point#mul takes any BN: it is not a private
-   key, so it is not range-checked like sp_ec_scalar. A product at infinity
-   has no octets here and raises. */
-const char *sp_ec_point_mul(const char *curve, const char *point, const char *scalar) {
-  int flen = 0;
-  EC_GROUP *g = sp_ec_group(curve, &flen);
-  BIGNUM *k = NULL;
-  EC_POINT *p = NULL, *r = NULL;
-  size_t n = 0;
-
-  sp_ssl_errbuf[0] = 0;
-  if (!g) return sp_ec_fail("unknown or unsupported curve");
-  k = BN_bin2bn((const unsigned char *)scalar, (int)sp_str_byte_len(scalar), NULL);
-  if (k && sp_str_byte_len(point) > 0) p = sp_ec_peer(g, point, flen);
-  if (k && (sp_str_byte_len(point) == 0 || p) && (r = EC_POINT_new(g)) &&
-      (p ? EC_POINT_mul(g, r, NULL, p, k, NULL) : EC_POINT_mul(g, r, k, NULL, NULL, NULL)) &&
-      !EC_POINT_is_at_infinity(g, r))
-    n = EC_POINT_point2oct(g, r, POINT_CONVERSION_UNCOMPRESSED,
-                           (unsigned char *)sp_ec_pub_buf, (size_t)(1 + 2 * flen), NULL);
-
-  EC_POINT_free(r);
-  EC_POINT_free(p);
-  BN_clear_free(k);
   EC_GROUP_free(g);
   if (n != (size_t)(1 + 2 * flen)) return sp_ec_fail("EC_POINT_mul");
   sp_ffi_bin_len = (int)n;

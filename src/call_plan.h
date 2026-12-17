@@ -147,6 +147,8 @@ int cplan_super_wrong_count(Compiler *c, int id, const char **exp);
    counts are lo..hi: its builtin arm gathers it and checks the count (emit_super_gathered_args), or its call on
    self switches on it (lower_builtin_supers)? */
 int cplan_super_gathered(Compiler *c, int id, int *lo, int *hi);
+/* Does Comparable's clamp or between? reached by super lack <=> on this receiver? */
+int cplan_super_comparison_missing(Compiler *c, int id, int cls);
 
 typedef struct {
   int mi;                  /* the method scope, or -1; bcls the builtin class of a value of no program class (a method moved from a guard class is only its) */
@@ -171,6 +173,7 @@ typedef struct {
                               there tell it at the run, CP_CLOSED_UNTOLD
                               where nothing tells it (refused) */
   short closed_cls;
+  unsigned char closed_sg;  /* visibility lookup side, independent of a module function's ABI */
   unsigned char absent;    /* a `method(:sym)` that finds no method of
                               owner_ci's side (CP_ABSENT_*): CRuby's
                               NameError, where it runs (mi -1) or while no
@@ -357,11 +360,17 @@ int cplan_bam_string_guard(Compiler *c, int cap, int scope);
    gives it one live at the maker, -1 where none does, -2 where the record
    cannot tell. */
 int cplan_builtin_reopen_def(Compiler *c, int site, const char *cls, const char *sym, const char *own);
+/* An unresolved call on a builtin value with no such method. Keep the
+   compiler refusal for a method the builtin has but we cannot emit. */
+int cplan_missing_value_method(Compiler *c, int id, TyKind rt, const char *name);
 /* Is the def mi (cplan_builtin_reopen_def's answer) of sym public where the
    Method maker node site runs: the visibility the record gives it there, not
    the final one (a `public :sym` that follows does not count)? Not where the
    record cannot tell it. */
 int cplan_reopen_def_public(Compiler *c, int site, int mi, const char *sym);
+/* Visibility of a program definition or declaration on this builtin's
+   lookup path at the capture, or -1 for no known override. */
+int cplan_capture_builtin_vis(Compiler *c, int site, const char *cls, const char *sym);
 /* How a Method of `sym` that node mn makes stands for each class of the
    program a boxed receiver may be of at run time, in ascending class order:
    CP_CARM_METHOD the def's scope the capture meets there (call_target's
@@ -375,12 +384,20 @@ typedef enum { CP_CARM_METHOD, CP_CARM_READER, CP_CARM_WRITER, CP_CARM_ENTRY } C
 typedef struct { int cls, mi; CplanClassArmKind kind; } CplanClassArm;
 CplanClassArm *cplan_capture_class_arms(Compiler *c, int mn, const char *sym, int *n);
 /* Which boxed receivers are known to lack the requested method at
-   capture. The caller frees missing. Other classes keep their wrapper.
+   capture. For public_method, root_vis is the inherited method visibility,
+   or -1 without a program root. overrides lists the program classes
+   with a different effective visibility. The caller frees both lists.
    class_value: a class value is asked too, by its class methods and the
    Class surface (a name that is not one of Object's, nor Class's or
    Module's private ones, which every class value has). */
 typedef enum { CP_BAM_UNCHECKED, CP_BAM_BUILTIN, CP_BAM_NEVER } CplanBuiltinMiss;
-typedef struct { CplanBuiltinMiss builtin; int *missing, n, class_value; } CplanCaptureGuard;
+typedef struct { int cls, vis; } CplanCaptureVis;
+typedef struct {
+  CplanBuiltinMiss builtin;
+  int *missing, n, class_value;
+  CplanCaptureVis *overrides;
+  int root_vis, noverrides;
+} CplanCaptureGuard;
 CplanCaptureGuard cplan_capture_guard(Compiler *c, int id, int wrapper, const char *sym);
 /* The method scope call `id` runs when it asks for `name`: on cls's
    instance side through its chain, CT_CMETHOD on its class side, CT_OWN
@@ -482,7 +499,8 @@ const char *vis_word_call(const NodeTable *nt, int id, int *skip);
    proves runs before every version (and the builtin an entry's else arm
    pins); ML_OBJECT, a call on main's ask (CT_TOP) that meets a version of
    Object's (ct_top_chain): no method of its own, as the call's ask on
-   Object binds it, with self as receiver; ML_TABLE, the record gave no
+   Object binds it, with self as receiver; also a class capture that meets
+   the inherited root before a singleton def. ML_TABLE, the record gave no
    proof and the answer is the table's
    last definition, for the reason in why. n: how many versions the call's
    window reaches (elab_method_span), 0 when no window was asked, -1 when
@@ -705,6 +723,14 @@ TyKind cplan_builtin_default(Compiler *c, int id, const char *name, int argc, in
    A negative stage accepts any stage and only unguarded rows. When argcp
    is supplied, it receives the call's operand count when the family has rows. */
 const struct BuiltinOp *cplan_builtin_op_row(Compiler *c, int id, TyKind rt, const char *name, int stage, int *argcp);
+/* Classify an Array#push / #<< / #append call in the current call view. */
+typedef enum {
+  CP_PUSH_NONE = 0,     /* not an Array push builtin call (or answered by user method) */
+  CP_PUSH_ONE,          /* single positional value onto Int/Float/Str/Poly Array */
+  CP_PUSH_LIFT_LITERAL, /* typed Array literal pushed a heterogeneous element */
+  CP_PUSH_SPECIAL       /* multi-arg, splat, block, ptr-array, or fresh-widened receiver */
+} ArrayPushKind;
+ArrayPushKind cplan_array_push(Compiler *c, int id, TyKind rt);
 /* The boxed display or Symbol fallback when it can answer the given slot. */
 const struct BuiltinOp *cplan_boxed_fallback_row(Compiler *c, int id, const char *name, TyKind slot, int *argc);
 /* The boxed receiver of a call that can use builtin display bytes at an
@@ -1435,6 +1461,9 @@ int cplan_entries_typed(Compiler *c, int id);
    class reaching it by that name can be a value (comp_class_may_be_value):
    no box ever holds that class object. */
 int cplan_target_reachable(Compiler *c, int call, int mi);
+/* Does this boxed forwarding call on class k bind the inherited root
+   at capture, leaving the singleton arm out of the dispatch? */
+int cplan_boxed_capture_inherits(Compiler *c, int call, int k, const char *name);
 /* Is user method mi, a target cplan_targets lists for boxed call `call`,
    one its dispatch arms: does a class the receiver's class fact keeps reach
    it (comp_poly_candidates_at)? */
@@ -2345,6 +2374,9 @@ const LocalVar *cplan_top_def_cell(Compiler *c, int call, const char *name);
    then its visibility), a reopened builtin below the roots has one, none
    does, or the record cannot order a top-level def and Object's. */
 int cplan_root_method(Compiler *c, int call, const char *cls, const char *name, int *vis);
+/* The version a boxed Method captures when no nearer receiver arm
+   answers and lookup reaches Object, including top-level definitions. */
+int cplan_capture_root_target(Compiler *c, int site, const char *name);
 /* May any version of the top-level defs named `name`, or the def an alias of that name stands for, read self? Asked
    before the lookup, so a def that stays private to a receiver costs nothing more. A top-level def's lowering takes
    main's self, so a call that runs it with another self holds or refuses where it does. */
@@ -2752,6 +2784,12 @@ int cplan_bare_row_answers(Compiler *c, int id);
    lists. */
 typedef enum { BMISS_NONE, BMISS_GATE, BMISS_OWNER } BareMissArm;
 BareMissArm cplan_bare_miss_arm(Compiler *c, int id);
+/* For an unresolved call on self, a send or an explicit rescue of a
+   missing method (BARE_FALL_PROBE), or a miss the owner proves on every self
+   (BARE_FALL_OWNER, named for the instance_eval arm where there is one). Leave
+   BARE_FALL_NONE to the receiver's routes, including subclass readers. */
+typedef enum { BARE_FALL_NONE, BARE_FALL_PROBE, BARE_FALL_OWNER } BareFallback;
+BareFallback cplan_bare_fallback(Compiler *c, int id, int ci, int in_eval, int untyped_self);
 /* The text naming the self bare call id's raise runs on (its owner's raise,
    cplan_bare_all_raise), into buf, where that self is a value fixed when
    the program is compiled (cplan_bare_raise_self): a named class or
@@ -2896,16 +2934,18 @@ int cplan_self_class(Compiler *c, int id);
 /* The Ruby owner of a captured method, shared by the descriptor,
    Method#owner and a class-value arm. A builtin is named in *bname. */
 int cplan_method_owner(Compiler *c, int mn, int mi, int unbound, int *sg, const char **bname);
-/* A literal instance_method capture on a boxed class value outside
-   the bounded class-value walk. Pass the receiver type in the current
+/* A literal instance_method capture on a dynamic Class or on a boxed
+   value outside the bounded class-value walk. Pass the receiver type in the current
    view. A statically resolved capture takes precedence. */
 const char *cplan_boxed_instance_name(Compiler *c, int id, const char *name, TyKind rt, int argc);
 /* Shared by capture and immediate bind_call. The latter also handles
    attribute helpers and has its own policy for version entries. */
 int cplan_instance_target(Compiler *c, int id, int cls, const char *sym, MethodLookup *ml);
-typedef enum { CP_IM_SKIP, CP_IM_ABSENT, CP_IM_ENTRY, CP_IM_COPIED, CP_IM_METHOD } CplanInstanceKind;
+typedef enum { CP_IM_SKIP, CP_IM_ABSENT, CP_IM_UNTOLD, CP_IM_ENTRY, CP_IM_COPIED, CP_IM_METHOD } CplanInstanceKind;
 typedef struct { CplanInstanceKind kind; int mi, own; } CplanInstanceArm;
 CplanInstanceArm cplan_boxed_instance_arm(Compiler *c, int id, int cls, const char *sym);
+/* Functions a dynamic class capture can hold. The caller frees *out. */
+int cplan_instance_targets(Compiler *c, int id, TyKind rt, int **out);
 /* Does this scope have a function once reachability has settled? */
 int scope_is_emitted(Compiler *c, int s);
 /* The functions a boxed UnboundMethod can hold, each with a capture
@@ -3126,6 +3166,11 @@ int cplan_cells_testable(Compiler *c, const CplanCells *cs);
    ver_entry_make kept VK_KEEP). Returns 1 and fills `out` when the hook must
    guard its arm with emit_cells_answer(c, out, b). */
 int cplan_hook_live_cells(Compiler *c, int ci, const char *name, int ar, CplanCells *out);
+/* The version cells that tell whether an instance of class ci has the implicit conversion method `name` (#to_proc,
+   #to_hash, ...) where the run is: a def answers 1, an undef 0, and a remove the version behind it, 0 with none.
+   1 and *out where an undef or remove takes the method away somewhere (the bridge row then tests them, and the
+   conversion raises TypeError as for a class without one); 0 where the method is there throughout */
+int cplan_conv_live_cells(Compiler *c, int ci, const char *name, CplanCells *out);
 /* The answers of presence reader id by the classes its receiver may be,
    where the version cells answer for one of them: a respond_to? of a
    literal Symbol with a literal include_all on an instance (receiver
@@ -3193,9 +3238,6 @@ int cplan_class_builtin_has(Compiler *c, int ci, const char *name);
    k-th element) is PRA_CELLS, with the cells of its versions as a respond_to?(name, true) reads them there: present where one
    has run. decl: the word stands as a declaration of a class's body (a bare statement), which tests no name the table does not find
    that some code makes: the record cannot place its provider, a mixin or an attribute under a condition or in a block */
-/* Does visibility word id take a name the run's version cells decide (cplan_word_elem_presence gives PRA_CELLS), so that the word tests
-   it where it runs, even where it stands as a declaration of a class's body? */
-int cplan_word_tests_cells(Compiler *c, int id);
 int cplan_word_elem_presence(Compiler *c, int id, int k, int vcid, const char *mn, int builtin, int decl, CplanPresArm *out);
 /* Is call id (receiverless or on self, no block) of a Module method that no route took (no class method of the
    program's, no word the record reads) in a class method, where self is a class? The raise codegen makes of an
@@ -3476,7 +3518,8 @@ typedef struct {
   CplanVisRefusalKind kind;
   int         vis;
   int         vcid;
-  int         mi;        /* CVR_ROOT: closed root method scope id */
+  int         mi;              /* CVR_ROOT: closed root method scope id */
+  int         protected_guard; /* runtime protected-self owner class id, or -1 */
   int         at_main;
   int         plain;
   int         vrecv;

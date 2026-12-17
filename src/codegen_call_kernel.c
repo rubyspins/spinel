@@ -506,6 +506,11 @@ int emit_op_kernel_conv(Compiler *c, const BopCtx *x, Buf *b) {
        one-element array (matching the precise inference); everything else
        routes through the runtime coercion, which yields a poly array. */
     TyKind at = repr_as_ty(c, av[0]);
+    /* a boxed one answers boxed: an Array as itself, of any kind */
+    if (at == TY_POLY && repr_as_ty(c, id) == TY_POLY) {
+      buf_puts(b, "sp_kernel_array_v("); emit_boxed(c, av[0], b); buf_puts(b, ")");
+      return 1;
+    }
     /* one that may be nil (a NULL pointer) answers a new [] of its kind */
     if (ty_is_array(at) && emit_kconv_nil_empty(c, av[0], b)) {}
     else if (ty_is_array(at)) emit_expr(c, av[0], b);
@@ -900,7 +905,7 @@ int emit_op_kernel_process(Compiler *c, const BopCtx *x, Buf *b) {
     if (recv >= 0 &&
         !(nt_type(nt, recv) &&
           nt_is_const_ref_kind(nt_kind(nt, recv)) &&
-          is_kernel_module_name(nt_str(nt, recv, "name"))))
+          nt_name_is(nt, recv, SYM_KERNEL)))
       return 0;
     /* a bare sleep, and sleep(nil), sleep until Thread#wakeup */
     if (argc == 0) { buf_puts(b, "(sp_sleep_forever(), (sp_int)0)"); return 1; }

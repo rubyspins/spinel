@@ -2,3 +2,4 @@
 "abc"
 scanner untouched: true
 private method 'check' called for an instance of Plain
+"ab"

@@ -406,7 +406,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
     }
     /* `obj.class.m`: the switch over obj's class and the classes below it
        (emit_call_class_method_arms) */
-    else if (nt_kind(nt, r) == NK_CallNode && sp_streq(nt_str(nt, r, "name"), "class") &&
+    else if (nt_kind(nt, r) == NK_CallNode && nt_name_is(nt, r, SYM_CLASS) &&
              nt_ref(nt, r, "arguments") < 0) {
       int x = nt_ref(nt, r, "receiver");
       TyKind xt = x >= 0 ? comp_ntype(c, x) : TY_UNKNOWN;
@@ -598,6 +598,12 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
          fn cast) answers the target's own form */
       if (target >= 0) return method_ret_is_oint(&c->scopes[target]);
       return 0;
+    }
+    /* ...and so does `K.instance_method(:m).bind_call(obj, args)` the plan
+       binds to one method, called directly (its C function answers its oint) */
+    if (r >= 0 && is_bind_call(nm)) {
+      CallPlan bp = cplan_method_call(c, node);
+      if (bp.method_call && bp.dispatch != CP_SWITCH && bp.mi >= 0) return method_ret_is_oint(&c->scopes[bp.mi]);
     }
     /* a search with its needle; without one the call is an arity error, no nil */
     if (rt == TY_STRING && an2 >= 1 && (sp_streq(nm, "index") || sp_streq(nm, "rindex") ||
@@ -882,6 +888,18 @@ TyKind repr_opt_kind(const Compiler *c, int node) {
   return r.kind == RK_OPT ? r.as_ty : TY_UNKNOWN;
 }
 
+ArrayPushPlan repr_array_push(TyKind array, Repr value) {
+  TyKind t = value.as_ty, elem = ty_array_elem(array);
+  ArrayPushInput how;
+  if (array == TY_POLY_ARRAY) how = AP_BOX;
+  else if (value.kind == RK_BOXED || ty_is_array(t) || ty_is_obj_array(t) ||
+           ty_is_hash(t) || ty_is_object(t)) how = AP_CHECK;
+  else if (value.untyped || t == TY_UNKNOWN) how = AP_UNRESOLVED;
+  else if (ty_is_int_or_float(elem) && (ty_is_nil_or_void(t) || value.kind == RK_OPT)) how = AP_OPTIONAL;
+  else how = AP_HOLD;
+  return (ArrayPushPlan){ array, elem, how };
+}
+
 int repr_has_opt(const Compiler *c, int node) {
   return node >= 0 && (nt_kind(c->nt, node) == NK_NilNode || repr_opt_kind(c, node) != TY_UNKNOWN);
 }
@@ -899,14 +917,12 @@ int repr_write_share(const Compiler *c, int node) {
   Compiler *mc = (Compiler *)c;
   const NodeTable *nt = c->nt;
   NodeKind k = nt_kind(nt, node);
-  if (k == NK_LocalVariableWriteNode || k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode ||
-      k == NK_LocalVariableOperatorWriteNode || k == NK_InstanceVariableWriteNode ||
-      k == NK_InstanceVariableOrWriteNode || k == NK_InstanceVariableAndWriteNode) {
+  uint32_t tk = nt_kind_traits(k);
+  if (nt_is_lvar_only_write_kind(k) || ((tk & NTK_IVAR) && (tk & (NTK_PLAIN_W | NTK_LOGICAL_W)))) {
     HolderRef h;
     return holder_of_node(c, node, &h) && h.r.handle;
   }
-  if (k == NK_GlobalVariableWriteNode || k == NK_GlobalVariableOrWriteNode || k == NK_GlobalVariableAndWriteNode ||
-      k == NK_ClassVariableWriteNode || k == NK_ClassVariableOrWriteNode || k == NK_ClassVariableAndWriteNode)
+  if ((tk & (NTK_GVAR | NTK_CVAR)) && (tk & (NTK_PLAIN_W | NTK_LOGICAL_W)))
     return repr_static_share(c, node);
   /* an attribute assignment (`obj.x = v`): its value is v, the handle an
      attr writer stored in its field, an explicit writer was handed or a
@@ -1262,6 +1278,8 @@ int repr_self_boxed(const Compiler *c, int scope) {
 
 int repr_self_shared(const Compiler *c, int node) {
   if (node < 0 || nt_kind(c->nt, node) != NK_SelfNode || nt_pass_flag(c->nt, node, NT_PF_SCLASS_VALUE)) return 0;
+  /* (a self an instance_eval block rebinds is its receiver, not the reopening's handle) */
+  if (ie_rebound_node((Compiler *)c, node)) return 0;
   Scope *s = comp_scope_of((Compiler *)c, node);
   return s && repr_self_handle(c, (int)(s - c->scopes));
 }
@@ -1336,7 +1354,7 @@ int repr_string_element_slot(Compiler *c, int v) {
   if (!strh_var_read(nt, recv) || string_element_op(c, v, TY_UNKNOWN) != STRH_ELEM) return 0;
   int argc;
   const int *argv = nt_call_args(nt, v, &argc);
-  if (!argc) return is_endpoint_query(nt_str(nt, v, "name"));
+  if (!argc) return nt_name_is2(nt, v, SYM_FIRST, SYM_LAST);
   NodeKind k = nt_kind(nt, argv[0]);
   return k == NK_IntegerNode || k == NK_LocalVariableReadNode || k == NK_StringNode || k == NK_SymbolNode;
 }
@@ -1348,7 +1366,7 @@ int repr_string_conversion_operand(Compiler *c, int v) {
   v = nt_paren_single(c->nt, v);
   if (v < 0 || nt_kind(c->nt, v) != NK_CallNode) return -1;
   int r = nt_ref(c->nt, v, "receiver");
-  return r >= 0 && is_receiver_conversion(nt_str(c->nt, v, "name")) &&
+  return r >= 0 && nt_name_has(c->nt, v, BN_P_IS_RECEIVER_CONVERSION) &&
          call_plain_argc(c, v) == 0 && (nt_ref(c->nt, v, "block") < 0 || nt_int(c->nt, v, "dyn_arm", 0)) &&
          comp_recv_type(c, r) == TY_STRING &&
          (cplan_user(c, v).dispatch == CP_NONE || repr_user_answers_self(c, v)) ? r : -1;
@@ -1526,10 +1544,6 @@ Repr repr_of(const Compiler *c, int node) {
   return repr_of_ctx(c, node, repr_ctx_codegen(c));
 }
 
-Repr repr_of_static(const Compiler *c, int node) {
-  return repr_of_plain_cached(c, node);
-}
-
 int repr_elem_nil_reach(const Compiler *c, int node) {
   if (!comp_node_in(c, node)) return 0;
   TyKind t = comp_ntype(c, node);
@@ -1594,7 +1608,7 @@ int repr_frozen_literal(Compiler *c, int n) {
   if (k == NK_StringNode) return nt_int(nt, n, "fzl", 0) != 0;
   if (k == NK_InterpolatedStringNode) return nt_int(nt, n, "fzl", 0) != 0 && interp_is_literal_fold(nt, n);
   if (k != NK_CallNode || nt_ref(nt, n, "arguments") >= 0 || nt_ref(nt, n, "block") >= 0 ||
-      (bop_share_named(TY_STRING, nt_str(nt, n, "name")) != BSH_FROZEN && !is_freeze_name(nt_str(nt, n, "name")))) return 0;
+      (bop_share_named(TY_STRING, nt_str(nt, n, "name")) != BSH_FROZEN && !nt_name_is(nt, n, SYM_FREEZE))) return 0;
   return repr_frozen_literal(c, nt_ref(nt, n, "receiver"));
 }
 /* ...whose bytes are all ASCII (str_literal_ascii): appended to a text, it
@@ -2227,6 +2241,34 @@ ScopeSelfKind repr_self_kind_for(const Compiler *c, int cls_id, int mi) {
   return SA_SELF_PTR;
 }
 
+ScopeParams repr_scope_params(const Compiler *c, int si) {
+  ScopeParams sp;
+  memset(&sp, 0, sizeof sp);
+  if (!c || si < 0 || si >= c->nscopes) return sp;
+  const Scope *s = &c->scopes[si];
+  int has_block_node = 0, has_destruct = 0;
+  int pn = s->def_node >= 0 ? nt_ref(c->nt, s->def_node, "parameters") : -1;
+  if (pn >= 0 && nt_kind(c->nt, pn) == NK_ParametersNode) {
+    const int *rq = nt_arr(c->nt, pn, "requireds", &sp.nreq);
+    nt_arr(c->nt, pn, "optionals", &sp.nopt);
+    nt_arr(c->nt, pn, "posts", &sp.npost);
+    nt_arr(c->nt, pn, "keywords", &sp.nkw);
+    sp.has_rest = nt_ref(c->nt, pn, "rest") >= 0;
+    sp.has_kwrest = nt_ref(c->nt, pn, "keyword_rest") >= 0;
+    has_block_node = nt_ref(c->nt, pn, "block") >= 0;
+    if (sp.nopt == 0 && sp.npost == 0 && sp.nkw == 0 &&
+        !sp.has_rest && !sp.has_kwrest && !has_block_node) {
+      for (int i = 0; i < sp.nreq; i++)
+        if (nt_kind(c->nt, rq[i]) != NK_RequiredParameterNode) { has_destruct = 1; break; }
+    }
+  }
+  sp.plain_positional = (unsigned)(s->def_node >= 0 && s->rest_idx < 0 && s->kwrest_idx < 0 &&
+                                   sp.nopt == 0 && sp.npost == 0 && sp.nkw == 0 &&
+                                   !sp.has_rest && !sp.has_kwrest && !has_block_node &&
+                                   !has_destruct && sp.nreq == s->nparams);
+  return sp;
+}
+
 ScopeAbi repr_scope_abi(Compiler *c, int si) {
   ScopeAbi abi;
   memset(&abi, 0, sizeof abi);
@@ -2236,6 +2278,7 @@ ScopeAbi repr_scope_abi(Compiler *c, int si) {
   abi.ret = repr_of_ret(c, s);
   abi.ret_void = !is_scalar_ret(abi.ret.as_ty);
   abi.has_blk_param = (unsigned)(s->blk_param && s->blk_param[0] && !s->yields);
+  abi.params = repr_scope_params(c, si);
   if (s->is_cmethod) {
     if (cmethod_takes_self_cls(c, s)) {
       abi.takes_self_cls = 1;

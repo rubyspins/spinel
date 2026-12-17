@@ -97,6 +97,11 @@ ArmBinding hash_block_binding(Compiler *c, int block, TyKind hash_ty, int solo_m
   ArmBinding b = {0};
   if (p0 && p0_ty != TY_UNKNOWN) arm_slot(&b, sc, 0, p0, p0_ty);
   if (p1 && vt != TY_UNKNOWN) arm_slot(&b, sc, 1, p1, vt);
+  /* (a boxed value parameter the body writes, `|k, v| v = 1 if c`, stays
+     boxed: the write lands in its slot, which takes the value boxed) */
+  if (p1 && b.slot[1] && b.saved[1] == TY_POLY && vt != TY_POLY &&
+      subtree_writes_var(c, block, p1, VW_LOCAL))
+    b.type[1] = TY_POLY;
   return b;
 }
 
@@ -686,7 +691,7 @@ static int record_iteration(Compiler *c, int id, int block) {
     /* A window Enumerator over a box can be materialized as an Array
        of boxed slices. The ordinary Enumerator has no element kind. */
     if (b.type[0] == TY_UNKNOWN && nt_kind(nt, r) == NK_CallNode &&
-        is_each_window(nt_str(nt, r, "name")) && nt_ref(nt, r, "block") < 0)
+        nt_name_is2(nt, r, SYM_EACH_CONS, SYM_EACH_SLICE) && nt_ref(nt, r, "block") < 0)
       b = iteration_binding(c, block, TY_POLY);
     return b.type[0] != TY_UNKNOWN && record_binding(c, block, b);
   }
