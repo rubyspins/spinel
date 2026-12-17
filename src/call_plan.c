@@ -17091,6 +17091,26 @@ int cplan_boxed_sg_reaches_any(Compiler *c, int id, const char *name) {
   return 0;
 }
 
+/* A top-level def is private to Object. Only the instance and class
+   chains compete with a builtin on an explicit receiver. In the builtin
+   arm of a poly dispatch the user objects have already been handled. */
+static int recv_user_defines_at(Compiler *c, int id, const char *name) {
+  if (g_poly_builtin_arm || comp_name_is_shadow_copy(c, name, SHADOW_PREP)) return 0;
+  if (comp_name_answered(c, name, 0)) return 1;
+  return comp_name_answered(c, name, 1) && (id < 0 || cplan_boxed_cmethod(c, id, name));
+}
+
+int cplan_recv_user_defines(Compiler *c, const char *name) {
+  return recv_user_defines_at(c, -1, name);
+}
+
+/* An instance method takes the general dispatch. A class method only
+   does so where the receiver can hold a Class that answers (#15993).
+   Native setters can share the synthesized writer switch. */
+int cplan_boxed_writer(Compiler *c, int id, const char *name, char *base, size_t cap) {
+  return setter_base_name(name, base, cap) && comp_name_writer_any(c, base) && !recv_user_defines_at(c, id, name);
+}
+
 /* Unlike cplan_boxed_cmethod this asks about a possible method, not
    the lowering of the class-tag arm. Keep call-site versions and aliases. */
 int cplan_any_cmethod_at(Compiler *c, int id, const char *name) {
@@ -20527,11 +20547,13 @@ static void cpoly_cases_n(Compiler *c, int id, const char *name, int argc, const
   if ((sp_streq(name, "readpartial") || sp_streq(name, "sysread")) && argc == 2 && plain)
     cpoly_family(p, cap, PB_IO_READPARTIAL_BUF);
   if (sp_streq(name, "setsockopt") && argc == 3 && plain) cpoly_family(p, cap, PB_IO_SETSOCKOPT);
-  if (sp_streq(name, "write") && argc == 1 && plain) cpoly_family(p, cap, PB_IO_WRITE);
+  /* (a splat anywhere among the arguments of write, print or puts: the arm
+     writes the gathered list) */
+  if (sp_streq(name, "write") && kwh < 0 && (argc == 1 || splat_a >= 0)) cpoly_family(p, cap, PB_IO_WRITE);
   if (is_io_syswrite(name) && argc == 1 &&
       (plain || (splat_a == 0 && kwh < 0 && atmp_ty[0] == TY_POLY_ARRAY)))
     cpoly_family(p, cap, PB_IO_SYSWRITE);
-  if ((is_text_print(name)) && plain) cpoly_family(p, cap, PB_IO_PRINT);
+  if (is_text_print(name) && kwh < 0) cpoly_family(p, cap, PB_IO_PRINT);
   if (sp_streq(name, "putc") && argc == 1 && plain) cpoly_family(p, cap, PB_IO_PUTC);
   if (((sp_streq(name, "seek") && (argc == 1 || argc == 2)) ||
        (sp_streq(name, "read") && argc == 1 && (ret == TY_POLY || ret == TY_STRING))) && plain) {
@@ -21770,6 +21792,28 @@ static void cpoly_cls_value_trials(Compiler *c, int id, const char *name, int ar
   }
 }
 
+CMethodArms cplan_boxed_cmethods(Compiler *c, int id, const char *name, int argc, const int *argv) {
+  CMethodArms arms = {0};
+  int sg_ok = cls_sg_args_ok(c->nt, name, argc, argv);
+  int cap = 0;
+  for (int k = 0; k < c->nclasses; k++) {
+    if (sg_ok && cls_sg_accessor_owns(c, id, k, name)) {
+      arms.has_accessor = 1;
+      continue;
+    }
+    MethodLookup ml = { .def_class = -1 };
+    int pf = -1, vis = SP_VIS_PUBLIC;
+    int mi = cplan_cmethod_arm(c, id, k, name, &ml, &pf, &vis);
+    if (mi < 0) continue;
+    if (arms.n == cap) {
+      cap = cap ? cap * 2 : 4;
+      arms.arm = sp_xrealloc(arms.arm, (size_t)cap * sizeof *arms.arm);
+    }
+    arms.arm[arms.n++] = (CMethodArm){ k, mi, ml.def_class, pf, vis };
+  }
+  return arms;
+}
+
 PolyPlan cplan_poly_cmeth(Compiler *c, int id) {
   PolyPlan cp = {0};
   cp.ntype = cp.ret = comp_ntype(c, id);
@@ -21778,12 +21822,11 @@ PolyPlan cplan_poly_cmeth(Compiler *c, int id) {
   if (!name) return cpoly_keep(c, cp);
   int argc = 0;
   const int *argv = call_args(c->nt, id, &argc);
-  int sg_ok = cls_sg_args_ok(c->nt, name, argc, argv);
-  for (int k = 0; k < c->nclasses; k++) {
-    if (sg_ok && cls_sg_accessor_owns(c, id, k, name)) continue;
-    int pf = -1, vis = SP_VIS_PUBLIC;
-    int mi = cplan_cmethod_arm(c, id, k, name, NULL, &pf, &vis);
-    if (mi < 0 || vis != SP_VIS_PUBLIC) continue;
+  CMethodArms arms = cplan_boxed_cmethods(c, id, name, argc, argv);
+  for (int i = 0; i < arms.n; i++) {
+    const CMethodArm *a = &arms.arm[i];
+    if (a->vis != SP_VIS_PUBLIC) continue;
+    int k = a->cls, mi = a->method, pf = a->proc_form;
     /* (by the C face, as the emitter boxes it: a void method, whose value
        nothing reads, answers nil after the call) */
     const Scope *ms = &c->scopes[pf >= 0 ? pf : mi];
@@ -21791,6 +21834,7 @@ PolyPlan cplan_poly_cmeth(Compiler *c, int id) {
     cpoly_add(&cp, &cap, pf >= 0 ? PA_PROC_FORM : PA_USER, k, mi, mret,
               method_is_void(ms) ? PC_VOID : mret == TY_POLY ? PC_SAME : PC_BOX);
   }
+  free(arms.arm);
   cpoly_cls_value_trials(c, id, name, argc, &cp, &cap);
   return cpoly_keep(c, cp);
 }
@@ -22653,6 +22697,15 @@ CplanNilLookup cplan_nil_lookup(Compiler *c, int call, const char *name) {
    Kernel and BasicObject that defines it answers, true when that method is
    public or include_all is set (a literal `true` 2nd argument); -1 when
    none of them defines it. */
+/* Does class k have an attr reader of name, or a writer of name's base (`aw=`)? */
+static int cplan_attr_names(Compiler *c, int k, const char *name) {
+  if (call_attr_target(c, -1, k, name, CT_ATTR, NULL)) return 1;
+  size_t n = strlen(name);
+  if (n < 2 || name[n - 1] != '=' || n > 255) return 0;
+  char base[256];
+  memcpy(base, name, n - 1); base[n - 1] = 0;
+  return call_attr_target(c, -1, k, base, CT_ATTR | CT_WRITER, NULL) != 0;
+}
 int cplan_nil_program_responds(Compiler *c, int call, const char *name, int include_all) {
   static const int owners[] = { CORE_NILCLASS, CORE_OBJECT, CORE_KERNEL, CORE_BASIC_OBJECT, -1 };
   /* an undef on NilClass or Object (above the first definer) hides the
@@ -22668,6 +22721,11 @@ int cplan_nil_program_responds(Compiler *c, int call, const char *name, int incl
   for (int i = 0; owners[i] >= 0; i++) {
     if (owners[i] == CORE_OBJECT && builtin_answers_ahead_of("NilClass", name, "Object")) return 1;
     int k = comp_core_class(c, owners[i]);
+    /* (an attr reader or writer whose call's value is used has no method of the table: its attr row says) */
+    if (k >= 0 && call_target(c, call, k, name, CT_REACH, NULL) < 0 && cplan_attr_names(c, k, name)) {
+      if (owners[i] == CORE_OBJECT && !root_guard_admits(c, k, name, "NilClass")) continue;
+      return cplan_method_vis(c, call, k, name, 0, NULL) == SP_VIS_PUBLIC ? 1 : ia;
+    }
     if (k < 0 || call_target(c, call, k, name, CT_REACH, NULL) < 0) {
       if (owners[i] == CORE_OBJECT && call_target(c, -1, -1, name, CT_TOP, NULL) >= 0)
         return cplan_top_def_vis(c, call, name) == SP_VIS_PUBLIC ? 1 : ia;
