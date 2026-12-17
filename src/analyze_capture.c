@@ -87,27 +87,26 @@ void a_collect_used(Compiler *c, int id, ANameSet *out) {
   if (fs && fs->blk_param && fs->blk_param[0]) aname_add(out, fs->blk_param);
   { int _ch; for (NtChildIter _ci = nt_children(c->nt, id); nt_child_next(c->nt, &_ci, &_ch); ) a_collect_used(c, _ch, out); }
 }
-/* The names parameter list `pn` binds as slots of its own: its requireds,
-   and with `all` its optionals, rest, posts, keywords and keyword rest too
-   (not those of a parameter taken apart), at most `max` of them into `out`. */
-static int a_param_slot_names(const NodeTable *nt, int pn, int all, const char **out, int max) {
-  int n = 0;
-  if (pn < 0) return 0;
-  const char *lists[4] = { "requireds", "optionals", "posts", "keywords" };
+/* Index exactly the slots the frame can share with a nested closure.
+   Each binding goes straight into the index, including those past the
+   64th parameter. Only first-class Procs bind the call's &block here. */
+static void a_index_frame_params(MpIx *ix, const NodeTable *nt, int q, int pn, int all, int proc) {
+  if (pn < 0) return;
+  const char *lists[] = { "requireds", "optionals", "posts", "keywords" };
   for (int l = 0; l < (all ? 4 : 1); l++) {
-    int ln = 0; const int *ids = nt_arr(nt, pn, lists[l], &ln);
-    for (int k = 0; k < ln && n < max; k++) {
-      const char *nm = nt_str(nt, ids[k], "name");
-      if (nm) out[n++] = nm;
+    int n = 0;
+    const int *ids = nt_arr(nt, pn, lists[l], &n);
+    for (int k = 0; k < n; k++) {
+      const char *name = nt_str(nt, ids[k], "name");
+      if (name) mp_add(ix, name, -1, q);
     }
   }
-  const char *refs[2] = { "rest", "keyword_rest" };
-  for (int r = 0; all && r < 2 && n < max; r++) {
+  const char *refs[] = { "rest", "keyword_rest", "block" };
+  for (int r = 0; all && r < (proc ? 3 : 2); r++) {
     int id = nt_ref(nt, pn, refs[r]);
-    const char *nm = id >= 0 ? nt_str(nt, id, "name") : NULL;
-    if (nm) out[n++] = nm;
+    const char *name = id >= 0 ? nt_str(nt, id, "name") : NULL;
+    if (name) mp_add(ix, name, -1, q);
   }
-  return n;
 }
 
 /* The names a closure's body reads through a lazy chain held in a local it
@@ -142,17 +141,16 @@ void a_collect_alias_used(Compiler *c, int id, ANameSet *out, int depth) {
   { int _ch; for (NtChildIter _ci = nt_children(nt, id); nt_child_next(nt, &_ci, &_ch); ) a_collect_alias_used(c, _ch, out, depth); }
 }
 int a_proc_params_node(Compiler *c, int create) {
-  NodeKind k = nt_kind(c->nt, create);
-  if (k == NK_LambdaNode) return nt_ref(c->nt, create, "parameters");
-  int block = nt_ref(c->nt, create, "block");
-  if (block < 0) return -1;
-  int bp = nt_ref(c->nt, block, "parameters");
-  return bp < 0 ? -1 : nt_ref(c->nt, bp, "parameters");
+  const NodeTable *nt = c->nt;
+  NodeKind k = nt_kind(nt, create);
+  if (k == NK_LambdaNode) return nt_ref(nt, create, "parameters");
+  int block = k == NK_BlockNode ? create : nt_ref(nt, create, "block");
+  int bp = block >= 0 ? nt_ref(nt, block, "parameters") : -1;
+  return bp < 0 ? -1 : nt_ref(nt, bp, "parameters");
 }
 int a_proc_body(Compiler *c, int create) {
   NodeKind k = nt_kind(c->nt, create);
-  if (k == NK_LambdaNode) return nt_ref(c->nt, create, "body");
-  int block = nt_ref(c->nt, create, "block");
+  int block = k == NK_LambdaNode || k == NK_BlockNode ? create : nt_ref(c->nt, create, "block");
   return block >= 0 ? nt_ref(c->nt, block, "body") : -1;
 }
 static int a_call_forwards_blk_param(const NodeTable *nt, int nid, const Scope *m) {
@@ -929,7 +927,7 @@ static int an_program_reads_yielder_yield(Compiler *c) {
   const int *par = NULL;
   for (int id = 0; id < nt->count && !memo; id++) {
     int r = nt_kind(nt, id) == NK_CallNode ? nt_ref(nt, id, "receiver") : -1;
-    if (r < 0 || !sp_streq(nt_str(nt, id, "name"), "yield")) continue;
+    if (r < 0 || !nt_name_is(nt, id, SYM_YIELD)) continue;
     /* (a Yielder is a value: `Fiber.yield v` names a class, and its value
        is what the fiber's next resume hands in, no Enumerator's block) */
     if (nt_is_const_ref_kind(nt_kind(nt, r))) continue;
@@ -993,7 +991,7 @@ int an_blockless_chunk_raises(Compiler *c, int id) {
    not: it yields the items, whatever made them. */
 int an_each_collector_arm(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
-  if (nt_kind(nt, id) != NK_CallNode || !sp_streq(nt_str(nt, id, "name"), "each")) return 0;
+  if (nt_kind(nt, id) != NK_CallNode || !nt_name_is(nt, id, SYM_EACH)) return 0;
   int blk = nt_ref(nt, id, "block"), recv = nt_ref(nt, id, "receiver");
   if (blk < 0 || nt_kind(nt, blk) != NK_BlockNode || recv < 0) return 0;
   /* (an Enumerator's each reads through its enum_each_wrap hop) */
@@ -1275,7 +1273,16 @@ const char *a_type_proc_block_param(Compiler *c, int create, int pn) {
   const char *bpn = nt_str(nt, bpar, "name");
   Scope *pbs = comp_scope_of(c, create);
   LocalVar *blv = (bpn && pbs) ? scope_local_intern(pbs, bpn) : NULL;
-  if (blv && blv->type == TY_UNKNOWN) { lv_set_type(blv, TY_PROC); blv->is_block_param = 1; }
+  if (blv) {
+    blv->is_block_param = 1;
+    /* A reassignment can store a non-Proc alongside the incoming block.
+       Keep the slot boxed through the write pass, including in a cell. */
+    if (subtree_writes_var(c, create, bpn, VW_LOCAL)) {
+      lv_set_type(blv, TY_POLY);
+      blv->rbs_seeded = 1;
+    }
+    else if (blv->type == TY_UNKNOWN) lv_set_type(blv, TY_PROC);
+  }
   return bpn;
 }
 
@@ -1351,7 +1358,10 @@ void mark_proc_captures(Compiler *c) {
   McBody *mc_bodies = NULL;
   for (int id = 0; id < nt->count; id++)
     if (a_proc_create_or_lifted(c, id) || a_block_forwarded_to_proc(c, id)) {
-      int body = a_proc_body(c, id); if (body >= 0) a_mark_subtree(c, body, inproc); }
+      int body = a_proc_body(c, id), pn = a_proc_params_node(c, id);
+      if (body >= 0) a_mark_subtree(c, body, inproc);
+      if (pn >= 0) a_mark_subtree(c, pn, inproc);
+    }
 
   /* Which proc frame each node belongs to: the INNERMOST proc whose body
      contains it, or -1 for the enclosing scope's own code. A local written in
@@ -1372,6 +1382,8 @@ void mark_proc_captures(Compiler *c) {
       if (!a_proc_create_or_lifted(c, id) && !a_block_forwarded_to_proc(c, id)) continue;
       int body = a_proc_body(c, id);
       if (body >= 0) a_count_subtree(c, body, pdepth, 0);
+      int pn = a_proc_params_node(c, id);
+      if (pn >= 0) a_count_subtree(c, pn, pdepth, 0);
     }
     int maxd = 0;
     for (int id = 0; id < nt->count; id++) {
@@ -1384,6 +1396,8 @@ void mark_proc_captures(Compiler *c) {
         if (pdepth[id] != d) continue;
         int body = a_proc_body(c, id);
         if (body >= 0) a_stamp_subtree(c, body, procof, id, 0);
+        int pn = a_proc_params_node(c, id);
+        if (pn >= 0) a_stamp_subtree(c, pn, procof, id, 0);
       }
   }
   free(pdepth);
@@ -1413,9 +1427,8 @@ void mark_proc_captures(Compiler *c) {
   }
   for (int qi = 0; qi < nql; qi++) {
     int q = ql[qi];
-    const char *qnames[64];
-    int qnn = a_param_slot_names(nt, a_proc_params_node(c, q), a_frame_cells_params(c, q, qproc[q]), qnames, 64);
-    for (int k = 0; k < qnn; k++) mp_add(&qix, qnames[k], -1, q);
+    a_index_frame_params(&qix, nt, q, a_proc_params_node(c, q),
+                         a_frame_cells_params(c, q, qproc[q]), qproc[q]);
   }
 
   for (int id = 0; id < nt->count; id++) {
@@ -1558,19 +1571,12 @@ void mark_proc_captures(Compiler *c) {
              nested block with nowhere to read the enclosing loop variable, and
              the emitter had to reject the whole program. */
           int q_is_proc = qproc[q];
-          int q_is_block = !q_is_proc;   /* listed: a proc or a block call */
-          /* The cell is fresh for every iteration (#4462), the binding Ruby
-             gives each, so a `proc {}` / lambda / Fiber / Thread body that
-             outlives its iteration shares it too: kept by value, its writes
-             to the parameter were lost. */
-          if (!q_is_proc && !q_is_block) continue;
-          const char *qnames[64];
-          int qnn = a_param_slot_names(nt, a_proc_params_node(c, q), a_frame_cells_params(c, q, q_is_proc), qnames, 64);
-          int has = 0;
-          for (int k = 0; k < qnn && !has; k++) if (sp_streq(qnames[k], nm)) has = 1;
-          if (!has) continue;
+          /* The index already established that q binds nm. A closure
+             in a default sees earlier slots of this same frame too. */
           int qb = a_proc_body(c, q);
-          if (qb >= 0 && mc_body_contains(nt, qb, id, mc_bidx, mc_nroots, &mc_bodies, &mc_nbodies, &mc_capbodies)) {
+          int pnq = q_is_proc ? a_proc_params_node(c, q) : -1;
+          if ((qb >= 0 && mc_body_contains(nt, qb, id, mc_bidx, mc_nroots, &mc_bodies, &mc_nbodies, &mc_capbodies)) ||
+              (pnq >= 0 && mc_body_contains(nt, pnq, id, mc_bidx, mc_nroots, &mc_bodies, &mc_nbodies, &mc_capbodies))) {
             owned_q = 1; shadow = !q_is_proc;
           }
         }

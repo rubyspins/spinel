@@ -1387,7 +1387,9 @@ void slot_rule(Compiler *c, LocalVar *lv, TyKind t, int node, const char *reason
 
 int slot_set(Compiler *c, LocalVar *lv, TyKind merged, TyKind t, int node) {
   int held = 0;
-  if (!lv->range_held && !c->range_unheld && (t == TY_RANGE || comp_ty_is_rangesub(c, t) || value_may_be_range(c, node))) { lv->range_held = 1; held = 1; }
+  if (!lv->range_held && !c->range_unheld && (t == TY_RANGE || comp_ty_is_rangesub(c, t) || value_may_be_range(c, node))) {
+    lv->range_held = 1; held = 1; comp_touch_scope(lv->owner);
+  }
   /* Integer walks with different endpoint types share TY_RANGE. A new
      endpoint possibility changes the readers even if the slot type stays. */
   if (t == TY_RANGE && !lv->range_float_end && range_may_end_float(c, node)) {
@@ -1455,8 +1457,11 @@ int range_may_end_float(Compiler *c, int node) {
 static int local_slot_range_held(Compiler *c, Scope *s, const char *nm) {
   LocalVar *lv = s && nm ? scope_local(s, nm) : NULL;
   if (!lv) return 0;
+  /* (the marks are their scopes' slots: noted for infer_type's memo) */
+  if (imemo_dep_on) imemo_dep_scope(lv->owner);
   if (lv->range_held) return 1;
   LocalVar *src = range_param_source(c, s, lv);
+  if (src && imemo_dep_on) imemo_dep_scope(src->owner);
   return src && src->range_held;
 }
 
@@ -1466,8 +1471,8 @@ static int local_range_held(Compiler *c, int node) {
   return local_slot_range_held(c, comp_scope_of(c, node), nt_str(c->nt, node, "name"));
 }
 
-/* Can the Array `recv` names hold a Range, by its own sources: a literal
-   with an element that may be one, a local written such a literal in its
+/* Can the Array (or the Hash) `recv` names hold a Range, by its own sources: a literal
+   with an element (a pair's value) that may be one, a local written such a literal in its
    scope, or a rest parameter a call passed one (range_held) -- a builtin's
    Method wrapper's rest takes the Method's calls, which no site shows, so
    any argument. Memoized on VoWalk's VOK_ELEM / VOK_LOCAL keys so a local
@@ -1484,6 +1489,19 @@ static int array_src_holds_range(VoWalk *w, Compiler *c, int recv, int depth) {
     const int *el = nt_arr(nt, recv, "elements", &ne);
     for (int k = 0; k < ne && !r; k++)
       r = nt_kind(nt, el[k]) != NK_SplatNode && vo_walk_node(w, el[k], depth + 1);
+    return vo_pred_leave(vo_walk_memo(w), &fr, r);
+  }
+  /* (a Hash literal: a value of one of its pairs, `{ k: 0..1, j: 2 }[:k]`) */
+  if (rk == NK_HashNode) {
+    VoFrame fr;
+    VoProbe pr = vo_pred_enter(vo_walk_memo(w), vo_key_elem(recv, 0), depth, &fr);
+    if (pr != VOR_EXPLORE) return (int)pr;
+    int r = 0, ne = 0;
+    const int *el = nt_arr(nt, recv, "elements", &ne);
+    for (int k = 0; k < ne && !r; k++) {
+      int v = nt_kind(nt, el[k]) == NK_AssocNode ? nt_ref(nt, el[k], "value") : -1;
+      r = v >= 0 && vo_walk_node(w, v, depth + 1);
+    }
     return vo_pred_leave(vo_walk_memo(w), &fr, r);
   }
   if (rk == NK_LocalVariableReadNode) {
@@ -1503,7 +1521,7 @@ static int array_src_holds_range(VoWalk *w, Compiler *c, int recv, int depth) {
       const char *wn = nt_str(nt, wi, "name");
       int v = nt_ref(nt, wi, "value");
       if (wn && sp_streq(wn, vn) && v >= 0 &&
-          (nt_kind(nt, v) == NK_ArrayNode || nt_kind(nt, v) == NK_LocalVariableReadNode) &&
+          (nt_kind(nt, v) == NK_ArrayNode || nt_kind(nt, v) == NK_HashNode || nt_kind(nt, v) == NK_LocalVariableReadNode) &&
           array_src_holds_range(w, c, v, depth + 1))
         r = 1;
     }
@@ -1536,6 +1554,7 @@ static VoAction range_value_node(VoWalk *w, int node, int depth, void *ud) {
       return VO_STOP_1;
     if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) mi = comp_self_call_mi(c, node, nm);
     else if (ty_is_object(comp_ntype(c, recv))) mi = call_target(c, node, ty_object_class(comp_ntype(c, recv)), nm, 0, NULL);
+    if (mi >= 0 && mi < c->nscopes && imemo_dep_on) imemo_dep_scope(mi);   /* (its ret_range) */
     return (mi >= 0 && mi < c->nscopes && c->scopes[mi].ret_range) ? VO_STOP_1 : VO_STOP_0;
   }
   default:
@@ -1584,8 +1603,49 @@ int value_may_be_range(Compiler *c, int node) {
   return walk_range_source(c, node, range_value_node);
 }
 
+/* ...or an Enumerator (an ArithmeticSequence selects every step-th
+   element, as a Range selects a span): its static type, or a local one of
+   whose writes in its scope is one, or an element read out of an Array
+   literal holding one (`[s, 1][0]`) */
+static int index_value_enum(Compiler *c, int v) {
+  const NodeTable *nt = c->nt;
+  if (v < 0) return 0;
+  if (comp_ntype(c, v) == TY_ENUMERATOR) return 1;
+  if (nt_kind(nt, v) == NK_ArrayNode) {
+    int ne = 0; const int *el = nt_arr(nt, v, "elements", &ne);
+    for (int k = 0; k < ne; k++) if (comp_ntype(c, el[k]) == TY_ENUMERATOR) return 1;
+  }
+  return 0;
+}
+static int index_may_be_enum(Compiler *c, int node) {
+  const NodeTable *nt = c->nt;
+  if (node < 0 || node >= nt->count) return 0;
+  if (comp_ntype(c, node) == TY_ENUMERATOR) return 1;
+  NodeKind k = nt_kind(nt, node);
+  if (k == NK_CallNode) {
+    const char *nm = nt_str(nt, node, "name");
+    int r = nt_ref(nt, node, "receiver");
+    if (nm && sp_streq(nm, "[]") && r >= 0 && nt_kind(nt, r) == NK_ArrayNode && index_value_enum(c, r)) return 1;
+    /* (a Range's blockless step or %, on a receiver that may be one) */
+    return nm && (sp_streq(nm, "step") || sp_streq(nm, "%")) && r >= 0 && nt_ref(nt, node, "block") < 0 &&
+           value_may_be_range(c, r);
+  }
+  if (k != NK_LocalVariableReadNode) return 0;
+  const char *vn = nt_str(nt, node, "name");
+  Scope *sc = vn ? comp_scope_of(c, node) : NULL;
+  if (!sc) return 0;
+  int si = (int)(sc - c->scopes);
+  for (int wi = comp_lvw_first_sc(c, si, vn); wi >= 0; wi = comp_lvw_next_sc(c, wi)) {
+    if (nt_kind(nt, wi) != NK_LocalVariableWriteNode || comp_scope_of(c, wi) != sc) continue;
+    const char *wn = nt_str(nt, wi, "name");
+    int v = nt_ref(nt, wi, "value");
+    if (wn && sp_streq(wn, vn) && v >= 0 && (comp_ntype(c, v) == TY_ENUMERATOR ||
+        (nt_kind(nt, v) == NK_CallNode && index_may_be_enum(c, v)))) return 1;
+  }
+  return 0;
+}
 int index_may_be_range(Compiler *c, int node) {
-  return value_may_be_range(c, node);
+  return value_may_be_range(c, node) || index_may_be_enum(c, node);
 }
 
 /* ---- may a boxed value be other than an Integer? -----------------------
@@ -1893,58 +1953,6 @@ const char *comp_class_ref_name(const Compiler *c, int ref) {
   if (ref >= 0 && ref < c->nclasses) return c->classes[ref].name;
   if (CLASS_REF_IS_CORE(ref)) return core_class_name(CLASS_REF_TO_CORE(ref));
   return NULL;
-}
-
-int comp_class_ref_is_module(Compiler *c, int ref) {
-  if (ref >= 0 && ref < c->nclasses) return comp_class_is_module(c, &c->classes[ref]);
-  if (CLASS_REF_IS_CORE(ref)) return builtin_core_is_module(CLASS_REF_TO_CORE(ref));
-  return 0;
-}
-
-int comp_class_ref_enclosing(const Compiler *c, int ref) {
-  if (ref >= 0 && ref < c->nclasses) {
-    int e = c->classes[ref].enclosing_class;
-    if (e >= 0) return e;
-    int core = c->classes[ref].core_slot;
-    return core >= 0 ? comp_class_ref_from_core(c, builtin_core_enclosing(core)) : CLASS_REF_NONE;
-  }
-  if (CLASS_REF_IS_CORE(ref)) {
-    int enc = builtin_core_enclosing(CLASS_REF_TO_CORE(ref));
-    return enc >= 0 ? comp_class_ref_from_core(c, enc) : CLASS_REF_NONE;
-  }
-  return CLASS_REF_NONE;
-}
-
-int comp_class_ref_parent(Compiler *c, int ref) {
-  if (ref >= 0 && ref < c->nclasses) {
-    if (c->classes[ref].parent >= 0) return c->classes[ref].parent;
-    if (c->classes[ref].core_slot >= 0) {
-      int pc = builtin_core_parent(c->classes[ref].core_slot);
-      return pc >= 0 ? comp_class_ref_from_core(c, pc) : CLASS_REF_NONE;
-    }
-    if (comp_class_is_module(c, &c->classes[ref])) return CLASS_REF_NONE;
-    return comp_class_ref_from_core(c, CORE_OBJECT);
-  }
-  if (CLASS_REF_IS_CORE(ref)) {
-    int pc = builtin_core_parent(CLASS_REF_TO_CORE(ref));
-    return pc >= 0 ? comp_class_ref_from_core(c, pc) : CLASS_REF_NONE;
-  }
-  return CLASS_REF_NONE;
-}
-
-int comp_class_ref_is_a(Compiler *c, int sub, int anc) {
-  if (sub == CLASS_REF_NONE || anc == CLASS_REF_NONE) return 0;
-  if (sub == anc) return 1;
-  int sc = comp_class_ref_core(c, sub), ac = comp_class_ref_core(c, anc);
-  if (sc >= 0 && ac >= 0) return builtin_core_is_a(sc, ac);
-  if (sub >= 0 && anc >= 0 && is_descendant(c, sub, anc)) return 1;
-  if (sub >= 0 && ac >= 0 && !comp_class_is_module(c, &c->classes[sub])) {
-    int top = sub;
-    for (int d = 0; d <= c->nclasses && c->classes[top].parent >= 0; d++) top = c->classes[top].parent;
-    int tc = c->classes[top].core_slot >= 0 ? c->classes[top].core_slot : CORE_OBJECT;
-    return builtin_core_is_a(tc, ac);
-  }
-  return 0;
 }
 
 void comp_class_nested(Compiler *c, int k, int encl) {
@@ -2910,7 +2918,7 @@ unsigned comp_class_shape_gen(void) { return cmc_shape; }
 /* (aliased: a class aliases the name, so a lookup of it may hop to another name; shead: the scopes that define it,
    linked by cmc_snext, each with the sides its class answers it on in cmc_sbits. comp_chain_classes reads them.) */
 typedef struct { const char *name; unsigned hash; unsigned char def_mask, aliased; int sid[6], shead; } CmcSlot;
-typedef struct { int *resp; int n; } CmcResp;
+typedef struct { int *resp; int n, gkey; } CmcResp;
 static CmcSlot *cmc_slots;
 static int *cmc_snext; static unsigned char *cmc_sbits;
 static CmcResp *cmc_resp;
@@ -3328,7 +3336,8 @@ const int *comp_name_responders_nodep(Compiler *c, const char *name, int is_cm, 
   int sid = cmc_slot(c, name, is_cm);
   if (sid == -2) {
     *n = 0;
-    if (imemo_dep_on) imemo_dep_global();
+    /* (no class answers it: an answer the class structure's stamps keep, as the memo does) */
+    if (imemo_dep_on) imemo_dep_struct();
     return &cmc_empty_resp;
   }
   if (sid < 0) { *n = -1; return NULL; }
@@ -3355,10 +3364,10 @@ const int *comp_name_responders_nodep(Compiler *c, const char *name, int is_cm, 
       int nc = cmc_resp_cap ? cmc_resp_cap * 2 : 128;
       while (nc <= sid) nc *= 2;
       cmc_resp = sp_xrealloc(cmc_resp, sizeof *cmc_resp * (size_t)nc);
-      for (int i = cmc_resp_cap; i < nc; i++) { cmc_resp[i].resp = NULL; cmc_resp[i].n = -1; }
+      for (int i = cmc_resp_cap; i < nc; i++) { cmc_resp[i].resp = NULL; cmc_resp[i].n = -1; cmc_resp[i].gkey = 0; }
       cmc_resp_cap = nc;
     }
-    if (cmc_resp[sid].n < 0) { cmc_resp[sid].resp = r; cmc_resp[sid].n = cnt; }
+    if (cmc_resp[sid].n < 0) { cmc_resp[sid].resp = r; cmc_resp[sid].n = cnt; cmc_resp[sid].gkey = 0; }
     else free(r);
   }
   *n = cmc_resp[sid].n;
@@ -3368,8 +3377,17 @@ const int *comp_name_responders_nodep(Compiler *c, const char *name, int is_cm, 
 const int *comp_name_responders(Compiler *c, const char *name, int is_cm, int *n) {
   const int *resp = comp_name_responders_nodep(c, name, is_cm, n);
   /* (the responders are read over every class, and each method found is
-     what the asker reads next) */
+     what the asker reads next. The list is the memo's, kept while the class
+     structure's stamps stand: its group, of the methods found, stands for
+     both, where noting each method ran past an answer's owners for a name
+     many classes answer and left the answer the program's) */
   if (resp && imemo_dep_on) {
+    int sid = *n > 0 ? cmc_slot(c, name, is_cm) : -1;
+    if (sid >= 0 && sid < cmc_resp_cap && cmc_resp[sid].resp == resp) {
+      if (!cmc_resp[sid].gkey) cmc_resp[sid].gkey = imemo_group_key_scopes(resp + 1, *n, 2);
+      if (cmc_resp[sid].gkey > 0) { imemo_dep_group(cmc_resp[sid].gkey); return resp; }
+    }
+    if (*n == 0) { imemo_dep_struct(); return resp; }
     imemo_dep_global();
     for (int i = 0; i < *n; i++) imemo_dep_scope(resp[2 * i + 1]);
   }
@@ -3811,7 +3829,8 @@ int comp_arysub_self_result(Compiler *c, int id, int hash) {
   if (hash == 4) {
     const char *n = nt_str(c->nt, id, "name");
     if (!n) return 0;
-    if (sp_streq(n, "__sp_range_set") || sp_streq(n, "initialize") || sp_streq(n, "freeze")) return 1;
+    /* (Range#initialize called by name answers nil, emit_rangesub_set) */
+    if (sp_streq(n, "__sp_range_set") || sp_streq(n, "freeze")) return 1;
     return nt_ref(c->nt, id, "block") >= 0 &&
            (sp_streq(n, "each") || sp_streq(n, "each_entry") || sp_streq(n, "reverse_each") ||
             sp_streq(n, "each_with_index") || sp_streq(n, "each_slice") || sp_streq(n, "each_cons") ||
@@ -5493,6 +5512,10 @@ static void pc_build(Compiler *c, const char *name, PolyCand **out, int *n_out) 
       pc.mi = -1; pc.rdcls = rdc;
     }
     if (!pc.native && pc.mi < 0 && pc.rdcls < 0) continue;
+    /* a builtin module the class includes below the definer (Enumerable,
+       Comparable) answers the name ahead of it: `Kid < Base`, Kid includes
+       Enumerable, Base defines count; the builtin dispatch answers it */
+    if (!pc.native && (comp_enum_answers_first(c, -1, k, name) || comp_comparable_answers_first(c, -1, k, name))) continue;
     SP_VEC_ENSURE(v, cap, n + 1, 8);
     v[n++] = pc;
   }
@@ -6353,37 +6376,6 @@ int comp_lvw_any_sc(Compiler *c, int scope_idx, const char *name) {
   }
   return 0;
 }
-/* Collect ArrayNode literals that expression `x` directly denotes, either as
-   an inline ArrayNode or via writes to a local variable in its scope.
-   mode == 0: gather all plain LocalVariableWriteNode writes with ArrayNode RHS.
-   mode == 1: require every plain LocalVariableWriteNode write to have an ArrayNode RHS.
-   mode == 2: require every write in the lvw chain to be a plain write with an ArrayNode RHS. */
-int comp_collect_array_lits(Compiler *c, int x, int *out, int cap, int mode, int *inline_lit) {
-  const NodeTable *nt = c->nt;
-  if (inline_lit) *inline_lit = 0;
-  if (x < 0) return 0;
-  if (nt_kind(nt, x) == NK_ArrayNode) {
-    if (inline_lit) *inline_lit = 1;
-    if (cap > 0) { out[0] = x; return 1; }
-    return 0;
-  }
-  if (nt_kind(nt, x) != NK_LocalVariableReadNode) return 0;
-  const char *xn = nt_str(nt, x, "name");
-  Scope *xs = xn ? comp_scope_of(c, x) : NULL;
-  if (!xs) return 0;
-  int nl = 0;
-  for (int w = comp_lvw_first_sc(c, (int)(xs - c->scopes), xn); w >= 0 && nl < cap;
-       w = comp_lvw_next_sc(c, w)) {
-    const char *wn = nt_str(nt, w, "name");
-    if (comp_scope_of(c, w) != xs || !wn || !sp_streq(wn, xn)) continue;
-    int is_lvw = nt_kind(nt, w) == NK_LocalVariableWriteNode;
-    if (mode != 2 && !is_lvw) continue;
-    int wv = is_lvw ? nt_ref(nt, w, "value") : -1;
-    if (wv >= 0 && nt_kind(nt, wv) == NK_ArrayNode) out[nl++] = wv;
-    else if (mode != 0) return 0;
-  }
-  return nl;
-}
 
 /* Every CallNode in a scope, chained. The strbuf shape checks walked the
    whole node table per candidate local to find the calls of one scope; this
@@ -6454,9 +6446,6 @@ int comp_bcall_first(Compiler *c, int scope_idx) {
       c->bcall.nscopes < c->nscopes) bcall_build(c);
   if (!c->bcall.built || scope_idx < 0 || scope_idx >= c->bcall.nscopes) return -1;
   return c->bcall.head[scope_idx];
-}
-int comp_bcall_next(const Compiler *c, int u) {
-  return (u >= 0 && u < c->bcall.count) ? c->bcall.next[u] : -1;
 }
 
 /* Every ReturnNode, chained by the scope it is in (comp_scope_of), in node
@@ -6532,45 +6521,38 @@ static int vsite_key(Compiler *c, int v, NodeKind *kind, const char **name, int 
   const NodeTable *nt = c->nt;
   const char *nm = v >= 0 ? key_name(c, v) : NULL;
   if (!nm) return 0;
-  Scope *s;
-  switch (nt_kind(nt, v)) {
-    case NK_LocalVariableReadNode: case NK_LocalVariableWriteNode:
-    case NK_LocalVariableOrWriteNode: case NK_LocalVariableAndWriteNode:
-      s = comp_scope_of(c, v);
-      *kind = NK_LocalVariableReadNode; *name = nm; *key = s ? (int)(s - c->scopes) : -1;
-      return s != NULL;
-    case NK_InstanceVariableReadNode: case NK_InstanceVariableWriteNode:
-    case NK_InstanceVariableOrWriteNode: case NK_InstanceVariableAndWriteNode:
-      *kind = NK_InstanceVariableReadNode; *name = nm; *key = comp_ivar_owner(c, v);
-      return *key >= 0;
-    case NK_GlobalVariableReadNode: case NK_GlobalVariableWriteNode:
-    case NK_GlobalVariableOrWriteNode: case NK_GlobalVariableAndWriteNode:
-      *kind = NK_GlobalVariableReadNode; *name = comp_resolve_gvar(c, nm + 1); *key = -1;
-      return *name != NULL;
-    /* a constant by its name alone, as comp_const keys it */
-    case NK_ConstantReadNode: case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantAndWriteNode:
-      *kind = NK_ConstantReadNode; *name = const_key_at(c, v); *key = -1;
-      return 1;
-    /* a class variable by its name alone, as the share facts key it */
-    case NK_ClassVariableReadNode: case NK_ClassVariableWriteNode:
-    case NK_ClassVariableOrWriteNode: case NK_ClassVariableAndWriteNode:
-      *kind = NK_ClassVariableReadNode; *name = nm; *key = -1;
-      return 1;
-    default:
-      return 0;
+  uint32_t t = nt_kind_traits(nt_kind(nt, v));
+  if (!(t & (NTK_READ | NTK_PLAIN_W | NTK_LOGICAL_W))) return 0;
+  if (t & NTK_LOCAL) {
+    Scope *s = comp_scope_of(c, v);
+    *kind = NK_LocalVariableReadNode; *name = nm; *key = s ? (int)(s - c->scopes) : -1;
+    return s != NULL;
   }
+  if (t & NTK_IVAR) {
+    *kind = NK_InstanceVariableReadNode; *name = nm; *key = comp_ivar_owner(c, v);
+    return *key >= 0;
+  }
+  if (t & NTK_GVAR) {
+    *kind = NK_GlobalVariableReadNode; *name = comp_resolve_gvar(c, nm + 1); *key = -1;
+    return *name != NULL;
+  }
+  if (t & NTK_CONST) {
+    *kind = NK_ConstantReadNode; *name = const_key_at(c, v); *key = -1;
+    return 1;
+  }
+  if (t & NTK_CVAR) {
+    *kind = NK_ClassVariableReadNode; *name = nm; *key = -1;
+    return 1;
+  }
+  return 0;
 }
 static unsigned vsite_hash(VsKind k, NodeKind kind, const char *name, int key) {
   return sp_strhash(name) ^ ((unsigned)kind * 0x9e3779b1u) ^ ((unsigned)(key + 1) * 2654435761u) ^
          ((unsigned)(k + 1) * 0x85ebca6bu);
 }
 static int vsite_is_store(NodeKind k) {
-  return k == NK_LocalVariableWriteNode || k == NK_LocalVariableOrWriteNode || k == NK_LocalVariableAndWriteNode ||
-         k == NK_InstanceVariableWriteNode || k == NK_InstanceVariableOrWriteNode ||
-         k == NK_InstanceVariableAndWriteNode || k == NK_GlobalVariableWriteNode ||
-         k == NK_GlobalVariableOrWriteNode || k == NK_GlobalVariableAndWriteNode ||
-         k == NK_ClassVariableWriteNode || k == NK_ClassVariableOrWriteNode || k == NK_ClassVariableAndWriteNode ||
-         k == NK_ConstantWriteNode || k == NK_ConstantOrWriteNode || k == NK_ConstantAndWriteNode;
+  uint32_t t = nt_kind_traits(k);
+  return (t & (NTK_VAR_SLOT | NTK_CONST)) != 0 && (t & (NTK_PLAIN_W | NTK_LOGICAL_W)) != 0;
 }
 static int vsite_is_read(const NodeTable *nt, int n) {
   NodeKind k = n >= 0 ? nt_kind(nt, n) : NK_NONE;
@@ -8163,6 +8145,17 @@ int comp_mixes_in(Compiler *c, int m, int k, int prepends) {
   if (seen != sbuf) free(seen);
   if (work != wbuf) free(work);
   return found;
+}
+/* Is Comparable among class `ci`'s singleton ancestors: it, or a module the
+   class or a superclass extends that brings it, is on the chain? Then
+   `ci.is_a?(Comparable)` is true. */
+int comp_class_singleton_has_comparable(Compiler *c, int ci) {
+  for (int k = ci, d = 0; k >= 0 && k < c->nclasses && d < 64; k = c->classes[k].parent, d++) {
+    if (c->classes[k].cmp_extended) return 1;
+    for (int e = 0; e < c->classes[k].nextended_mods; e++)
+      if (comp_comparable_reaches(c, c->classes[k].extended_mods[e])) return 1;
+  }
+  return 0;
 }
 /* Does module `mod` -- or a module including it -- take part in class `ci`'s
    singleton ancestors, through an `extend` of `ci` or of a superclass? Then

@@ -1784,7 +1784,8 @@ static int emit_string_slice_poly(Compiler *c, const BopCtx *x, int arg, int two
   buf_printf(b, " ({ sp_RbVal _t%d = ", ta); emit_boxed(c, arg, b);
   buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); const char *_t%d; ",
              ta, tr);
-  int bind, v;
+  int bind;
+  ViewMark v;
   /* the second argument runs before either form reads the first */
   int b2 = -1;
   if (two) {
@@ -2526,12 +2527,3 @@ int emit_op_string_slice(Compiler *c, const BopCtx *x, Buf *b) {
   return 1;
 }
 
-/* See codegen_internal.h. */
-int str_in_place_row(Compiler *c, int id) {
-  const NodeTable *nt = c->nt;
-  const char *name = nt_str(nt, id, "name");
-  int argc;
-  const int *argv = call_args(nt, id, &argc);
-  return name && bop_find_stage(TY_STRING, name, argc, nt_ref(nt, id, "block") >= 0,
-                                nt_argv_has_splat(nt, argv, argc), NULL, NULL, 7) != NULL;
-}

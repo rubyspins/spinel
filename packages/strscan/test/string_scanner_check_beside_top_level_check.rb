@@ -1,6 +1,6 @@
 # A top-level `def check` is a private method of Object. StringScanner's own
-# (native) check answers ahead of it, as in CRuby, whichever comes first in
-# the source; Object's private method still refuses an explicit receiver.
+# (native) check answers ahead of it, as in CRuby, including for
+# a subclass. Object's private method still refuses an explicit receiver.
 require "strscan"
 
 def check(label, got, want) = puts("#{label}: #{got == want}")
@@ -16,3 +16,6 @@ begin
 rescue NoMethodError => e
   puts e.message
 end
+
+class Scanner < StringScanner; end
+p Scanner.new("abc").check("ab")
