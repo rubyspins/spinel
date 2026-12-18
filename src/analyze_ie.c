@@ -1772,6 +1772,12 @@ static int ie_rself_plain_block_call(Compiler *c, int call) {
    ivars, 4 a nested ivar or a variable-like call that needs the holder
    (nested 1), 2 a use no rewrite reaches (a self or a selfish call in a
    nested block, an ivar of a block that may run on another self: nested 2) */
+/* Set while ie_rself_literal weighs a literal that runs only rebound: a self
+   or a selfish call in a block an iterator runs there is the literal's self,
+   which the holder gives. A literal that may also run as written
+   (ie_two_selves) keeps such a use a bail, its self the class value the
+   forward marks (ie_class_value_target). */
+static int ie_rself_nested_self_ok;
 static int ie_rself_use(Compiler *c, int n, int nested) {
   const NodeTable *nt = c->nt;
   if (n < 0) return 0;
@@ -1779,8 +1785,9 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
   /* (in a block an iterator runs, nested 1, the self is the literal's own: it reads the holder,
      ie_rself_nested_uses) */
   if (k == NK_SelfNode) {
-    if (nested == 1) nt_node_set_int((NodeTable *)nt, n, "ie_nested_self", 1);
-    return nested == 1 ? 4 : nested ? 2 : 1;
+    int held = nested == 1 && ie_rself_nested_self_ok;
+    if (held) nt_node_set_int((NodeTable *)nt, n, "ie_nested_self", 1);
+    return held ? 4 : nested ? 2 : 1;
   }
   /* An ivar read or plain write is the rebound self's, through
      instance_variable_get / _set (ie_rself_ivars); so is `@x op= v`, `@x
@@ -1819,7 +1826,7 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
   /* A selfish call in a block an iterator runs (nested 1) is the literal's self's as well, which no
      SelfNode there spells: it takes the holder as its receiver (ie_rself_nested_uses). One a top-level def
      answers too stays a use no rewrite reaches: as written the def answers it, and the holder is main. */
-  int nested_selfish = selfish && nested == 1 && k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 &&
+  int nested_selfish = selfish && nested == 1 && ie_rself_nested_self_ok && k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 &&
                        call_target(c, n, -1, nt_str(nt, n, "name"), CT_TOP | CT_INCLUDED, NULL) < 0;
   if (nested_selfish) nt_node_set_int((NodeTable *)nt, n, "ie_nested_selfish", 1);
   int r0 = missing ? (nested ? 4 : 1) : selfish ? (nested_selfish ? 4 : nested ? 2 : 1) :
@@ -2008,9 +2015,11 @@ static void ie_rself_literal(Compiler *c, int lit) {
   NodeTable *nt = (NodeTable *)c->nt;
   int body = nt_ref(nt, lit, "body"), params = nt_ref(nt, lit, "parameters");
   /* (a nested block's ivar in a parameter's default runs ahead of the body, which sets the local it would read) */
+  ie_rself_nested_self_ok = body >= 0 && !nt_int(nt, body, "ie_two_selves", 0) && !nt_int(nt, body, "ie_rself_keep_nested", 0);
   int up = ie_rself_use(c, params, 0);
   if (up & 4) up |= 2;
   int u = ie_rself_use(c, body, 0) | up;
+  ie_rself_nested_self_ok = 0;
   if (body < 0 || !u) return;
   /* (a nested block's ivars go through a local the body's statements set first: a body of another shape has none) */
   if ((u & 4) && nt_kind(nt, body) != NK_StatementsNode) u |= 2;
@@ -2196,6 +2205,9 @@ static void ie_rself_mark_literals(Compiler *c) {
     if (known >= 0) take = known;
     for (int s = 0; s < c->nscopes && !take && known < 0; s++)
       take = c->scopes[s].name && c->scopes[s].blk_param && sp_streq(c->scopes[s].name, sp_streq(nm, "new") ? "initialize" : nm);
+    /* (a literal handed to a method on a receiver, whose class values the forwards may follow
+       (ie_class_value_target), keeps a self nested in it as written, for the class marks to type) */
+    if (take && r >= 0 && nt_ref(nt, blk, "body") >= 0) nt_node_set_int((NodeTable *)nt, nt_ref(nt, blk, "body"), "ie_rself_keep_nested", 1);
     if (take) ie_rself_literal(c, blk);
   }
   free(live);
