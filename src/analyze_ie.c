@@ -1695,6 +1695,64 @@ static int ie_rself_op_write(NodeKind k) {
    iterator's does: no instance_eval or instance_exec, no lambda or proc
    literal, and no method of the name that takes a block, which may keep it
    for another instance_exec (ie_rself_mark_literals) */
+/* The core class a literal receiver is (`[a, b]`, `{}`, `1..n`, `3`), NULL for any other receiver */
+static const char *ie_literal_core(const NodeTable *nt, int r) {
+  while (r >= 0 && nt_kind(nt, r) == NK_ParenthesesNode) {
+    int b = nt_ref(nt, r, "body"), bn = 0;
+    const int *bs = b >= 0 && nt_kind(nt, b) == NK_StatementsNode ? nt_arr(nt, b, "body", &bn) : NULL;
+    r = bs && bn == 1 ? bs[0] : -1;
+  }
+  NodeKind k = r >= 0 ? nt_kind(nt, r) : NK_NilNode;
+  return k == NK_ArrayNode ? "Array" : k == NK_HashNode ? "Hash" : k == NK_RangeNode ? "Range" :
+         k == NK_IntegerNode ? "Integer" : NULL;
+}
+/* Is cn the core class or one it inherits from or includes? */
+static int ie_core_line(const char *cn, const char *core) {
+  static const char *const shared[] = { "Enumerable", "Comparable", "Kernel", "Object", "BasicObject", "Numeric", NULL };
+  if (!cn) return 0;
+  if (sp_streq(cn, core)) return 1;
+  for (int i = 0; shared[i]; i++) if (sp_streq(cn, shared[i])) return 1;
+  return 0;
+}
+/* The name of the class or module whose body holds n, if one of the core class's line (else NULL) */
+static const char *ie_core_frame(const NodeTable *nt, const int *par, int n, const char *core) {
+  int q = par[n];
+  while (q >= 0 && nt_kind(nt, q) != NK_ClassNode && nt_kind(nt, q) != NK_ModuleNode && nt_kind(nt, q) != NK_SingletonClassNode) q = par[q];
+  if (q < 0 || nt_kind(nt, q) == NK_SingletonClassNode) return NULL;
+  int cp = nt_ref(nt, q, "constant_path");
+  const char *cn = cp >= 0 && (nt_kind(nt, cp) == NK_ConstantReadNode || nt_kind(nt, cp) == NK_ConstantPathNode)
+                     ? nt_str(nt, cp, "name") : NULL;
+  return ie_core_line(cn, core) ? cn : NULL;
+}
+/* Can a call of nm on that core class reach a method the program defines? Only by a def of
+   that name in it or a class or module it inherits from, or by what spinel cannot read the
+   names of there: an include, prepend, alias, define_method or class_eval, in such a body
+   or on such a constant (`Array.include M`), or a refinement */
+static int ie_core_may_define(Compiler *c, const char *core, const char *nm) {
+  const NodeTable *nt = c->nt;
+  const int *par = nt_parents((NodeTable *)nt);
+  static const char *const opaque[] = { "include", "prepend", "extend", "alias_method", "define_method", "class_eval",
+                                        "class_exec", "module_eval", "module_exec", "instance_eval", "instance_exec",
+                                        "send", "__send__", "public_send", "refine", "using", NULL };
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    int dr = nt_ref(nt, d, "receiver");
+    if (dr < 0 && sp_streq(nt_str(nt, d, "name"), nm) && ie_core_frame(nt, par, d, core)) return 1;
+  }
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, d)
+    if (ie_core_frame(nt, par, d, core)) return 1;
+  NT_FOREACH_KIND(nt, NK_CallNode, k) {
+    const char *cn = nt_str(nt, k, "name");
+    int op = 0;
+    for (int i = 0; cn && opaque[i]; i++) op |= sp_streq(cn, opaque[i]);
+    if (!op) continue;
+    int r = nt_ref(nt, k, "receiver");
+    if (sp_streq(cn, "refine") || sp_streq(cn, "using")) return 1;
+    if (r < 0 ? ie_core_frame(nt, par, k, core) != NULL
+              : (nt_kind(nt, r) == NK_ConstantReadNode && ie_core_line(nt_str(nt, r, "name"), core)))
+      return 1;
+  }
+  return 0;
+}
 static int ie_rself_plain_block_call(Compiler *c, int call) {
   const NodeTable *nt = c->nt;
   const char *nm = nt_str(nt, call, "name");
@@ -1702,6 +1760,10 @@ static int ie_rself_plain_block_call(Compiler *c, int call) {
       sp_streq(nm, "define_method") || sp_streq(nm, "define_singleton_method") || sp_streq(nm, "method_missing") ||
       sp_streq(nm, "send") || sp_streq(nm, "__send__") || sp_streq(nm, "public_send"))
     return 0;
+  /* On a literal of a core class the program leaves closed, the call is the core method, which runs
+     the block on the self it was written under, whatever method of that name a class of the program has */
+  const char *core = ie_literal_core(nt, nt_ref(nt, call, "receiver"));
+  if (core && !ie_core_may_define(c, core, nm)) return 1;
   for (int s = 0; s < c->nscopes; s++)
     if (c->scopes[s].name && c->scopes[s].blk_param && sp_streq(c->scopes[s].name, nm)) return 0;
   return 1;
@@ -1714,7 +1776,12 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
   const NodeTable *nt = c->nt;
   if (n < 0) return 0;
   NodeKind k = nt_kind(nt, n);
-  if (k == NK_SelfNode) return nested ? 2 : 1;
+  /* (in a block an iterator runs, nested 1, the self is the literal's own: it reads the holder,
+     ie_rself_nested_uses) */
+  if (k == NK_SelfNode) {
+    if (nested == 1) nt_node_set_int((NodeTable *)nt, n, "ie_nested_self", 1);
+    return nested == 1 ? 4 : nested ? 2 : 1;
+  }
   /* An ivar read or plain write is the rebound self's, through
      instance_variable_get / _set (ie_rself_ivars); so is `@x op= v`, `@x
      ||= v` or `@x &&= v`, which ie_rself_literal spells as that read and
@@ -1749,7 +1816,13 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
   int missing = k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 &&
                 (!nested || nt_vcall(nt, n)) && ie_rself_name_missing(c, nt_str(nt, n, "name"));
   if (missing && nested == 1) nt_node_set_int((NodeTable *)nt, n, "ie_nested_missing", 1);
-  int r0 = missing ? (nested ? 4 : 1) : selfish ? (nested ? 2 : 1) :
+  /* A selfish call in a block an iterator runs (nested 1) is the literal's self's as well, which no
+     SelfNode there spells: it takes the holder as its receiver (ie_rself_nested_uses). One a top-level def
+     answers too stays a use no rewrite reaches: as written the def answers it, and the holder is main. */
+  int nested_selfish = selfish && nested == 1 && k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 &&
+                       call_target(c, n, -1, nt_str(nt, n, "name"), CT_TOP | CT_INCLUDED, NULL) < 0;
+  if (nested_selfish) nt_node_set_int((NodeTable *)nt, n, "ie_nested_selfish", 1);
+  int r0 = missing ? (nested ? 4 : 1) : selfish ? (nested_selfish ? 4 : nested ? 2 : 1) :
            !nested && k == NK_CallNode && nt_ref(nt, n, "receiver") < 0 && nt_str(nt, n, "name") &&
            !nt_int(nt, n, "rself_maker", 0) && ie_rself_name_builtin(c, nt_str(nt, n, "name"));
   int in = nested ? nested : k == NK_LambdaNode ? 2 : nt_is_block_kind(k) ? 1 : 0, r = r0;
@@ -1860,6 +1933,28 @@ static void ie_rself_nested_uses(Compiler *c, int n, int in_nested, const char *
   for (int i = 0, na = nt_num_arrs(nt, n); i < na; i++) {
     int m = 0; const int *ids = nt_arr_at(nt, n, i, &m);
     for (int j = 0; j < m; j++) { ie_rself_nested_uses(c, ids[j], in, holder); ids = nt_arr_at(nt, n, i, &m); }
+  }
+  if (in_nested && k == NK_SelfNode && nt_int(nt, n, "ie_nested_self", 0)) {
+    nt_node_reset_keep_loc(nt, n, "LocalVariableReadNode");
+    nt_node_set_str(nt, n, "name", holder);
+    nt_node_set_int(nt, n, "depth", 0);
+    nt_node_set_int(nt, n, "ie_rself_holder", 1);
+    return;
+  }
+  if (in_nested && k == NK_CallNode && nt_int(nt, n, "ie_nested_selfish", 0) && nt_ref(nt, n, "receiver") < 0) {
+    int rd = nt_new_node(nt, "LocalVariableReadNode");
+    if (rd < 0) { fprintf(stderr, "spinel: out of memory\n"); exit(1); }
+    comp_grow_node_arrays(c);
+    c->nscope[rd] = c->nscope[n];
+    if (c->node_cbody) c->node_cbody[rd] = c->node_cbody[n];
+    nt_copy_loc(nt, rd, n);
+    nt_node_set_str(nt, rd, "name", holder);
+    nt_node_set_int(nt, rd, "depth", 0);
+    nt_node_set_int(nt, rd, "ie_rself_holder", 1);
+    nt_set_self_receiver(nt, n, rd);
+    if (nt_vcall(nt, n)) nt_node_set_int(nt, n, "rself_vcall", 1);
+    nt_set_vcall(nt, n, 0);
+    return;
   }
   if (in_nested && k == NK_CallNode && nt_int(nt, n, "ie_nested_missing", 0) && nt_ref(nt, n, "receiver") < 0) {
     int rd = nt_new_node(nt, "LocalVariableReadNode");
