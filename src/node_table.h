@@ -143,6 +143,7 @@ _Static_assert(sizeof(void *) == 8 ? sizeof(SpNode) == 128 : sizeof(SpNode) <= 1
    `nd->a[]`, which nt_child_next iterates as child node ids). */
 typedef struct { int node; int *files; int n; } LoadCands;
 
+#define NT_EDITED_MAX 4096
 typedef struct {
   LoadCands *load_cands; int nload_cands, cload_cands;
   SpNode *nodes;
@@ -234,6 +235,13 @@ typedef struct {
      decides (the tree's shape and names) keeps its answer across them, as
      a re-entry that sets a flag on its call and puts it back makes. */
   unsigned long int_edits;
+  /* The nodes edited since nt_edited_reset, NT_EDITED_MAX at most; past
+     that, or an edit no one node of the table names (a version moved from
+     outside, nt_version_bump_unnoted, or a string swapped in for a re-entry
+     and put back, nt_node_swap_str), edited_over. Nodes appended since are
+     in the list too: the reader leaves out what was not there before. */
+  int edited[NT_EDITED_MAX];
+  int nedited, edited_over;
   /* Per node (node_table.c): where a node appended from orig_lo on came
      from and the pass that appended it (nt_origin), and the scratch
      nt_clone_subtree marks its subtree with (a node is in the clone being
@@ -802,6 +810,9 @@ void nt_node_restore_str(NodeTable *nt, int id, const char *key, char *held);
 void nt_node_set_int(NodeTable *nt, int id, const char *key, long long val);
 void nt_node_set_ref(NodeTable *nt, int id, const char *key, int child);
 void nt_node_set_arr(NodeTable *nt, int id, const char *key, const int *ids, int n);
+/* see NodeTable.edited */
+static inline void nt_edited_reset(NodeTable *nt) { nt->nedited = 0; nt->edited_over = 0; }
+void nt_version_bump_unnoted(NodeTable *nt);
 /* Point parent's references to child old, in its ref fields and its array
    fields, at with instead. */
 void nt_replace_child(NodeTable *nt, int parent, int old, int with);
@@ -1189,6 +1200,7 @@ static inline void nt_set_attr_write(NodeTable *nt, int id, int on) {
 #define NT_PF_SG_UNTRACED_REFUSED (UINT64_C(1) << 11)
 #define NT_PF_MASGN_EV            (UINT64_C(1) << 12)
 #define NT_PF_DIR_AREF            (UINT64_C(1) << 13)  /* a Dir.glob call written as Dir[] */
+#define NT_PF_YIELDER_WAIT        (UINT64_C(1) << 14)  /* recheck << after constructor registration */
 void nt_pass_flag_set(NodeTable *nt, int id, uint64_t flag);
 void nt_pass_flag_clear(NodeTable *nt, int id, uint64_t flag);
 /* Gives dst every pass flag src has, for a copy made field by field. */
@@ -1237,6 +1249,7 @@ static inline void nt_set_itself_call(NodeTable *nt, int id) {
   nt_node_set_int(nt, id, "itself_readback", 1);
   nt_set_ignore_visibility(nt, id, 1);
   nt_mark_builtin_call(nt, id);
+  if (nt_int(nt, id, "bx_copy", -1) >= 0) nt_node_set_int(nt, id, "bx_copy", -1);
 }
 #define NT_HREF_COUNT 6
 extern const char *const NT_HREF_KEYS[NT_HREF_COUNT];
@@ -1269,6 +1282,12 @@ NT_INLINE int nt_ref(const NodeTable *nt, int id, const char *key) {
     if (nd->nr < 249) return -1;
   }
   return nt_ref_d(nt, id, key, sp_field_disc(key));
+}
+/* The node that names a slot. A constant path assignment carries
+   the path on its target, other writes carry the name themselves. */
+static inline int nt_slot_node(const NodeTable *nt, int id) {
+  uint32_t t = nt_kind_traits(nt_kind(nt, id));
+  return (t & NTK_CPATH) && (t & NTK_ASSIGN_W) ? nt_ref(nt, id, "target") : id;
 }
 /* Is `id` a constant reference whose parent chain contains only constant
    references (no computed parent expression such as `(expr)::D`)? */
@@ -1717,7 +1736,7 @@ NodeTable *sp_parse_snippet_in(const char *src, const SnipFrame *f);
    src/main.c sets them, spinel_parse.c defines them. A string is a path to
    write, or NULL. */
 typedef struct {
-  int debug, line_map, warn_widen, check_stores,
+  int debug, line_map, warn_widen, warn_boxed_builtin, check_stores,
       defer_refusals, emit_types_keep_c, strict_rbs, warn_verbose;
   const char *emit_types, *emit_rbs, *emit_symbol_map, *profile_symbol_map,
              *rbs_seed, *eval_path;
@@ -1726,6 +1745,7 @@ extern SpCliOpts g_opt;
 #define g_opt_debug              (g_opt.debug)
 #define g_opt_line_map           (g_opt.line_map)
 #define g_opt_warn_widen         (g_opt.warn_widen)
+#define g_opt_warn_boxed_builtin (g_opt.warn_boxed_builtin)
 #define g_opt_check_stores       (g_opt.check_stores)
 #define g_opt_defer_refusals     (g_opt.defer_refusals)
 #define g_opt_emit_types_keep_c  (g_opt.emit_types_keep_c)

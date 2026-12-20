@@ -7,6 +7,10 @@ module Spec
     puts "group #{name}"
     body.call
   end
+
+  class << self
+    public def example(name) = puts name
+  end
 end
 
 def describe(name, &body) = Spec.describe(name, &body)
@@ -25,3 +29,19 @@ keep do
   describe("after a label") { puts "last" }
 end
 KEPT.each { |b| Group.new.instance_exec(&b) }
+
+def example(name) = Spec.example(name)
+keep { example("wrapped") }
+Group.new.instance_exec(&KEPT.last)
+
+def (::Spec).context(name) = puts name
+def context(name) = Spec.context(name)
+keep { context("qualified") }
+Group.new.instance_exec(&KEPT.last)
+
+class << Spec
+  def section(name) = puts name
+end
+def section(name) = Spec.section(name)
+keep { section("singleton") }
+Group.new.instance_exec(&KEPT.last)

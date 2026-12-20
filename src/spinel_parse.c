@@ -967,6 +967,40 @@ static const pm_node_t *sp_sym_proc_source(const pm_node_t *e) {
       !sp_name_buf(g_parser, c->name, name, sizeof name) || !is_to_proc_name(name)) return e;
   return c->receiver;
 }
+/* The receiver of `class << e` with the wrappers that change nothing taken off: parentheses and a begin with no
+   rescue, else or ensure around one statement, when that statement is self or a constant (`class <<
+   (begin; self; end)` is `class << self`). Any other e as it is. */
+static const pm_node_t *sp_sclass_plain_expression(const pm_node_t *e) {
+  const pm_node_t *in = e;
+  for (int d = 0; in && d < 64; d++) {
+    const pm_node_t *body;
+    if (PM_NODE_TYPE(in) == PM_PARENTHESES_NODE) body = ((const pm_parentheses_node_t *)in)->body;
+    else if (PM_NODE_TYPE(in) == PM_BEGIN_NODE) {
+      const pm_begin_node_t *bn = (const pm_begin_node_t *)in;
+      if (bn->rescue_clause || bn->else_clause) return e;
+      if (bn->ensure_clause && bn->ensure_clause->statements) {
+        /* (an ensure that runs nothing: nil, true, false or self statements) */
+        const pm_node_list_t *el = &bn->ensure_clause->statements->body;
+        for (size_t i = 0; i < el->size; i++) {
+          pm_node_type_t et = PM_NODE_TYPE(el->nodes[i]);
+          if (et != PM_NIL_NODE && et != PM_TRUE_NODE && et != PM_FALSE_NODE && et != PM_SELF_NODE) return e;
+        }
+      }
+      body = (const pm_node_t *)bn->statements;
+    }
+    else break;
+    if (!body) return e;
+    if (PM_NODE_TYPE(body) == PM_STATEMENTS_NODE) {
+      if (((const pm_statements_node_t *)body)->body.size != 1) return e;
+      body = ((const pm_statements_node_t *)body)->body.nodes[0];
+    }
+    in = body;
+  }
+  if (in && (PM_NODE_TYPE(in) == PM_SELF_NODE || PM_NODE_TYPE(in) == PM_CONSTANT_READ_NODE ||
+             PM_NODE_TYPE(in) == PM_CONSTANT_PATH_NODE)) return in;
+  return e;
+}
+
 /* The name of the Symbol block argument `node` that LW_SYM_PROC_BLOCK lowers
    to `{ |_spx| _spx.name }` (its length, the bytes in *s); 0 for any other
    node. Used read-only by sp_pm_args_fit (SPINEL_LOWER_ROWS_CHECK) to match
@@ -2678,16 +2712,11 @@ static int flatten_node(const pm_node_t *node) {
     break;
   }
   case PM_SINGLETON_CLASS_NODE: {
-    /* `class << self; ...; end` -- the singleton class block. We
-       only support `expression == SelfNode` today (i.e. the
-       enclosing class/module's singleton). The body is flattened
-       up one level so codegen sees `attr_accessor :x` / `def foo`
-       inside the parent ClassNode/ModuleNode body, and the
-       SingletonClassNode marker survives so dispatch can route
-       methods/accessors to the class-method path. */
+    /* Keep the receiver of `class << self` or `class << Foo` with the body
+       so analysis can file its methods on the right singleton class. */
     pm_singleton_class_node_t *n = (pm_singleton_class_node_t *)node;
     N(SingletonClassNode);
-    R("expression", n->expression);
+    R("expression", sp_sclass_plain_expression(n->expression));
     flat_scoped(id, "body", n->body);
     break;
   }
@@ -4154,7 +4183,7 @@ typedef struct {
 /* a require of a file's tree: its edge, the call node it
    was found at, and how many LoadNodes flatten made of that call (one). */
 typedef struct { int kind; char *name; } SpAuSelf;   /* what self is where an autoload call stands (AU_SELF_*) */
-typedef struct { int edge; const pm_node_t *call; int taken; int deferred; unsigned char is_autoload; unsigned char au, au_bare, au_out, au_place; SpAuSelf au_self; char *au_name; const pm_node_t **au_stack; int au_depth, au_stmt, au_flag; } SpGraphSite;   /* deferred: sp_req_always_runs says no; is_autoload: the call stays a CallNode (au_out, sp_autoload_settle) */
+typedef struct { int edge; const pm_node_t *call; int taken; int deferred; unsigned char is_autoload; unsigned char au, au_bare, au_out, au_place; SpAuSelf au_self; char *au_name; const pm_node_t **au_stack; int au_depth, au_stmt, au_flag; char *guard; } SpGraphSite;   /* deferred: sp_req_always_runs says no; is_autoload: the call stays a CallNode (au_out, sp_autoload_settle) */
 
 /* one file of the graph, read and parsed before any file
    is flattened, and its sites, in the order its tree has them. */
@@ -4175,6 +4204,7 @@ struct SpGraphFile {
   int has_pre;
   int had_pre_fold;       /* 1 if a constant guard folded a branch during scan */
   int has_gvar_alias;     /* 1 if the file contains an `alias $new $old` node */
+  int stmt_x2;            /* its edges' statements are numbered 2s + 1 (sp_au_place_sites) */
 };
 
 struct SpLoadGraph {
@@ -4431,7 +4461,7 @@ static void sp_load_graph_free(SpLoadGraph *g) {
     free(r->owned_path);
     if (r->has_data_src) { sp_src_file_free(&r->data_src); free(r->data_text); }
     if (r->has_pre) sp_pre_ctx_free(&r->pre);
-    for (int k = 0; k < r->nsite; k++) { free(r->site[k].au_self.name); free(r->site[k].au_name); free(r->site[k].au_stack); }
+    for (int k = 0; k < r->nsite; k++) { free(r->site[k].au_self.name); free(r->site[k].au_name); free(r->site[k].au_stack); free(r->site[k].guard); }
     free(r->site);
     for (int k = 0; k < r->ndirs; k++) free(r->dirs[k]);
     free(r->dirs);
@@ -6167,6 +6197,43 @@ static SpAuSelf sp_au_call_self(const pm_node_t *const *stack, int depth, const 
   if (n->receiver && PM_NODE_TYPE(n->receiver) != PM_SELF_NODE) return (SpAuSelf){ AU_SELF_ANY, NULL };
   return sp_au_scope(stack, depth, 0, 1);
 }
+/* The constant a path of constant reads names, as written ("A::B"; a
+   leading `::` dropped); NULL for any other node. */
+static char *sp_const_path_text(const pm_node_t *n) {
+  const pm_constant_t *c;
+  char *head = NULL;
+  if (PM_NODE_TYPE(n) == PM_CONSTANT_READ_NODE) c = sp_pm_constant(g_parser, ((const pm_constant_read_node_t *)n)->name);
+  else if (PM_NODE_TYPE(n) == PM_CONSTANT_PATH_NODE) {
+    const pm_constant_path_node_t *p = (const pm_constant_path_node_t *)n;
+    if (p->parent && !(head = sp_const_path_text(p->parent))) return NULL;
+    c = sp_pm_constant(g_parser, p->name);
+  }
+  else return NULL;
+  size_t hl = head ? strlen(head) + 2 : 0;
+  char *s = sp_xmalloc(hl + c->length + 1);
+  if (head) { memcpy(s, head, hl - 2); memcpy(s + hl - 2, "::", 2); free(head); }
+  memcpy(s + hl, c->start, c->length);
+  s[hl + c->length] = '\0';
+  return s;
+}
+/* The constant C of `require ... unless defined?(C)` around require call
+   `node` (stack: its ancestors, innermost last), a statement of a file's
+   top level of its own: the require runs only where C is not defined.
+   NULL for any other require. */
+static char *sp_req_defined_guard(const pm_node_t *const *stack, int depth, const pm_node_t *node) {
+  if (depth < 3 || PM_NODE_TYPE(stack[depth - 1]) != PM_STATEMENTS_NODE || PM_NODE_TYPE(stack[depth - 2]) != PM_UNLESS_NODE)
+    return NULL;
+  const pm_unless_node_t *u = (const pm_unless_node_t *)stack[depth - 2];
+  if ((const pm_node_t *)u->statements != stack[depth - 1] || u->statements->body.size != 1 || u->statements->body.nodes[0] != node ||
+      !u->predicate || PM_NODE_TYPE(u->predicate) != PM_DEFINED_NODE)
+    return NULL;
+  /* (at the file's top level, where the path is read from Object) */
+  for (int k = 0; k < depth - 2; k++) {
+    pm_node_type_t t = PM_NODE_TYPE(stack[k]);
+    if (t != PM_PROGRAM_NODE && t != PM_STATEMENTS_NODE) return NULL;
+  }
+  return sp_const_path_text(((const pm_defined_node_t *)u->predicate)->value);
+}
 static bool sp_au_super_visit(const pm_node_t *node, void *data) {
   pm_node_type_t t = PM_NODE_TYPE(node);
   if (t == PM_SUPER_NODE || t == PM_FORWARDING_SUPER_NODE) *(int *)data = 1;
@@ -6568,6 +6635,7 @@ static bool sp_graph_site_visit(const pm_node_t *node, void *data) {
     SpGraphFile *r = sp_graph_rec(w->g, w->f);
     SP_VEC_ENSURE(r->site, r->sitecap, r->nsite + 1, 8);
     r->site[r->nsite++] = (SpGraphSite){ e, node, 0, !sp_req_always_runs(w->stack, w->depth, node, &w->ret), 0 };
+    if (!auto_load) r->site[r->nsite - 1].guard = sp_req_defined_guard(w->stack, w->depth, node);
     if (auto_load) {
       r->site[r->nsite - 1].au = 1;
       r->site[r->nsite - 1].au_bare = (unsigned char)au_bare;
@@ -7106,6 +7174,22 @@ static void sp_graph_addon_load(SpLoadGraph *g, const SpBootLib *b) {
     if (sp_edge_native_require(&g->edge[i], b->rides)) { g->edge[i].how = SP_LOAD_FILE; g->edge[i].to = to; }
 }
 
+/* Do two String or Symbol literals of the program spell name when joined (a head and a tail, each one literal)? */
+static int sp_names_split_spelled(SpNames *facts, const char *name) {
+  size_t n = strlen(name);
+  char k[300];
+  if (n < 2 || n + 3 > sizeof k) return 0;
+  /* Not a piece of one or two characters: a large program holds most of those as literals, and "G" with "em" loaded
+     builtins/gem, whose Gem::Specification.include? then took every class value's include? */
+  for (size_t i = 3; i + 3 <= n; i++) {
+    snprintf(k, sizeof k, "s:%.*s", (int)i, name);
+    if (!sp_names_has(facts, k)) continue;
+    snprintf(k, sizeof k, "s:%s", name + i);
+    if (sp_names_has(facts, k)) return 1;
+  }
+  return 0;
+}
+
 /* Does the program name what library `b` defines? `facts` are the names of
    every file read so far; `dyn` says its literals count as names too. */
 static int sp_boot_lib_named(SpNames *facts, SpBootLib *b, int dyn) {
@@ -7119,6 +7203,8 @@ static int sp_boot_lib_named(SpNames *facts, SpBootLib *b, int dyn) {
       snprintf(k, sizeof k, "s:%s", e + 2);
       if (sp_names_has(facts, k)) return 1;
       if (e[0] == 'c') { snprintf(k, sizeof k, "m:%s", e + 2); if (sp_names_has(facts, k)) return 1; }
+      /* (or two literals that spell it joined, `("group" + by).to_sym` with by "_by") */
+      if (sp_names_split_spelled(facts, e + 2)) return 1;
     }
   }
   return 0;
@@ -7255,6 +7341,7 @@ static int sp_load_by_boot(const SpLoadGraph *g, int f) {
   return 0;
 }
 static int sp_load_path(const SpLoadGraph *g, int f, int s, int *fs, int *ss, int cap);
+static int sp_au_container(const pm_node_t *n);
 /* Does a require that is no statement of a top level, x, run after the
    top-level require that places its file? It stands in a top-level
    statement of a placed file, and nothing under that statement runs
@@ -7285,6 +7372,115 @@ static int sp_load_edge_after(const SpLoadGraph *g, const SpLoadEdge *x, int by)
 static int sp_load_nested_after(const SpLoadGraph *g, const SpLoadEdge *x) {
   return sp_load_edge_after(g, x, g->entered[x->to]);
 }
+/* Does the point at statement sa of file fa run before the one at sb of
+   fb, in the load order? Where their statements differ in a file both
+   points run under; no where it cannot tell (a point in an unplaced file,
+   or one inside the statement the other stands in). */
+static int sp_load_point_before(const SpLoadGraph *g, int fa, int sa, int fb, int sb) {
+  enum { CAP = 64 };
+  int af[CAP], as[CAP], bf[CAP], bs[CAP];
+  int na = sp_load_path(g, fa, sa, af, as, CAP), nb = sp_load_path(g, fb, sb, bf, bs, CAP);
+  if (!na || !nb || na == CAP || nb == CAP) return 0;
+  for (int i = 0; i < na && i < nb; i++) {
+    if (af[i] != bf[i]) return 0;
+    if (as[i] != bs[i]) return as[i] < bs[i];
+  }
+  return 0;
+}
+/* The constant an autoload registration site names in full ("A::B::C"):
+   its name under the modules and classes it stands in. NULL where self is
+   no such module (a receiver, or a body that is no container). */
+static char *sp_au_reg_name(const SpGraphSite *st) {
+  const pm_call_node_t *n = (const pm_call_node_t *)st->call;
+  if (!st->au_name || (n->receiver && PM_NODE_TYPE(n->receiver) != PM_SELF_NODE)) return NULL;
+  char *full = sp_xstrdup("");
+  for (int k = 1; k < st->au_depth; k++) {
+    const pm_node_t *a = st->au_stack[k], *path = NULL;
+    if (!sp_au_container(a)) { free(full); return NULL; }
+    if (PM_NODE_TYPE(a) == PM_MODULE_NODE) path = ((const pm_module_node_t *)a)->constant_path;
+    else if (PM_NODE_TYPE(a) == PM_CLASS_NODE) path = ((const pm_class_node_t *)a)->constant_path;
+    else if (PM_NODE_TYPE(a) == PM_SINGLETON_CLASS_NODE) { free(full); return NULL; }
+    if (!path) continue;
+    /* (`module ::A::B` names A::B from Object; a relative `module A::B`
+       nested in another reads A lexically, which the name cannot tell) */
+    const pm_node_t *lead = path;
+    while (PM_NODE_TYPE(lead) == PM_CONSTANT_PATH_NODE && ((const pm_constant_path_node_t *)lead)->parent)
+      lead = ((const pm_constant_path_node_t *)lead)->parent;
+    int abs = PM_NODE_TYPE(lead) == PM_CONSTANT_PATH_NODE;
+    if (!abs && *full && PM_NODE_TYPE(path) == PM_CONSTANT_PATH_NODE) { free(full); return NULL; }
+    char *t = sp_const_path_text(path);
+    if (!t) { free(full); return NULL; }
+    char *nx = sp_xmalloc(strlen(full) + strlen(t) + 3);
+    sprintf(nx, "%s%s%s", abs ? "" : full, !abs && *full ? "::" : "", t);
+    free(full); free(t);
+    full = nx;
+  }
+  char *nx = sp_xmalloc(strlen(full) + strlen(st->au_name) + 3);
+  sprintf(nx, "%s%s%s", full, *full ? "::" : "", st->au_name);
+  free(full);
+  return nx;
+}
+/* Is file t the file of an autoload registration of constant `name`, or
+   of one whose name the analysis cannot tell? (While t loads, by that
+   autoload, another of the same file or a plain require, `defined?` of
+   the constant answers nil.) */
+static int sp_au_file_of(const SpLoadGraph *g, int t, const char *name) {
+  for (int f = 0; f < g->nfile; f++) {
+    const SpGraphFile *r = g->gf[f];
+    for (int i = 0; r && i < r->nsite; i++) {
+      const SpGraphSite *st = &r->site[i];
+      if (!st->au || st->edge < 0 || g->edge[st->edge].to != t) continue;
+      const pm_parser_t *saved = g_parser;
+      g_parser = &r->src.parser;
+      char *nm = sp_au_reg_name(st);
+      g_parser = saved;
+      int hit = !nm || strcmp(nm, name) == 0;
+      free(nm);
+      if (hit) return 1;
+    }
+  }
+  return 0;
+}
+/* Does statement s of file f run inside the load of a file an autoload of
+   constant `name` registers (where `defined?` of it answers nil)? Yes
+   where it cannot tell. */
+static int sp_load_in_autoload_of(const SpLoadGraph *g, int f, int s, const char *name) {
+  enum { CAP = 64 };
+  int fs[CAP], ss[CAP];
+  int n = sp_load_path(g, f, s, fs, ss, CAP);
+  if (!n || n == CAP) return 1;
+  for (int i = 0; i < n; i++) if (sp_au_file_of(g, fs[i], name)) return 1;
+  return 0;
+}
+/* Does require edge e, a `require ... unless defined?(C)`, never run:
+   an autoload registration of C runs before it (C is defined from then
+   on, as an autoload's constant is before its file loads), and it runs
+   inside the load of no file an autoload of C registers (where C is not
+   yet defined)? Not where the program may remove a constant. */
+static int sp_load_guard_skips(const SpLoadGraph *g, int e) {
+  const SpLoadEdge *x = &g->edge[e];
+  const SpGraphFile *xr = g->gf[x->from];
+  const char *guard = NULL;
+  for (int i = 0; xr && i < xr->nsite && !guard; i++) if (xr->site[i].edge == e) guard = xr->site[i].guard;
+  if (!guard || x->stmt < 0) return 0;
+  for (int f = 0; f < g->nfile; f++) if (g->gf[f] && g->gf[f]->has_pre && g->gf[f]->pre.has_remove_const) return 0;
+  for (int f = 0; f < g->nfile; f++) {
+    const SpGraphFile *r = g->gf[f];
+    for (int i = 0; r && i < r->nsite; i++) {
+      const SpGraphSite *st = &r->site[i];
+      if (!st->au || st->deferred || st->au_out != AU_OUT_REG || g->edge[st->edge].begin_block) continue;
+      const pm_parser_t *saved = g_parser;
+      g_parser = &r->src.parser;
+      char *nm = sp_au_reg_name(st);
+      g_parser = saved;
+      int hit = nm && strcmp(nm, guard) == 0;
+      free(nm);
+      if (hit && sp_load_point_before(g, f, r->stmt_x2 ? st->au_stmt * 2 + 1 : st->au_stmt, x->from, x->stmt))
+        return !sp_load_in_autoload_of(g, x->from, x->stmt, guard);
+    }
+  }
+  return 0;
+}
 /* Does unplaced file f run only after the require `by`? Each require that
    may run it stands in a top-level statement of a placed file after by's
    (sp_load_edge_after), or in an unplaced file that runs only after by in
@@ -7306,6 +7502,7 @@ static int sp_load_file_after_in(const SpLoadGraph *g, const SpLoadInAdj *adj, i
   int any = 0;
   for (int i = adj->off[f]; i < adj->off[f + 1]; i++) {
     const SpLoadEdge *y = &g->edge[adj->edge[i]];
+    if (!y->top && sp_load_guard_skips(g, adj->edge[i])) continue;   /* (it never runs) */
     if (y->how != SP_LOAD_FILE) return 0;
     any = 1;
     if (g->entered[y->from] != -1) {
@@ -7356,6 +7553,7 @@ static void sp_load_order_build(SpLoadGraph *g) {
     for (int e = 0; e < g->nedge; e++) {
       const SpLoadEdge *x = &g->edge[e];
       if (x->how != SP_LOAD_FILE || x->to <= 0 || g->entered[x->to] == -1 || sp_load_by_boot(g, x->to)) continue;
+      if (!x->top && sp_load_guard_skips(g, e)) continue;   /* (it never runs) */
       int by = g->entered[x->to];
       int from_after = g->entered[x->from] == -1 && sp_load_file_after(g, &adj, x->from, by);
       if ((!from_after && ((!x->top && !sp_load_nested_after(g, x)) || g->entered[x->from] == -1)) ||
@@ -7507,11 +7705,14 @@ static SpSymId sp_au_sym(pm_constant_id_t id) {
   return nt_sym_intern(out_nt, (const char *)c->start, c->length);
 }
 static SpSymId sp_au_sym_s(const char *s) { return nt_sym_intern(out_nt, s, strlen(s)); }
-static void sp_au_body_add(SpAuBody *b, SpSymId s) {
-  b->any = 1;
+static void sp_au_body_call(SpAuBody *b, SpSymId s) {
   for (int i = 0; i < b->ncall; i++) if (b->call[i] == s) return;
   SP_VEC_ENSURE(b->call, b->ccall, b->ncall + 1, 8);
   b->call[b->ncall++] = s;
+}
+static void sp_au_body_add(SpAuBody *b, SpSymId s) {
+  b->any = 1;
+  sp_au_body_call(b, s);
 }
 static void sp_au_body_adds(SpAuBody *b, const char *const *names) {
   for (int i = 0; names[i]; i++) sp_au_body_add(b, sp_au_sym_s(names[i]));
@@ -7693,6 +7894,13 @@ static bool sp_au_reach_visit(const pm_node_t *node, void *data) {
       /* (a builtin given only scalar literals calls no method of the program) */
       int plain = !n->block && (!n->receiver || sp_au_literal(n->receiver, 0));
       for (size_t i = 0; plain && i < argc; i++) plain = sp_au_literal(n->arguments->arguments.nodes[i], 0);
+      /* (an autoload's own registration runs Module#autoload, which no
+         hook stands in for: it counts only where the program defines a
+         method of the name) */
+      if (named && plain && !n->receiver && strcmp(name, "autoload") == 0) {
+        sp_au_body_call(b, sp_au_sym(n->name));
+        return true;
+      }
       sp_au_body_add(b, lit ? sp_au_lit_call(sp_au_sym(n->name)) : sp_au_sym(n->name));
       if (named && sp_au_name_in(name, makers) && n->block && PM_NODE_TYPE(n->block) == PM_BLOCK_NODE) {
         /* its block is the body of a method of that name */
@@ -7976,6 +8184,7 @@ static void sp_au_place_sites(SpLoadGraph *g) {
       pos[i] = (long)(st->call->location.start - r->src.parser.start) * 2 + 1;
       rank[i] = 0;
       if (e->stmt >= 0) e->stmt = e->stmt * 2 + 1;
+      r->stmt_x2 = 1;
       for (int q = first; q < g_aur.nplace; q++) {
         const SpAuPlace *pl = &g_aur.place[q];
         if (pl->site != i) continue;
@@ -8303,7 +8512,7 @@ SpCliOpts g_opt;
    into a node table (the caller frees it with nt_free), or NULL on error.
    `argv0` locates the stdlib for plain requires. */
 NodeTable *sp_parse_file(const char *source_file, const char *argv0) {
-  g_emit_end = (g_opt_emit_types || g_opt_warn_widen) ? 1 : 0;
+  g_emit_end = (g_opt_emit_types || g_opt_warn_widen || g_opt_warn_boxed_builtin) ? 1 : 0;
   /* `--strict-require` is the flag spelling of SPINEL_STRICT_REQUIRE. An env
      assignment cannot ride inside a flag string, and `spin flags` has to hand
      a caller's Makefile the same gate `spin build` compiles under. */

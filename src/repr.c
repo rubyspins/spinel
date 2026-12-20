@@ -109,19 +109,19 @@ static inline ReprQueryCtx repr_ctx_plain(void) {
 
 static inline ReprQueryCtx repr_ctx_codegen(const Compiler *c) {
   return (ReprQueryCtx){
-    .ie_class_id = g_ie_class_id,
-    .ie_nil_ivars = g_ie_nil_ivars,
-    .class_body_id = g_class_body_id,
-    .sn_skip = g_sn_skip,
+    .ie_class_id = g_cg.self.ie_class_id,
+    .ie_nil_ivars = g_cg.self.ie_nil_ivars,
+    .class_body_id = g_cg.self.class_body_id,
+    .sn_skip = g_cg.arm.sn_skip,
     .io_skip_node = c->io_builtin_node,
-    .pd_skip = g_poly_builtin_arm ? g_pd_skip : -1,
+    .pd_skip = g_arm.builtin_arm ? g_arm.pd_skip : -1,
     .arm_cls = g_arm.arm_cls,
   };
 }
 
 static int repr_cg_ctx_is_plain(const Compiler *c, int node) {
-  return g_ie_class_id < 0 && !g_ie_nil_ivars && g_class_body_id < 0 &&
-         g_sn_skip < 0 && c->io_builtin_node != node && !g_poly_builtin_arm && !g_arm.arm_cls;
+  return g_cg.self.ie_class_id < 0 && !g_cg.self.ie_nil_ivars && g_cg.self.class_body_id < 0 &&
+         g_cg.arm.sn_skip < 0 && c->io_builtin_node != node && !g_arm.builtin_arm && !g_arm.arm_cls;
 }
 
 static Repr repr_of_ctx(const Compiler *c, int node, ReprQueryCtx ctx);
@@ -180,7 +180,7 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
        the answer; the `||=` / `&&=` / `op=` value forms answer by the
        analysis (default) */
     if (!ivar_read_slot_is_oint(c, node)) return 0;
-    int wcid, wiv, v = nt_ref(nt, node, "value");
+    int wcid, wiv, v = comp_ivar_write_value(nt, node);
     if (ivar_node_slot(c, node, &wcid, &wiv) == 1 && v >= 0 && nt_kind(nt, v) != NK_NilNode &&
         !ivar_value_carries_nil(c, c->classes[wcid].ivar_types[wiv], v)) return 0;
     return 1;
@@ -478,30 +478,15 @@ static int node_is_oint_ctx(Compiler *c, int node, ReprQueryCtx ctx) {
                  (rt == TY_TIME && at == TY_TIME);
       return same ? nullable_int_value(c, node) : 1;
     }
-    /* `s[0]` / `s[:a]` / `s["a"]` / `s.dig(:a)` on a Struct or Data: the
-       member's read, with its nil where the member carries a nil bit */
-    if ((sp_streq(nm, "[]") || sp_streq(nm, "dig")) && an2 == 1 && r >= 0 && ty_is_object(rt)) {
-      int scid = ty_object_class(rt);
-      ClassInfo *sci = &c->classes[scid];
-      if (sci->is_struct || sci->is_data) {
-        int a1 = nt_ref(nt, node, "arguments"), a1n = 0;
-        const int *a1a = a1 >= 0 ? nt_arr(nt, a1, "arguments", &a1n) : NULL;
-        int mix = -1;
-        if (a1a && a1n == 1) {
-          NodeKind ak = nt_kind(nt, a1a[0]);
-          if (ak == NK_IntegerNode && !sp_streq(nm, "dig")) {
-            long long ix = nt_int(nt, a1a[0], "value", 0);
-            if (ix < 0) ix += sci->nmembers;
-            if (ix >= 0 && ix < sci->nmembers) mix = (int)ix;
-          }
-          else if (nt_is_str_or_sym_kind(ak)) {
-            const char *mn = ak == NK_SymbolNode ? nt_str(nt, a1a[0], "value") : nt_str(nt, a1a[0], "content");
-            char ivb[300]; snprintf(ivb, sizeof ivb, "@%s", mn ? mn : "");
-            int iv = mn ? comp_ivar_index(sci, ivb) : -1;
-            if (iv >= 0 && iv < sci->nmembers) mix = iv;
-          }
-        }
-        if (mix >= 0) return ivar_has_nilbit(c, scid, mix);
+    /* A literal Struct path reads the nil bit on the final member. */
+    if (r >= 0 && ty_is_object(rt) && ((sp_streq(nm, "[]") && an2 == 1) ||
+                                       (is_dig_name(nm) && an2 >= 1))) {
+      ClassInfo *owner = &c->classes[ty_object_class(rt)];
+      if (owner->is_struct || owner->is_data) {
+        int nkeys = 0;
+        const int *keys = nt_call_args(nt, node, &nkeys);
+        int m = struct_dig_member(c, &owner, keys, nkeys, NULL);
+        if (m >= 0) return ivar_has_nilbit(c, (int)(owner - c->classes), m);
       }
     }
     /* `o.instance_variable_get(:@x)` on a typed object: the field's read,
@@ -1226,7 +1211,8 @@ int repr_boxed_to_s_operand(Compiler *c, int v) {
   if (v < 0 || nt_kind(nt, v) != NK_CallNode) return -1;
   const char *nm = nt_str(nt, v, "name");
   int recv = nt_ref(nt, v, "receiver");
-  if (!is_to_s_name(nm) || recv < 0 || call_plain_argc(c, v) != 0 || cplan_main_text_call(c, v) ||
+  if (!(is_to_s_name(nm) || (nm && !strcmp(nm, "to_str"))) || recv < 0 || call_plain_argc(c, v) != 0 ||
+      cplan_main_text_call(c, v) ||
       nt_ref(nt, v, "block") >= 0 || repr_of(c, recv).kind != RK_BOXED ||
       comp_ntype_settled(c, v) != TY_STRING) return -1;
   int targets[CPT_MAX], n = cplan_targets(c, v, targets, CPT_MAX);
@@ -1492,7 +1478,7 @@ static Repr repr_of_ctx(const Compiler *c, int node, ReprQueryCtx ctx) {
 
 static int repr_cache_eligible(const Compiler *c, int node) {
   return c->repr_sealed && c->node_repr && node >= 0 && node < c->node_repr_cap &&
-         g_block_id < 0 && view_depth() == 0 && comp_scope_move_depth() == 0 &&
+         g_cg.yield.block_id < 0 && view_depth() == 0 && comp_scope_move_depth() == 0 &&
          c->nt->nstr_swaps == 0 && c->nt->str_swap_overflow == 0 &&
          !imemo_dep_on && !ivs_in_flight(c) && comp_ty_edits != 0;
 }

@@ -154,12 +154,17 @@ typedef enum {
   BOPE_HASH_KEY,          /* Hash#key */
   BOPE_HASH_DEFAULT,      /* Hash#default, #default(key) */
   BOPE_HASH_KEYS,         /* Hash#keys */
+  BOPE_HASH_DIG,          /* one key reads as [], a path walks boxed keys */
+  BOPE_ENV_VALUES_AT,
+  BOPE_HASH_VALUES_AT,    /* values_at / fetch_values */
+  BOPE_HASH_SUBSET,       /* slice / except */
   BOPE_HASH_FETCH,        /* fetch(key), no default, no block */
   BOPE_HASH_TO_S,         /* Hash#to_s */
   BOPE_HASH_COMPACT_BANG, /* compact!: self when it dropped a nil value, else nil */
   BOPE_HASH_REHASH,       /* Hash#rehash */
   BOPE_HASH_REPLACE,      /* replace(hash) of the same variant, or into PolyPoly */
   BOPE_HASH_SET_DEFAULT,  /* Hash#default= */
+  BOPE_HASH_MERGE_SOURCES,   /* merge, merge! and update with one block over several sources */
   BOPE_HASH_MERGE_BANG_MANY, /* merge!/update(h1, h2, ...) of the same variant */
   BOPE_HASH_SHIFT,        /* Hash#shift, no block */
   BOPE_HASH_DELETE,       /* delete(key) without a block literal */
@@ -209,6 +214,12 @@ typedef enum {
   BOPE_ARRAY_DIG_N,       /* Array#dig with two or more keys (typed) */
   BOPE_ARRAY_SUM1,        /* Array#sum(seed) without a block (poly) */
   BOPE_ARRAY_CONCAT,      /* Array#concat(*arrays) (poly) */
+  BOPE_ARRAY_BLOCK_INDEX, /* mixed Array#index, rindex with block, no arguments */
+  BOPE_ARRAY_DELETE, /* Array#delete */
+  BOPE_ARRAY_EACH_INDEX, /* Array#each_index with block */
+  BOPE_ARRAY_EXTREME, /* mixed Array#min, max without arguments or block */
+  BOPE_ARRAY_FIND, /* mixed Array#find, detect with block and optional Proc ifnone */
+  BOPE_ARRAY_PREPEND, /* Array#prepend */
   BOPE_ARRAY_INDEX_V,     /* Array#index / find_index / rindex of a value (poly) */
   BOPE_ARRAY_CYCLE_ENDLESS, /* Array#cycle with no count or block (stage 3) */
   BOPE_ARRAY_SLICE_GROUPS, /* Array#slice_before / slice_after without a block (stage 3) */

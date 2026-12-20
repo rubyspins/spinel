@@ -252,12 +252,28 @@ xpin: built plug with the interpreter for those 2 places in 29.3 s
   (`--int-overflow promote` of spinel). When spinel compiles all of the
   program with that option, the binary is one of spinel, with no
   interpreter.
+- `--ext-class A,B` is an option for a program that has no choice with
+  `--select` alone. The interpreter calls the methods of the native part
+  through a table, and the table has all classes of the program. spinel
+  then also compiles the public methods that the program does not call,
+  and it can refuse one of them. The option gives the table the named
+  classes only.
+  - The command tells names to give in one case. The choice has places
+    for the interpreter before the refusal, and spinel compiles the
+    program with the classes around those places.
+  - With the option, the code that the interpreter runs calls no method
+    of another class of the native part. Such a call fails when the
+    binary runs, and `respond_to?` answers false for such a method.
 - `--rewritten DIR` keeps the files that spinel compiled in the new
   directory `DIR`.
 - `--dry-run` tells the same lines on stdout and makes no binary. It
   takes about a second.
 - `docs/design.md`, section 3.3.22, has the way of the choice and its
   limits.
+- [docs/app_guide.md](docs/app_guide.md) tells how to write an app so
+  that the interpreter runs a small part of it.
+- [docs/targets.md](docs/targets.md) has the results and the numbers
+  of the target apps.
 
 `--with-irb` puts IRB in the binary with the interpreter. The binary runs
 the program as before. With `--irb` as its first argument, it loads the
@@ -274,6 +290,8 @@ irb(main):001> Formula.value("6 * 7")
   on a machine with no Ruby.
 - The arguments after `--irb` are options of IRB.
 - The binary is about 3.5 MB larger.
+- A binary with the interpreter links libssl, libcrypto, libffi, libz
+  and libzstd as shared libraries, with or without IRB.
 - The option takes a program that spinel refuses. For a program that
   spinel compiles, the command fails: such a binary has no interpreter.
 
@@ -560,8 +578,9 @@ This section is for work on Fluxpinel itself. Fluxpinel is the directory
 `fluxpinel` of the repository of spinel. Run the commands of this section
 in that directory. A build from a checkout needs git, a C compiler, libffi
 and Ruby for the build tools. `make deps` builds the spinel of the
-repository in place. On macOS, install libffi and OpenSSL with Homebrew
-(`brew install libffi openssl`); the Makefile finds them there.
+repository in place. On macOS, the SDK provides libffi and OpenSSL comes
+from Homebrew (`brew install openssl`); the Makefile finds Homebrew kegs
+(including libffi, if installed) there.
 
 `make deps` then runs `make libs`. `make libs` fetches the libraries of
 `--irb` into `deps/libs`:

@@ -291,8 +291,7 @@ void sp_re_frame_pop(sp_re_frame *f) {
 static uint64_t sp_re_eff(const sp_re_frame *f) {
   return !f ? 0 : f->kind != 0 ? f->home : f->serial;
 }
-sp_re_home_box *sp_re_home(void) {
-  sp_re_frame *x = (sp_re_frame *)sp_re_frame_top;
+static sp_re_home_box *sp_re_box_of(sp_re_frame *x) {
   if (!x) return NULL;
   /* (a proc's frame stands for its home, whose box it holds) */
   if (x->kind == 0 && !x->box) {
@@ -301,6 +300,15 @@ sp_re_home_box *sp_re_home(void) {
     x->box = h;
   }
   return x->box;
+}
+sp_re_home_box *sp_re_home(void) { return sp_re_box_of((sp_re_frame *)sp_re_frame_top); }
+void sp_re_yield_enter(sp_re_frame *f, sp_re_frame *m) {
+  sp_re_frame_push(f);
+  f->kind = 1;
+  f->home = sp_re_eff(m->prev);
+  f->lex = m;
+  f->box = sp_re_box_of(m->prev);
+  sp_re_load_from(m);
 }
 void sp_re_lex_enter(sp_re_frame *f, sp_re_home_box *hb) {
   uint64_t home = hb ? hb->serial : 0;
@@ -1970,6 +1978,9 @@ sp_bool sp_MatchData_eq(sp_MatchData *a, sp_MatchData *b) {
   if (a == b) return TRUE;
   if (!a || !b || a->ncap != b->ncap) return FALSE;
   if (!sp_str_eq(a->source, b->source)) return FALSE;
+  /* the pattern too, as CRuby's match_equal: 'haystack'.match(/h.y/) and
+     'haystack'.match(/hay/) cover the same bytes but are not == */
+  if (!sp_re_eq((void *)a->pat, (void *)b->pat)) return FALSE;
   for (int i = 0; i < a->ncap * 2; i++) if (a->caps[i] != b->caps[i]) return FALSE;
   return TRUE;
 }
@@ -1982,6 +1993,7 @@ sp_int sp_MatchData_hash(sp_MatchData *m) {
     h ^= sp_str_hash(m->source);
     h *= 1099511628211ULL;
   }
+  h ^= (uint64_t)sp_re_hash((void *)m->pat); h *= 1099511628211ULL;   /* == reads the pattern */
   h ^= (uint64_t)m->ncap; h *= 1099511628211ULL;
   for (int i = 0; i < m->ncap * 2; i++) { h ^= (uint64_t)(uint32_t)m->caps[i]; h *= 1099511628211ULL; }
   return (sp_int)(h >> 1);   /* non-negative */

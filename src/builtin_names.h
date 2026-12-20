@@ -419,6 +419,7 @@ static inline int is_succ_alias(const char *n) { return n && (sp_streq(n, "succ"
 
 static inline int is_io_offset_move(const char *n) { return n && (sp_streq(n, "pos=") || sp_streq(n, "sysseek")); } /* pos= sysseek: the descriptor-control calls (boxed_desc_control_arity) whose first argument is an offset, NUM2OFFT-converted */
 static inline int is_sort_family(const char *n) { return n && (sp_streq(n, "sort") || sp_streq(n, "sort!")); } /* sort sort! */
+static inline int is_hash_transform_bang(const char *n) { return n && (sp_streq(n, "transform_values!") || sp_streq(n, "transform_keys!")); }
 static inline int is_hash_transform(const char *n) { return n && (sp_streq(n, "transform_values") || sp_streq(n, "transform_keys")); } /* transform_values transform_keys */
 static inline int is_fallback_block_call(const char *n) { return bn_has(n, BN_P_IS_FALLBACK_BLOCK_CALL); } /* fetch delete fetch_values: the block is the fallback */
 static inline int is_delete_name(const char *n) { return n && sp_streq(n, "delete"); }       /* delete: removal by key (ENV's missing-key block answers) */
@@ -430,6 +431,7 @@ int is_identifier_method_name(const char *n); /* a method name written as an ide
 static inline int is_binary_operator(const char *n) { return bn_has(n, BN_BINARY_OPERATOR); } /* == != eql? equal? === =~ <=> < <= > >= + - * / % ** << >> & | ^ */
 static inline int is_object_receiver_handoff(const char *n) { return bn_has(n, BN_OBJECT_RECEIVER_HANDOFF); } /* to_enum enum_for instance_eval instance_exec method public_method */
 static inline int is_div_or_mod(const char *n) { return n && (sp_streq(n, "/") || sp_streq(n, "%")); } /* % / */
+static inline int is_fdiv_name(const char *n) { return n && sp_streq(n, "fdiv"); } /* floating quotient */
 static inline int is_div_name(const char *n) { return n && sp_streq(n, "div"); } /* div: the named floored quotient */
 static inline int is_divmod_name(const char *n) { return n && sp_streq(n, "divmod"); } /* divmod: the [quotient, modulo] pair */
 static inline int is_modulo_name(const char *n) { return n && sp_streq(n, "modulo"); } /* modulo: the named method, not the % operator */
@@ -444,7 +446,6 @@ const char *typed_array_adapter_op(const char *n); /* [] get, []= set, push: a t
 static inline int is_fill_name(const char *n) { return n && sp_streq(n, "fill"); }        /* fill */
 
 static inline int is_current_method(const char *n) { return n && (sp_streq(n, "__method__") || sp_streq(n, "__callee__")); } /* __callee__ __method__ */
-static inline int is_hash_constructor(const char *n) { return n && (sp_streq(n, "new") || sp_streq(n, "__hash_new_default")); } /* __hash_new_default new */
 static inline int is_struct_constructor(const char *n) { return n && (sp_streq(n, "new") || sp_streq(n, "[]")); } /* new [] */
 static inline int is_attr_reader_family(const char *n) { return n && (sp_streq(n, "attr_accessor") || sp_streq(n, "attr_reader")); } /* attr_accessor attr_reader */
 static inline int is_range_bound_reader(const char *n) { return n && (sp_streq(n, "begin") || sp_streq(n, "end")); } /* begin end */
@@ -586,6 +587,7 @@ static inline int is_loaded_features_global(const char *n) { return n && (sp_str
 static inline int is_load_path_global(const char *n) { return bn_has(n, BN_P_IS_LOAD_PATH_GLOBAL); } /* $: $-I $LOAD_PATH */
 int gvar_name_runtime_owned(const char *n); /* bare name (without '$'): runtime-owned global */
 static inline int gvar_runtime_owned(const char *gn) { return gn && gn[0] == '$' && gvar_name_runtime_owned(gn + 1); }     /* '$'-prefixed runtime-owned global */
+static inline int is_range_class_name(const char *n) { return n && sp_streq(n, "Range"); } /* Range */
 static inline int is_range_or_time_class(const char *n) { return n && (sp_streq(n, "Time") || sp_streq(n, "Range")); } /* Range Time */
 static inline int is_numeric_class_name(const char *n) { return n && (sp_streq(n, "Integer") || sp_streq(n, "Float")); } /* Float Integer */
 static inline int is_queue_class_name(const char *n) { return n && (sp_streq(n, "Queue") || sp_streq(n, "SizedQueue")); } /* Queue SizedQueue */
@@ -635,6 +637,10 @@ int builtin_private_object_method(const char *n);
 static inline int is_require_relative_name(const char *n) { return n && sp_streq(n, "require_relative"); }
 static inline int is_extend_name(const char *n) { return n && sp_streq(n, "extend"); }
 static inline int is_stdlib_const_name(const char *n) { return bn_has(n, BN_STDLIB_CONST_NAME); }       /* a standard library's top-level constant */
+static inline int is_loaded_stdlib_class(const char *n) {
+  return n && is_stdlib_const_name(n) && builtin_table_known(n);
+}
+int builtin_interned_name(const char *n);     /* an ID already present at startup */
 int is_toplevel_const_name(const char *n);     /* a constant CRuby, or a library spinel provides, answers at the top level */
 int is_constless_builtin_name(const char *n);  /* a builtin class or module with no constants of its own */
 static inline int is_autoload_name(const char *n) { return n && sp_streq(n, "autoload"); }
@@ -654,6 +660,7 @@ int builtin_class_mixes_module(int bid, const char *mod); /* Time: Comparable; I
    instance-side twin (desugar_extend_enumerable), or -1 */
 enum { EXTEND_ENUMERABLE_NNAMES = 63 };
 int extend_enumerable_name_index(const char *n);
+const char *extend_enumerable_name(int i);
 static inline int is_comparable_builtin_name(const char *n) { return bn_has(n, BN_COMPARABLE_BUILTIN_NAME); }
 typedef enum { BDC_BUILTIN, BDC_IDENTITY, BDC_EQUAL } BuiltinDefaultCmp;
 BuiltinDefaultCmp builtin_default_cmp(int family);   /* asks builtin_class_id */
@@ -749,15 +756,16 @@ int object_self_call_unanswered(const char *n);
    (frozen?), the object (itself). OSA_NONE for any other name. */
 typedef enum {
   OSA_NONE, OSA_TEXT, OSA_RESPOND_TO, OSA_FREEZE, OSA_IS_A, OSA_INSTANCE_OF, OSA_SAME, OSA_KERNEL_SAME, OSA_FALSE,
-  OSA_KERNEL_FALSE, OSA_FROZEN, OSA_SELF
+  OSA_KERNEL_FALSE, OSA_FROZEN, OSA_SELF, OSA_HASH, OSA_DUP
 } ObjectSuperArm;
 ObjectSuperArm object_super_arm(const char *n);
 /* The same of a `super` in a class method: Class#subclasses, Class#superclass, Module#ancestors, Module#include?,
-   Object#instance_variable_get, Object#instance_variable_set, Object#instance_variable_defined?.
+   Object#instance_variable_get, Object#instance_variable_set, Object#instance_variable_defined?, and Module#name,
+   #to_s and #inspect (CSA_TEXT).
    CSA_NONE for any other name. */
 typedef enum {
   CSA_NONE, CSA_SUBCLASSES, CSA_SUPERCLASS, CSA_ANCESTORS, CSA_INCLUDE_P,
-  CSA_IVAR_GET, CSA_IVAR_SET, CSA_IVAR_DEFINED_P
+  CSA_IVAR_GET, CSA_IVAR_SET, CSA_IVAR_DEFINED_P, CSA_TEXT
 } ClassSuperArm;
 ClassSuperArm class_super_arm(const char *n);
 static inline int is_backtick_name(const char *n) { return n && sp_streq(n, "`"); }   /* ` (Kernel#`) */
@@ -798,6 +806,7 @@ extern const char PUBLIC_METHOD_NAME[];   /* "public_method", the name a lookup 
 extern const char METHOD_NAME[];   /* "method", the name a lookup of the captures goes by, a public_method's too once desugared (public_capture) */
 int is_singleton_method_list(const char *n); /* singleton_methods */
 int builtin_every_object_answers(const char *m, int cmeth); /* Object's own, Kernel's, Object's; with cmeth Module's too */
+const char *builtin_class_name_of_id(int id);   /* the builtin class of cls_id id, NULL for none */
 int builtin_class_id_answers(int id, const char *m, int cmeth); /* the builtin class of cls_id id, or one above it, has m (cmeth: a class method) */
 int core_class_value_answers(const char *cls, const char *m); /* CRuby's core class or module cls (or "Class#"/"Module#": every one) answers m as a value */
 int core_class_value_name_any(const char *m); /* some core class or module answers m as a value */
@@ -962,7 +971,8 @@ enum {
   LR_STR_STOP,         /* a String's each_char walk an early answer may leave (desugar_str_stop_calls) */
   LR_STR_CHAIN,        /* each_char's Enumerator handed on to an early answer (desugar_str_chain_call) */
   LR_TO_SET,           /* to_set -> Set.new(recv.to_a) */
-  LR_BT_LOCATIONS      /* desugar_backtrace_locations */
+  LR_BT_LOCATIONS,     /* desugar_backtrace_locations */
+  LR_GETIFADDRS        /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
 };
 /* the receiver: no condition, none, one, the constant recv_name, or a call
    named recv_name (on the constant recv_const when that is not NULL) */
@@ -1071,7 +1081,7 @@ static inline int is_attr_may_write(const char *n) { return n && (is_attr_decl_w
 void attr_synonyms_set(int on);         /* whether attribute and attributes are is_attr_decl_reader and _writer names */      /* is_attr_decl_writer's, and attr (`attr :x, true`) */
 int class_method_vis_of_name(const char *n); /* private_class_method public_class_method: BVIS_PRIVATE / BVIS_PUBLIC, else 0 */
 static inline int is_refine_name(const char *n) { return n && sp_streq(n, "refine"); }         /* refine */
-static inline int is_enum_helper_name(const char *n) { return bn_has(n, BN_P_IS_ENUM_HELPER_NAME); }   /* __enum_pairs __enum_count_int __enum_named: the compiler's helpers a receiverless call names */
+static inline int is_enum_helper_name(const char *n) { return bn_has(n, BN_P_IS_ENUM_HELPER_NAME); }   /* __enum_pairs __enum_count_int __enum_named __enum_each_answer: the compiler's helpers a receiverless call names */
 static inline int is_codegen_intrinsic_name(const char *n) { return bn_has(n, BN_CODEGEN_INTRINSIC_NAME); }   /* those, __exc_class, __rself_bound and __enum_chain(_of): a receiverless call the program never writes */
 static inline int is_enum_item_helper(const char *n) { return n && sp_streq(n, "__enum_item"); }
 int is_load_effect_call(const char *n);    /* a method body's call that defines, writes, loads or runs code the load record cannot follow */

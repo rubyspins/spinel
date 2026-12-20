@@ -75,6 +75,14 @@ typedef struct {
   sp_RbVal (*hash_default)(sp_RbVal h, int *has_proc);    /* nil for none */
   void     (*hash_set_default)(sp_RbVal h, sp_RbVal d);   /* on a hash_new one */
   void     (*any_push)(sp_RbVal arr, sp_RbVal v);   /* push into a boxed Array of any kind */
+  /* set by a host that loads a Struct or Data (`S`): obj_load then gets the
+     member names, unprefixed, in iv */
+  int      records;
+  /* a class or module value's name, *module set for a module; NULL for an
+     anonymous one, with *shown its #<Class:0x...>. And the class or module
+     a name names, 0 for none */
+  const char *(*cls_name)(sp_RbVal cls, int *module, const char **shown);
+  int      (*cls_of_name)(const char *name, sp_RbVal *cls, int *module);
 } sp_marshal_vt;
 extern sp_marshal_vt sp_marshal_v;
 

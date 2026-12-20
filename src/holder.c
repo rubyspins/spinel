@@ -6,11 +6,6 @@
 #include "codegen_internal.h"
 #include "analyze_internal.h"
 
-static int is_const_path_write_kind(NodeKind k) {
-  uint32_t t = nt_kind_traits(k);
-  return (t & NTK_CPATH) != 0 && (t & NTK_ASSIGN_W) != 0;
-}
-
 HolderKind holder_kind_of(NodeKind k) {
   uint32_t t = nt_kind_traits(k);
   if (t & NTK_LOCAL)      return HK_LOCAL;
@@ -229,7 +224,7 @@ int holder_of_node_slot(const Compiler *c, int node, HolderRef *out) {
   return holder_of_node_impl(c, node, holder_cbody(c, node), 1, out);
 }
 
-int holder_ie_class_id(void) { return g_ie_class_id; }
+int holder_ie_class_id(void) { return g_cg.self.ie_class_id; }
 
 int holder_ivar_side(const Compiler *c, int node, int *cid) {
   Compiler *mc = (Compiler *)c;
@@ -245,7 +240,7 @@ int holder_ivar_side(const Compiler *c, int node, int *cid) {
   /* (the splice being emitted: a block an instance_eval trampoline inlines
      at its call runs on the trampoline's receiver; a method of a class
      inlined into it, whose scope is its class's, reads its own ivars) */
-  if (g_ie_class_id >= 0 && s->class_id < 0 && !s->is_cmethod) { *cid = g_ie_class_id; return IVS_INST; }
+  if (g_cg.self.ie_class_id >= 0 && s->class_id < 0 && !s->is_cmethod) { *cid = g_cg.self.ie_class_id; return IVS_INST; }
   if (s->is_cmethod) { *cid = s->class_id; return s->class_id >= 0 ? IVS_CLASS : 0; }
   if (s->class_id >= 0) { *cid = s->class_id; return IVS_INST; }
   /* a block or a proc written in a class or module body holds the body
@@ -283,7 +278,7 @@ static int holder_of_node_impl(const Compiler *c, int node, int body, int bare, 
   Compiler *mc = (Compiler *)c;
   NodeKind nk = node >= 0 ? nt_kind(c->nt, node) : NK_NONE;
   HolderKind hk = holder_kind_of(nk);
-  int key_node = is_const_path_write_kind(nk) ? nt_ref(c->nt, node, "target") : node;
+  int key_node = nt_slot_node(c->nt, node);
   const char *nm = hk != HK_NONE && key_node >= 0 ? key_name(c, key_node) : NULL;
   /* *out is defined on every answer: a caller may spell it whatever this
      answered */
@@ -393,7 +388,7 @@ int holder_slot_buf(Compiler *c, const HolderRef *h, Buf *b) {
   case HK_IVAR:
     if (!b) return 1;
     if (h->cls_slot) buf_printf(b, "civ_%s_%s", c->classes[h->cid].name, iv_c(h->name + 1));
-    else buf_printf(b, "%s%siv_%s", g_self, g_self_deref, iv_c(h->name + 1));
+    else buf_printf(b, "%s%siv_%s", g_cg.self.self, g_cg.self.self_deref, iv_c(h->name + 1));
     return 1;
   case HK_GVAR:
     if (b) buf_printf(b, "gv_%s", h->lv->name);

@@ -200,7 +200,7 @@ static void bn_trait_init(void) {
     "attr_accessor", "attr_reader", "attr_writer");
   BN_ADD(BN_CODEGEN_INTRINSIC_NAME,
     "__exc_class", "__rself_bound", "__ie_bind", "__enum_chain", "__enum_chain_of", "__aseq_step", "__enum_pairs",
-    "__enum_count_int", "__enum_named");
+    "__enum_count_int", "__enum_named", "__enum_each_answer");
   BN_ADD(BN_CLASS_ONLY_METHOD, "new", "allocate", "attached_object", "subclasses", "superclass");
   BN_ADD(BN_FRESH_ARRAY_BUILTIN_NAME,
     "map", "collect", "flat_map", "collect_concat", "filter_map", "select", "filter", "reject", "sort",
@@ -404,7 +404,7 @@ static void bn_trait_init(void) {
   BN_ADD(BN_P_IS_COUNT_ALIAS, "length", "size", "count");
   BN_ADD(BN_P_IS_EACH_WALK, "each", "each_entry", "reverse_each");
   BN_ADD(BN_P_IS_ELEMENT_PICK, "first", "last", "sample");
-  BN_ADD(BN_P_IS_ENUM_HELPER_NAME, "__enum_pairs", "__enum_count_int", "__enum_named");
+  BN_ADD(BN_P_IS_ENUM_HELPER_NAME, "__enum_pairs", "__enum_count_int", "__enum_named", "__enum_each_answer");
   BN_ADD(BN_P_IS_EQUALITY_NAME, "equal?", "eql?", "==");
   BN_ADD(BN_P_IS_EXTREMA_FAMILY, "min", "max", "minmax");
   BN_ADD(BN_P_IS_FALLBACK_BLOCK_CALL, "fetch", "delete", "fetch_values");
@@ -710,6 +710,8 @@ ObjectSuperArm object_super_arm(const char *n) {
   if (sp_streq(n, "nil?")) return OSA_KERNEL_FALSE;
   if (sp_streq(n, "frozen?")) return OSA_FROZEN;
   if (is_itself_name(n)) return OSA_SELF;
+  if (sp_streq(n, "hash")) return OSA_HASH;
+  if (sp_streq(n, "dup")) return OSA_DUP;
   return OSA_NONE;
 }
 
@@ -721,6 +723,7 @@ ClassSuperArm class_super_arm(const char *n) {
     { "instance_variable_get", CSA_IVAR_GET },
     { "instance_variable_set", CSA_IVAR_SET },
     { "instance_variable_defined?", CSA_IVAR_DEFINED_P },
+    { "name", CSA_TEXT }, { "to_s", CSA_TEXT }, { "inspect", CSA_TEXT },
   };
   if (!n) return CSA_NONE;
   for (size_t i = 0; i < sizeof tbl / sizeof tbl[0]; i++)
@@ -993,8 +996,7 @@ int builtin_class_mixes_module(int bid, const char *mod) {
 /* The index of n among the methods `extend Enumerable` sends from a class
    to an instance-side twin, unless a class method of the name comes first
    (desugar_extend_enumerable), or -1 */
-int extend_enumerable_name_index(const char *n) {
-  static const char *const names[] = {
+static const char *const ee_names[] = {
     "all?", "any?", "chain", "chunk", "chunk_while", "collect", "collect_concat", "compact", "count",
     "cycle", "detect", "drop", "drop_while", "each_cons", "each_entry", "each_slice", "each_with_index",
     "each_with_object", "entries", "filter", "filter_map", "find", "find_all", "find_index", "first",
@@ -1004,9 +1006,14 @@ int extend_enumerable_name_index(const char *n) {
     "take", "take_while", "tally", "to_a", "to_h", "to_set", "uniq", "zip",
     "is_a?", "kind_of?",   /* (the test of Enumerable itself, which a class method may answer too) */
     NULL };
-  _Static_assert(sizeof names / sizeof names[0] == EXTEND_ENUMERABLE_NNAMES + 1, "EXTEND_ENUMERABLE_NNAMES counts the names");
-  for (int i = 0; n && i < EXTEND_ENUMERABLE_NNAMES; i++) if (sp_streq(names[i], n)) return i;
+_Static_assert(sizeof ee_names / sizeof ee_names[0] == EXTEND_ENUMERABLE_NNAMES + 1, "EXTEND_ENUMERABLE_NNAMES counts the names");
+int extend_enumerable_name_index(const char *n) {
+  for (int i = 0; n && i < EXTEND_ENUMERABLE_NNAMES; i++) if (sp_streq(ee_names[i], n)) return i;
   return -1;
+}
+/* ...and the name of index i */
+const char *extend_enumerable_name(int i) {
+  return i >= 0 && i < EXTEND_ENUMERABLE_NNAMES ? ee_names[i] : NULL;
 }
 
 /* Numeric's default <=> tests identity, ignoring even a program ==.
@@ -1047,7 +1054,7 @@ static const struct { const char *m; int a; } sp_enumerable_arity_tbl[] = {
   { "minmax", 0 }, { "none?", -1 }, { "one?", -1 }, { "partition", 0 }, { "reduce", -1 }, { "reject", 0 },
   { "reverse_each", -1 }, { "select", 0 }, { "slice_after", -1 }, { "slice_before", -1 }, { "sort", 0 },
   { "sort_by", 0 }, { "sum", -1 }, { "take", 1 }, { "to_a", -1 }, { "to_h", -1 }, { "to_set", -1 }, { "uniq", 0 }, { "zip", -1 },
-  { "chunk_while", 0 }, { "slice_when", 0 },
+  { "chunk_while", 0 }, { "slice_when", 0 }, { "each_with_object", 1 },
   { NULL, 0 } };
 
 /* Method#arity of one of Enumerable's own methods */
@@ -1059,12 +1066,11 @@ int builtin_enumerable_arity(const char *m, int *out) {
 
 /* Enumerable's own methods on a builtin class that includes it and does
    not define the name itself: an Array's inject, group_by and to_set, a
-   Hash's map. The builtin table holds each class's own methods only, so
-   `[1, 2].method(:inject)` found none and raised NameError. (Not a
-   Range's: no Method of a Range's binds yet, its own methods' either.) */
+   Hash's map and a Range's inject. The builtin table holds each class's own methods
+   only, so `[1, 2].method(:inject)` found none and raised NameError. */
 int builtin_enumerable_owns(const char *cls, const char *m) {
   int a;
-  if (!cls || !(sp_streq(cls, "Array") || sp_streq(cls, "Hash"))) return 0;
+  if (!cls || !(sp_streq(cls, "Array") || sp_streq(cls, "Hash") || sp_streq(cls, "Range"))) return 0;
   return !builtin_method_known(cls, m) && builtin_enumerable_arity(m, &a);
 }
 
@@ -1128,7 +1134,7 @@ int is_boxed_self_class_name(const char *name) {
    weigh, where a chain of twenty-seven compares cost a Rails application
    ten seconds of its storage phase. */
 static const char *const builtin_reopen_names[] = {
-  "Toplevel", "String", "Integer", "Float", "Symbol", "TrueClass", "FalseClass",
+  "toplevel", "String", "Integer", "Float", "Symbol", "TrueClass", "FalseClass",
   "NilClass", "Array", "Object", "Numeric", "Dir",
   /* runtime value types with a typedef of their own (sp_Range, sp_Time,
      sp_File, sp_Class): a user struct under that name was a C-level
@@ -1524,6 +1530,11 @@ int core_class_value_name_any(const char *m) {
    a builtin class above it, answer m with a method of its own (with
    cmeth, a class method)? Every name the facts carry counts, the
    instance-count rows (Exception#message, ...) included */
+/* The name of the builtin class of cls_id id, NULL for none */
+const char *builtin_class_name_of_id(int id) {
+  const BuiltinClass *r = id ? builtin_class_by_id(id) : NULL;
+  return r ? r->name : NULL;
+}
 int builtin_class_id_answers(int id, const char *m, int cmeth) {
   for (int depth = 0; id && m && depth < 16; id = builtin_class_parent_id(id), depth++) {
     const BuiltinClass *r = builtin_class_by_id(id);
@@ -3417,11 +3428,21 @@ static const LowerRow lower_rows[] = {
      is each_with_object */
   { LR_WITH_OBJECT, "with_object", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, 0, 0, 0, 0,
     "each_with_object", "builtins/enumerable" },
+  /* Socket.getifaddrs: builtins/socket_ifaddr.rb defines it, with Socket::Ifaddr */
+  { LR_GETIFADDRS, "getifaddrs", LR_RECV_CONST, "Socket", NULL, NULL, 0, 0, LR_NO_BLOCK, 0, 0, 0,
+    "getifaddrs", "builtins/socket_ifaddr" },
   /* to_set is Set.new(recv.to_a) */
   { LR_TO_SET, "to_set", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, "Set", "set" },
   /* e.backtrace_locations: Locations of the frames e.backtrace answers */
   { LR_BT_LOCATIONS, "backtrace_locations", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_NO_BLOCK, 0, 0, 0,
     "__sp_backtrace_locations", "backtrace_locations" },
+  /* (more of an Enumerator's walks: uniq's, sort_by's and zip's blocks take each value as it is made) */
+  { LR_ENUM_WALK, "uniq", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
+    "__enumw_uniq", "builtins/enumerator" },
+  { LR_ENUM_WALK, "sort_by", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
+    "__enumw_sort_by", "builtins/enumerator" },
+  { LR_ENUM_WALK, "zip", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
+    "__enumw_zip1", "builtins/enumerator" },
 };
 #define LOWER_ROW_N ((int)(sizeof lower_rows / sizeof lower_rows[0]))
 
@@ -3693,7 +3714,7 @@ int synth_stands_for(const char *name, int i, const char **proto) {
     { "__noarg to_s",    noarg_to_s,    (int)(sizeof noarg_to_s / sizeof noarg_to_s[0]) },
     { "__noarg inspect", noarg_inspect, (int)(sizeof noarg_inspect / sizeof noarg_inspect[0]) },
     { "__enum_to_a",     enum_to_a,     (int)(sizeof enum_to_a / sizeof enum_to_a[0]) },
-    { "__to_enum_each",  to_enum_each,  (int)(sizeof to_enum_each / sizeof to_enum_each[0]) },
+    { "__to_enum#each",  to_enum_each,  (int)(sizeof to_enum_each / sizeof to_enum_each[0]) },
   };
   if (!name || i < 0) return 0;
   for (size_t k = 0; k < sizeof tbl / sizeof tbl[0]; k++) {
@@ -3714,6 +3735,28 @@ int is_toplevel_const_name(const char *n) {
   if (BN_TEST(t, BN_TOPLEVEL_CONST_NAME) || BN_TEST(t, BN_STDLIB_CONST_NAME)) return 1;
   return builtin_class_id(n) != 0 || is_builtin_class_name(n) || is_builtin_module_name(n) ||
          is_builtin_exception_name(n);
+}
+
+/* A String can already have an ID before any program name is seen.
+   Reuse the core constant and method tables. The syntax spellings
+   below are the ones in Symbol.all_symbols on a normal CRuby 4.0.10
+   startup (which leaves "if" and "do" uninterned). */
+int builtin_interned_name(const char *n) {
+  static const char *const syntax_ids[] = {
+    "\"", "#", "&&", "&.", "'", "(", ")", ",", ".", "..", "...", ":", "::", ";", "=", "?", "@",
+    "[", "\\", "]", "{", "||", "}",
+    "__ENCODING__", "__FILE__", "__LINE__", "BEGIN", "END", "alias", "and", "begin", "break",
+    "case", "class", "def", "defined?", "else", "elsif", "end", "ensure", "false", "for", "in",
+    "module", "next", "nil", "not", "or", "redo", "rescue", "retry", "return", "self", "super",
+    "then", "true", "undef", "unless", "until", "when", "while", "yield", NULL
+  };
+  if (n && *n == '$') {
+    /* Remaining IDs in CRuby's global_variables and the lone '$' ID. */
+    static const char *const extra[] = { "$", "$&", "$'", "$`", "$+", "$=", "$-d", "$-v", "$-w", NULL };
+    return is_checked_gvar_name(n) || is_runtime_gvar_name(n + 1) || builtin_name_in(n, extra);
+  }
+  return n && (bn_has(n, BN_TOPLEVEL_CONST_NAME) || core_method_name_any(n) ||
+               core_class_value_name_any(n) || builtin_name_in(n, syntax_ids));
 }
 
 /* A builtin ancestor with no constants of its own (CRuby 4.0's
@@ -4058,7 +4101,7 @@ int is_pure_numeric_const(const char *mod, const char *name) {
    the result (`first(0)` is [], `first(-1)` and `each_slice(0) { }` an
    ArgumentError), but for the methods that hand the argument on. */
 int enum_call_runs_each_first(const NodeTable *nt, int id) {
-  static const char *const lazy[] = { "chunk", "chunk_while", "slice_when", "slice_before", "slice_after", "lazy", NULL };
+  static const char *const lazy[] = { "chain", "chunk", "chunk_while", "slice_when", "slice_before", "slice_after", "lazy", NULL };
   static const char *const eager[] = { "to_a", "entries", "first", "min", "max", "minmax", "sum", "count", "include?",
     "member?", "sort", "tally", "none?", "any?", "all?", "one?", "to_h", "to_set", "uniq", "inject", "reduce", NULL };
   /* (the predicates' pattern, `any?(1)`, is only compared with what each yields) */
@@ -4066,12 +4109,23 @@ int enum_call_runs_each_first(const NodeTable *nt, int id) {
     "find", "detect", "any?", "all?", "none?", "one?", NULL };
   const char *name = nt_str(nt, id, "name");
   int ar;
-  if (!name || !builtin_enumerable_arity(name, &ar)) return 0;
+  if (!name) return 0;
+  /* The Method wrapper table omits each_with_object. A direct call
+     with a block passes its one memo through without inspecting it. */
+  if (sp_streq(name, "each_with_object")) ar = 1;
+  else if (!builtin_enumerable_arity(name, &ar)) return 0;
   int blk = nt_ref(nt, id, "block"), in_lazy = 0, in_eager = 0, in_hands = 0;
   for (int i = 0; lazy[i]; i++) in_lazy |= sp_streq(name, lazy[i]);
   for (int i = 0; eager[i]; i++) in_eager |= sp_streq(name, eager[i]);
   for (int i = 0; hands_on[i]; i++) in_hands |= sp_streq(name, hands_on[i]);
   int ac = 0; const int *av = nt_call_args(nt, id, &ac);
+  if (ar >= 0 && ac != ar) return 0;
+  if (nt_argv_has(nt, av, ac, NT_ARG_SPLAT | NT_ARG_FORWARDING | NT_ARG_KEYWORDS)) return 0;
+  /* &expr can be nil, leaving a blockless call that returns an
+     Enumerator. A blockless reduction checks its operator first. */
+  int block = blk >= 0 && nt_kind(nt, blk) == NK_BlockNode;
+  if (!block && is_reduce_alias(name)) return blk < 0 && ac == 1;
+  if (!block && blk >= 0 && !in_eager) return 0;
   /* (find_index(obj) only compares obj with what each yields) */
   if (blk < 0 && ac == 1 && sp_streq(name, "find_index")) return 1;
   if (blk >= 0 ? in_lazy : !in_eager) return 0;
@@ -4094,6 +4148,10 @@ int enum_call_no_each_form(const NodeTable *nt, int id, const char **msg) {
   if (!name) return ENE_NONE;
   int blk = nt_ref(nt, id, "block");
   int ac = 0; const int *av = nt_call_args(nt, id, &ac);
+  if (blk < 0 && ac == 0 && is_reduce_alias(name)) {
+    *msg = "wrong number of arguments (given 0, expected 1..2)";
+    return ENE_ARGERR;
+  }
   int lit = ac == 1 && nt_kind(nt, av[0]) == NK_IntegerNode;
   long long n = lit ? nt_int(nt, av[0], "value", 0) : 0;
   if (lit && (sp_streq(name, "each_slice") || sp_streq(name, "each_cons")) && n <= 0) {

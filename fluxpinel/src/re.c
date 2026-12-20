@@ -334,6 +334,7 @@ static uint64_t fx_re_timeout_ns;
 static int fx_re_class(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, sp_RbVal *out) {
   FxClass *k = fx_class_value(r);
   if (!k || strcmp(k->name, "Regexp")) return 0;
+  if (FX_IS("try_convert")) return fx_try_convert_call(argc, argv, "to_regexp", "Regexp", fx_is_regexp, out);
   if ((FX_IS("new") || FX_IS("compile")) && argc >= 1) {
     if (fx_is_kwhash(argv[argc - 1])) argc--;   /* timeout: has no effect */
     if (argc < 1 || argc > 2) return 0;
@@ -533,7 +534,7 @@ static int fx_re_subst_each(sp_RbVal r, const char *name, sp_RbVal pv, sp_RbVal 
     int b = caps[0], e = caps[1];
     fx_re_subst_piece(&st, acc, s + pos, (size_t)(b - pos), sbin);
     sp_re_set_last_match(pat, s, caps, n);
-    m = fx_new_string((const uint8_t *)s + b, (size_t)(e - b));
+    m = fx_new_string_like(s, (const uint8_t *)s + b, (size_t)(e - b));
     if (blk) v = fx_y1(blk, m);
     else v = fx_send(hash, "[]", 1, &m);
     FX_STOP();
@@ -596,13 +597,13 @@ static int fx_re_scan_each(sp_RbVal r, sp_RbVal pv, const FxBlock *blk, sp_RbVal
     sp_re_set_last_match(pat, s, caps, n);
     int pairs = (n > 64 ? 64 : n) / 2;
     if (pairs <= 1) {
-      v = fx_new_string((const uint8_t *)s + caps[0], (size_t)(caps[1] - caps[0]));
+      v = fx_new_string_like(s, (const uint8_t *)s + caps[0], (size_t)(caps[1] - caps[0]));
     } else {
       sp_PolyArray *row = sp_PolyArray_new();
       v = sp_box_poly_array(row);
       for (int g = 1; g < pairs; g++)
         sp_PolyArray_push(row, caps[g * 2] < 0 ? sp_box_nil()
-                                               : fx_new_string((const uint8_t *)s + caps[g * 2],
+                                               : fx_new_string_like(s, (const uint8_t *)s + caps[g * 2],
                                                                  (size_t)(caps[g * 2 + 1] - caps[g * 2])));
     }
     last = pos;
@@ -826,7 +827,7 @@ static int fx_re_grep(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, co
    handles the call. */
 static int fx_re_call(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                         sp_RbVal *out) {
-  if (r.tag == SP_TAG_CLASS) return !blk && fx_re_class(r, name, argc, argv, out);
+  if (r.tag == SP_TAG_CLASS) return (!blk || FX_IS("try_convert")) && fx_re_class(r, name, argc, argv, out);
   /* obj !~ x is the negation of obj =~ x, for any receiver */
   if (FX_IS("!~") && argc == 1 && !blk) {
     *out = sp_box_bool(!sp_poly_truthy(fx_send(r, "=~", 1, argv)));

@@ -105,6 +105,7 @@ const char *sp_bytestr(const char *hay, size_t hn, const char *need, size_t nn);
 int sp_utf8_set_has(const uint32_t*cps,size_t n,uint32_t cp);
 uint32_t sp_uc_toupper(uint32_t cp);
 uint32_t sp_uc_tolower(uint32_t cp);
+sp_bool sp_uc_upper_or_title(uint32_t cp);
 /* the kinds of sp_uc_special_of */
 enum { SP_UC_UPPER = 0, SP_UC_LOWER = 1, SP_UC_FOLD = 2, SP_UC_TITLE = 3, SP_UC_SWAP = 4 };
 int sp_uc_special_of(int k, uint32_t cp, uint32_t to[3]);
@@ -122,6 +123,7 @@ const char*sp_str_concat4(const char*a,const char*b,const char*c,const char*d);
 const char*sp_str_concat_arr(const char *const *parts,int n);
 const char*sp_str_inspect(const char*s);
 const char *sp_str_quote_unprintable(const char *s, size_t n, int bin);
+sp_bool sp_const_name_p(const char *s);
 sp_bool sp_sym_plain_name_p(const char *p, sp_bool allow_suffix);
 sp_bool sp_sym_simple_p(const char *n);
 const char *sp_sym_inspect_name(const char *name);
@@ -314,7 +316,7 @@ sp_oint sp_str_rindex_opt(const char *s, const char *sub);
    dereference NULL on either side. nil-vs-string equality is false in
    Ruby; nil == nil is true, so falling back to pointer equality on the
    NULL path covers both. */
-static SP_NOINLINE int sp_str_eq_slow(const char *a, const char *b) {
+static SP_O0_INLINE SP_NOINLINE int sp_str_eq_slow(const char *a, const char *b) {
   /* (the callers test NULL first; said again here so a constant-propagated
      copy of a NULL operand at -O2 is not read through by -Wnonnull) */
   if (!a || !b) return a == b;
@@ -354,7 +356,7 @@ static inline int sp_str_eq(const char *a, const char *b) {
 }
 /* The key compare of a Hash's probe loop. Kept out-of-line so sp_str_probe_eq
    keeps only the same-pointer check inline. */
-static SP_NOINLINE int sp_str_key_eq(const char *a, const char *k) {
+static SP_O0_INLINE SP_NOINLINE int sp_str_key_eq(const char *a, const char *k) {
   if (!a || !k || *a != *k) return 0;
   if (sp_str_has_hdr(a) && sp_str_has_hdr(k)) {
     const sp_str_hdr *ha = ((const sp_str_hdr *)(a - 1)) - 1;
@@ -486,7 +488,7 @@ static inline int sp_str_fd_hash_kept(const char*s){
    read -- stays tiny and doesn't bloat every call site's code layout. A
    String that goes on past a NUL is hashed by sp_str_hash_miss_nul, a tail
    call, so this function calls nothing and needs no frame. */
-static SP_NOINLINE uint64_t sp_str_hash_miss_nul(const char*s,unsigned char m){
+static SP_O0_INLINE SP_NOINLINE uint64_t sp_str_hash_miss_nul(const char*s,unsigned char m){
   /* Whether the hash may be kept is decided before the walk: frozenness
      is monotonic, so a payload kept now is immutable for the whole walk,
      where deciding after it would cache a pre-freeze (or torn) hash on a
@@ -501,7 +503,7 @@ static SP_NOINLINE uint64_t sp_str_hash_miss_nul(const char*s,unsigned char m){
   sp_str_hash_word_store(hd,stored);
   return stored;
 }
-static SP_NOINLINE uint64_t sp_str_hash_miss(const char*s,unsigned char m){
+static SP_O0_INLINE SP_NOINLINE uint64_t sp_str_hash_miss(const char*s,unsigned char m){
   int keep=m!=0xf9&&(m!=0xfd||sp_str_fd_hash_kept(s));
   size_t n=strlen(s);
   /* one marker test for the three questions a header answers: whether the
@@ -551,5 +553,6 @@ sp_RbVal sp_str_index_poly(const char *s, const char *sub);
 sp_RbVal sp_str_index_from_poly(const char *s, const char *sub, sp_int start);
 sp_RbVal sp_str_rindex_poly(const char *s, const char *sub);
 sp_PolyArray *sp_str_lines_poly(const char *s);
+const char *sp_str_html_escape(const char *s);
 
 #endif /* SP_STR_H */

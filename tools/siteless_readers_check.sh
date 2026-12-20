@@ -38,15 +38,20 @@ cd "$ROOT" || exit 2
 # slots it hands its boxed arguments to.
 # object_cmp_ops_dispatched: whether Object's reopening opens only the comparisons the binop table's Object arms
 # dispatch, a survey of the program's Object asked once per program with no call behind it.
+# pf_implied_version_wanted: a yielding deconstruct can also run through the program-wide array dispatcher
+# (user_deconstruct_scope). Hash patterns call deconstruct_keys at their own site with the requested keys.
+# cr_live_reach_as: the liveness survey's reach of the parent method a singleton class's method delegates to, the
+# same no-site ask sg_delegate_scope makes (the singleton-override readers above), so that the delegate it names is
+# emitted.
 FUNCS="
+src/analyze.c:cr_live_reach_as
 src/analyze_infer.c:class_any_cmethod_eqq
 src/analyze_util.c:class_coerce_emittable
-src/codegen.c:emit_cls_user_display_hooks
+src/codegen.c:emit_class_user_dispatch
 src/codegen.c:emit_builtin_cls_reopen_display
 src/codegen.c:emit_exc_reinit_dispatch
 src/codegen.c:emit_struct_default_inspect
 src/codegen.c:obj_arm_calls_own_inspect1
-src/codegen.c:obj_deconstruct_keys_method
 src/codegen.c:pp_prints_by_rt
 src/codegen.c:user_deconstruct_scope
 src/compiler.c:prog_has_cls_user_display
@@ -55,6 +60,7 @@ src/analyze.c:synth_enum_to_a
 src/analyze.c:synth_enum_stream
 src/analyze.c:synth_state_dumps
 src/analyze.c:synth_struct_each
+src/analyze.c:struct_iter_written
 src/analyze.c:synth_to_enum_generators
 src/analyze.c:bsu_own_method
 src/analyze.c:desugar_builtin_method_obj
@@ -108,6 +114,7 @@ src/analyze.c:oa_copy_name
 src/codegen.c:builtin_display_mi
 src/codegen_call_class.c:emit_refl_im_params
 src/analyze_util.c:class_value_bind_call_target
+src/call_plan.c:cplan_bind_attr_helper
 src/call_plan.c:cplan_to_ary_entries
 src/call_plan.c:cplan_value_to_ary
 src/codegen.c:emit_kconv_bridge
@@ -119,6 +126,7 @@ src/analyze_desugar.c:reduce_sym_split_by_owner
 src/analyze_pass.c:bare_call_on_class
 src/analyze_desugar.c:dsend_class_names
 src/codegen.c:object_cmp_ops_dispatched
+src/analyze.c:pf_implied_version_wanted
 src/analyze_desugar.c:desugar_quant_callable_pattern
 "
 PRIM='comp_(method_in_class|cmethod_in_class|method_in_chain|cmethod_in_chain|self_method_in_chain|method_index|main_method|included_method_index|reader_in_chain|writer_in_chain|is_undeffed_in_chain|method_vis_in_chain)[[:space:]]*([(]|$)'

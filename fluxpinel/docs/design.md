@@ -1411,14 +1411,16 @@ option `--select`.
     `autoload` whose path is no string literal. The other sign is a read
     of the place of the file (`__dir__`, `__FILE__`), as for a data file
     beside lib. spinel compiles such a line, and its binary then needs
-    the gem on the machine. For such a gem, the command shows the line,
-    and the interpreter runs all of the program.
+    the gem on the machine. For such a gem, a compile with no `--select`
+    shows the line, and the interpreter runs all of the program.
   - The table of a binary with the interpreter has each file of the
     directory of a gem, under `/@fluxpinel/gems/GEM-VERSION`. The lib
     directories are in the `$LOAD_PATH` of the binary. `File.open` reads
     a file of the table, so a gem reads a data file of its own.
-  - With `--select`, a program that requires a gem has no choice of
-    places: the interpreter runs all of the program.
+  - With `--select`, the files of the gems are files of the choice
+    (section 3.3.22). A gem that needs its files when the program runs
+    goes to the choice too. The interpreter runs the `autoload`, and
+    spinel compiles the rest of the gem.
 - **The name of the binary.** With no `-o`, it is the name of the file
   with no `.rb`. The command fails before it runs spinel when the binary
   is the Ruby file itself: the binary replaces a file of its name. The
@@ -1536,6 +1538,8 @@ spinel refuses. spinel compiles the rest of the program. With no
     is the tool of a rule.
   - `consts.rb` adds the statements that give the constants of the
     program to the interpreter.
+  - `undefined.rb` gives the interpreter the reads of a constant that
+    the program defines nowhere.
   - `stage.rb` holds the files that spinel reads.
   - `Select.run` runs the rounds.
 - **The Integer of the interpreter.** The native part of a binary with
@@ -1634,6 +1638,77 @@ spinel refuses. spinel compiles the rest of the program. With no
   - The command tells that limit on the line of the place.
   - The rule leaves a `define_method` with no block of its own, such as
     one with `&blk`. Such a body can be a block of the compiled part.
+- **The rule of `autoload`.** spinel compiles an `autoload` whose path
+  the program makes when it runs. The binary of spinel then fails at a
+  read of the constant: native code runs no Ruby file. spinel refuses
+  no such line, so the build names them itself.
+  - The build finds each such line in the files of the gems that the
+    program requires (`lib/fluxpinel/xpin/gems.rb`). The sign is a
+    second argument that is no string literal.
+  - A program with such a line goes to the choice with no run of spinel
+    alone. The choice starts with the lines, before the first round.
+  - The rule gives the call to the interpreter with `eval_with.rb`. The
+    interpreter then has the `autoload`, and it loads the file at the
+    first read of the constant.
+  - The rule leaves an `autoload` with a string literal as its path.
+    spinel resolves such a path when it compiles.
+  - The build does not look for such a line in a file of the user.
+  - An `autoload` that spinel resolves is no such line, whatever its
+    second argument is. `File.expand_path("words/list", __dir__)` is such
+    an argument. The load graph has a site for the line, and the file is
+    a file of the program.
+  - The rule is for a constant with a value of a builtin class, such as
+    a Regexp or a String. Such a value is the same on the two sides.
+  - A class or a module of the file is one of the interpreter alone. The
+    compiled part makes no object of it and calls no method of it.
+    spinel warns of some reads of such a class and not of the other
+    ones, such as a superclass.
+  - The build thus looks at the files that such an `autoload` can load
+    (`loaded.rb`). They are the Ruby files of the lib directories of the
+    gems that spinel does not compile. The build names the classes and
+    modules that those files define and that no compiled file defines.
+    A read of such a name in a compiled file ends the choice.
+  - Such a definition is a `class`, a `module`, or a constant with a
+    value of `Struct.new`, `Class.new`, `Module.new` or `Data.define`.
+    A compiled file defines the same class when it has the same path
+    from the top level, such as `Words::Base`.
+  - A module before the `::` of a path is no such read
+    (`Words` in `Words::LIST`). The read of the path goes to the
+    interpreter as a whole.
+  - The check compares last names. A class of another module with the
+    same name thus ends the choice too.
+  - A limit stays. The value of a constant of the file can be an object
+    of a class of the file. The compiled part reads the constant, and a
+    call of a method of the object fails there.
+- **A constant of the interpreter alone.** The code that the
+  interpreter runs can define a constant: the file of a `load`, or the
+  file of an `autoload`. The compiled part does not have such a
+  constant. spinel warns at one read of it
+  (`uninitialized constant NAME: defined nowhere in the program`), and
+  its binary raises `NameError` at each read.
+  - In a program with a place for the interpreter, each read of such a
+    constant goes to the interpreter (`undefined.rb`).
+    `Words::LIST` becomes
+    `::Fluxpinel.eval_with(self, "Scope", "Words::LIST", nil, nil, PATH, LINE)`.
+  - The interpreter reads the constant with the classes and modules
+    around the place. An `autoload` of the constant runs there. A
+    constant that the interpreter does not have raises `NameError`.
+  - spinel names the constant as the program names it. The reads are
+    the nodes with that text, in each file of the program. A read of a
+    constant under such a constant goes to the interpreter as a whole.
+  - The rewrite of the reads comes before the rules of a round. A
+    refusal can come from such a read, as spinel does not know the type
+    of its value. Such a refusal thus waits for the next run.
+  - The operand of `defined?` stays as it is. So does the name of a
+    class or of a module in its definition.
+  - spinel warns in the same way of a constant that the program
+    assigns, when it does not know the type of the value.
+    `LIST = Words::ALL.sort` is such an assignment, with `Words::ALL` a
+    constant of the interpreter alone. spinel then names `LIST`, and the
+    interpreter does not have it. A program with such an assignment has
+    no choice.
+  - A call of `const_get` with the name of such a constant stays in the
+    compiled part, and raises `NameError`.
 - **The constants.** spinel keeps a constant of the program in a C
   variable, and no table of the kernel names it. The first round with a
   rewrite thus adds a statement after each assignment of a constant
@@ -1662,8 +1737,13 @@ spinel refuses. spinel compiles the rest of the program. With no
   - The choice does not find the node of a place.
   - The line of a place has two nodes that the rule can take.
   - spinel refuses a place in a file that is not a file of the program.
+  - spinel does not keep a constant that the program assigns, as the
+    value comes from a constant of the interpreter alone.
+  - A compiled file reads a class or a module of a file that an
+    `autoload` of a path of the run can load.
   - spinel fails on the rewritten program.
-  - A file of the program is not under the directory of the command.
+  - A file of the program is not under the directory of the command,
+    and is no file of a gem.
   - The path of the main file is not a path from that directory, or it
     has a `..` or a link.
 - **The stage.** The choice changes no file of the user. spinel reads the
@@ -1679,6 +1759,34 @@ spinel refuses. spinel compiles the rest of the program. With no
   - The main file is a copy from the start. It gets
     `require "fluxpinel"` before its first statement, on the line of
     that statement.
+- **The gems of RubyGems.** The files of the gems that the program
+  requires are files of the choice, so a rule takes a place in a gem.
+  - The directory of the gem `GEM-VERSION` is `.gems/GEM-VERSION` in the
+    stage. spinel takes the lib directories of the stage with `-I`, so a
+    require of a name of a gem finds the file of the stage.
+  - A file of the user under `.gems` of the directory of the command
+    ends the choice.
+  - The table of the binary has each file of the directories of the
+    gems, and `$LOAD_PATH` has their lib directories, as in a binary
+    with no `--select` (section 3.3.21). A file of a gem in the native
+    part is loaded from the start: a require of it from the interpreter
+    runs nothing.
+  - The directories of the build go in `$LOAD_PATH` when the
+    interpreter starts (`fx_start_steps`, `src/main.c`). A file that the
+    interpreter runs from the top level of the native part thus
+    requires a gem. The native part gives the runtime its own
+    directories before that, for a require of a name that the program
+    makes when it runs.
+  - A file of a gem in the native part has its place on the machine of
+    the build as `__dir__` and `__FILE__`. A read of a data file by such
+    a path reads the disk, and not the table. A path of an `autoload`
+    that the gem makes from its place names the disk too. The binary
+    thus needs the gem at the same path when it runs. The command tells
+    the first such line, and the count of the lines.
+  - `--select` thus gives up a property of the binary for such a gem. A
+    compile with no `--select` makes a binary that needs no gem on the
+    machine: the interpreter runs all of the program, and reads each
+    file of the gem from the table (section 3.3.21).
 - **The paths of a copy.** spinel makes `__FILE__` and `__dir__` from
   the real path of the file that it reads. A copy thus gets the two as
   text: the path of the file of the user, and its directory
@@ -1721,6 +1829,35 @@ spinel refuses. spinel compiles the rest of the program. With no
     interpreter (section 3.5).
   - The limits of the boundary apply to the code that the interpreter
     runs (sections 3.6.3 and 3.6.6).
+- **`--ext-class A,B`.** The user names the classes of the table of the
+  methods that the interpreter calls (section 3.6.6).
+  - With no option, the table has all classes. Each public method is
+    then a root of the program for spinel. spinel also compiles a method
+    that the program does not call, and no rule takes a refusal in such
+    a method.
+  - With the option, the table has the named classes only. spinel
+    compiles a method of another class only when the program calls it.
+  - The code that the interpreter runs then calls no method of another
+    class of the native part. Such a call raises NoMethodError when the
+    binary runs, and `new` of such a class raises NotImplementedError.
+    `respond_to?` answers false for such a method. The name of the class
+    and the instance variables of its objects stay visible.
+  - The build does not choose the list itself. It does not know what
+    the code of the interpreter calls, and a wrong list is a failure at
+    the run. A program with no option gives the right answer in all
+    cases.
+  - When the choice ends at a refusal with no rule, the build runs
+    spinel once more with the classes and modules around the places for
+    the interpreter (`select/table.rb`). When spinel compiles the
+    program so, the command tells that list. The list is where the user
+    starts, and the user is the judge of it.
+  - The command tells no list when the refusal comes before the choice
+    has a place for the interpreter. The user can name classes all the
+    same.
+  - A name takes no `::` at its start, so a class of the top level has
+    no name here when a class in a module has the same last name.
+  - spinel fails for a name that is no class of the program, and the
+    command tells it as the reason for no choice.
 - **`--rewritten DIR`.** The stage is the new directory `DIR`, and the
   command leaves it there. The command fails when `DIR` exists.
 - **`--dry-run`.** The command stops after the choice and makes no
@@ -2183,7 +2320,8 @@ same program runs there for the answer of a test.
   from its source (section 3.3.19).
 - `--ext-class all` makes each public method a root of the program.
   spinel can then refuse a program that it compiles with no flag. Name
-  the classes in that case (`KERNEL_EXT_CLASS`).
+  the classes in that case (`KERNEL_EXT_CLASS` of `make host`,
+  `--ext-class` of `xpin compile --select`).
 - The kernel names only its own classes in `sp_class_to_s`.
   `kernel_prelude.h` works around this.
 - For a builtin class that the kernel reopens (`class Object`),

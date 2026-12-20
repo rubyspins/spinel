@@ -137,7 +137,7 @@ static int emit_op_template(Compiler *c, const BopCtx *x, Buf *b) {
   }
   /* the plain form of a sub! / gsub! named in g_sub_bang_id enters the
      runtime through its wrapper (sub_bang_reenters) */
-  if (g_sub_bang_id == x->id) {
+  if (g_sub_bang.id == x->id) {
     if (sp_streq(tmpl, "sp_str_sub($r, $s0, $s1)")) tmpl = "sp_str_sub_own($r, $s0, $s1)";
     else if (sp_streq(tmpl, "sp_str_gsub($r, $s0, $s1)")) tmpl = "sp_str_gsub_own($r, $s0, $s1)";
   }
@@ -592,12 +592,17 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_HASH_KEY] = emit_op_hash_key,
   [BOPE_HASH_DEFAULT] = emit_op_hash_default,
   [BOPE_HASH_KEYS] = emit_op_hash_keys,
+  [BOPE_HASH_DIG] = emit_op_hash_dig,
+  [BOPE_ENV_VALUES_AT] = emit_op_env_values_at,
+  [BOPE_HASH_VALUES_AT] = emit_op_hash_values_at,
+  [BOPE_HASH_SUBSET] = emit_op_hash_subset,
   [BOPE_HASH_FETCH] = emit_op_hash_fetch,
   [BOPE_HASH_TO_S] = emit_op_hash_to_s,
   [BOPE_HASH_COMPACT_BANG] = emit_op_hash_compact_bang,
   [BOPE_HASH_REHASH] = emit_op_hash_rehash,
   [BOPE_HASH_REPLACE] = emit_op_hash_replace,
   [BOPE_HASH_SET_DEFAULT] = emit_op_hash_set_default,
+  [BOPE_HASH_MERGE_SOURCES] = emit_op_hash_merge_sources,
   [BOPE_HASH_MERGE_BANG_MANY] = emit_op_hash_merge_bang_many,
   [BOPE_HASH_SHIFT] = emit_op_hash_shift,
   [BOPE_HASH_DELETE] = emit_op_hash_delete,
@@ -649,6 +654,12 @@ static int (*const bop_emitters[BOPE__COUNT])(Compiler *, const BopCtx *, Buf *)
   [BOPE_ARRAY_DIG_N] = emit_op_array_dig_n,
   [BOPE_ARRAY_SUM1] = emit_op_array_sum1,
   [BOPE_ARRAY_CONCAT] = emit_op_array_concat,
+  [BOPE_ARRAY_BLOCK_INDEX] = emit_op_array_block_index,
+  [BOPE_ARRAY_DELETE] = emit_op_array_delete,
+  [BOPE_ARRAY_EACH_INDEX] = emit_op_array_each_index,
+  [BOPE_ARRAY_EXTREME] = emit_op_array_extreme,
+  [BOPE_ARRAY_FIND] = emit_op_array_find,
+  [BOPE_ARRAY_PREPEND] = emit_op_array_prepend,
   [BOPE_ARRAY_INDEX_V] = emit_op_array_index_v,
   [BOPE_ARRAY_CYCLE_ENDLESS] = emit_op_array_cycle_endless,
   [BOPE_ARRAY_SLICE_GROUPS] = emit_op_array_slice_groups,
@@ -743,9 +754,15 @@ int emit_kernel_fn(Compiler *c, int id, int recv, const char *name, int stage, B
   /* a receiverless call a method on the self's chain owns is that method's (cplan_kernel_fn's KF_NONE), but for
      the parser's END, Kernel's whatever the program defines: the one ownership check of Kernel's emitters */
   if (recv < 0 && !nt_int(c->nt, id, "end_once", 0) &&
-      (cplan_kernel_owned(c, id, g_ie_class_id, g_emitting_class_id) ||
-       cplan_kernel_undef_at(c, id, g_ie_class_id, g_emitting_class_id)))
+      (cplan_kernel_owned(c, id, g_cg.self.ie_class_id, g_cg.self.emitting_class_id) ||
+       cplan_kernel_undef_at(c, id, g_cg.self.ie_class_id, g_cg.self.emitting_class_id)))
     return 0;
+  /* (...and a block-carrying one the plan gives a top-level def, `def sleep(n, &b)` called `sleep(2) { }`: the
+     def's, which the call arm emits as for any name) */
+  if (recv < 0 && nt_ref(c->nt, id, "block") >= 0 && !nt_int(c->nt, id, "end_once", 0)) {
+    CallPlan up = cplan_user(c, id);
+    if (up.mi >= 0 && up.mi < c->nscopes && c->scopes[up.mi].class_id < 0 && !c->scopes[up.mi].is_cmethod) return 0;
+  }
   /* a send whose target is Kernel's function (cplan_send_kernel_fn) is the bare call, after its receiver, which runs
      first where it runs something */
   int send = recv >= 0 && cplan_send_kernel_fn(c, id);
