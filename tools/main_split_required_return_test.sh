@@ -1,8 +1,7 @@
 #!/bin/sh
 # main_body_split cuts a large top level into parts so that the C compiler
 # sees small functions; GCC's constant propagation grows with calls times
-# setjmps in one function, and a 4,000-line top level with 18 setjmps took
-# over 15 minutes. A `return` at the top level keeps it whole. A `return`
+# setjmps in one function. A `return` at the top level keeps it whole. A `return`
 # in a method of a file required in a branch that analysis drops
 # (`if defined?(X)`) is not one: that method is never defined, so its
 # nodes keep scope 0. Checks that such a program is split and that a real
@@ -33,11 +32,11 @@ stmts() {
 
 parts() {
   if ! "$SPINEL" "$tmp/$1.rb" -c -o "$tmp/$1.c" > "$tmp/$1.log" 2>&1; then
-    tail -5 "$tmp/$1.log"
-    echo "main-split-required-return-test: FAIL ($1.rb did not compile)"
+    tail -n 5 "$tmp/$1.log" >&2
+    echo "main-split-required-return-test: FAIL ($1.rb did not compile)" >&2
     exit 1
   fi
-  grep -c '_sp_main_part_[0-9]*(void)[ ]*{' "$tmp/$1.c" || true
+  awk '/_sp_main_part_[0-9]+[(]void[)][ ]*[{]/ { n++ } END { print n+0 }' "$tmp/$1.c"
 }
 n=$(parts dead)
 [ "$n" -gt 1 ] || { echo "main-split-required-return-test: FAIL (dead.rb not split: $n parts)"; exit 1; }

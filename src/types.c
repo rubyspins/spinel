@@ -49,15 +49,15 @@ static const PolyFace ty_poly_face_tbl[] = {
      narrowing to sp_int truncated a Bignum; they answer by the box's tag now
      (sp_poly_int_*, #4665) */
   {"times", PF_INT, 0, 0, 1}, {"upto", PF_INT, 1, 1, 1}, {"downto", PF_INT, 1, 1, 1},
-  {"step", PF_INT | PF_FLOAT, 0, 2, 1},   /* no limit: the endless Integer walk (the Float arm declines it) */
+  {"step", PF_INT | PF_FLOAT | PF_RATIONAL, 0, 2, 1},   /* no limit: the endless Integer walk (the Float arm declines it) */
   /* the blockless form materializes the sequence the way the typed
      emitters do (an Integer or a Float array), boxed since the arms
      disagree, so `.to_a` / `.map` read it as the Enumerator's answer (#4779);
      an Integer or Float Range's step(n) materializes the same way */
-  {"step", PF_INT | PF_FLOAT | PF_RANGE | PF_FRANGE, 1, 2, 0},
+  {"step", PF_INT | PF_FLOAT | PF_RATIONAL | PF_RANGE | PF_FRANGE, 1, 2, 0},
   /* with no argument at all, a step of 1 as an Enumerator: a number's
      endless walk, a Range's members (sp_poly_step_noarg) */
-  {"step", PF_INT | PF_FLOAT | PF_RANGE | PF_FRANGE, 0, 0, 0},
+  {"step", PF_INT | PF_FLOAT | PF_RATIONAL | PF_RANGE | PF_FRANGE, 0, 0, 0},
   /* a String Range's blockless step answers an Enumerator, built by its
      own rows: with no row here a boxed one was a NoMethodError */
   {"step", PF_SRANGE, 0, 1, 0},
@@ -323,6 +323,10 @@ int ty_is_hash(TyKind t) {
   for (unsigned i = 0; i < sizeof hash_tbl / sizeof hash_tbl[0]; i++)
     if (hash_tbl[i].kind == t) return 1;
   return 0;
+}
+int nil_logic_recv_lacks(TyKind t, const char *name) {
+  int op = name && (strcmp(name, "&") == 0 || strcmp(name, "|") == 0 || strcmp(name, "^") == 0);
+  return op && (t == TY_STRING || ty_is_hash(t) || (ty_is_array(t) && strcmp(name, "^") == 0));
 }
 TyKind ty_hash_of(TyKind key, TyKind val) {
   /* Select the Hash by Ruby type. The runtime keeps frozen String
@@ -835,6 +839,13 @@ int ty_recv_builtin_result(const char *name, int argc, TyKind arg0, TyKind arg1,
      confirmed empirically (--emit-types on a direct sample(random: r)):
      a KeywordHashNode literal's inferred type is a Hash kind, not TY_INT,
      so no AST-shape inspection is needed, unlike it first looked. */
+  /* String#<< answers its receiver, a String whatever it appends (an
+     Integer appends a codepoint): `x = (yield.instance_variable_get(:@s)
+     << "?")` on a site whose receiver is a String read out of a box */
+  if (!strcmp(name, "<<") && argc == 1 && recv == TY_STRING) {
+    *out = TY_STRING;
+    return 1;
+  }
   if (!strcmp(name, "sample") && argc == 1 && ty_recv_is_plain_array(recv)) {
     *out = ty_is_hash(arg0) ? ty_array_elem(recv) : recv; return 1;
   }

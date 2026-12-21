@@ -77,19 +77,20 @@ enum {
   PF_RANDOM = 1 << 9,  /* TY_RANDOM */
   PF_TRANGE = 1 << 10, /* TY_TIME_RANGE: a Range of Times (step with a block) */
   PF_ORANGE = 1 << 11, /* TY_OBJ_RANGE: a Range of the program's objects (step with a block) */
-  PF_OWNERS = 0xfff,
-  PF_ARRAY_LIVE = 1 << 23, /* read a boxed Array across yields without copying its elements */
-  PF_MUT      = 1 << 12,  /* mutates the receiver: the result is written back through the box */
-  PF_STR_BANG = 1 << 13, /* String value-form bang: re-enter the plain name, nil when unchanged */
-  PF_STR_SELF = 1 << 14, /* ... but a bang that answers self (succ!/next!): never nil */
-  PF_ARGS_OWN = 1 << 15, /* the arguments must be of the owner's own kind (concat) */
-  PF_VAL_SELF = 1 << 16, /* a mutator whose value is the receiver: the box itself, or for a String the box its variable holds after the write */
-  PF_SAME_OK  = 1 << 18, /* ... and contents that are the receiver's own mean no write, so no frozen check (scrub!) */
-  PF_ENC      = 1 << 19, /* ... and the new contents carry the result's encoding, which a shared handle takes, binary or text (bytesplice) */
-  PF_STR_TYPED = 1 << 20, /* a String bang for a receiver known to be a String (ty_str_typed_bang_flags), whose row is the mutator kind's for a boxed receiver (reverse!, scrub!); PF_STR_SELF on it says it answers self, PF_SAME_OK that an unchanged String is no write */
-  PF_SPREAD   = 1 << 21, /* the owner's typed emitter takes a splat's operand list too (concat, prepend, merge): a call that spreads one re-enters it */
-  PF_SPREAD_ONLY = 1 << 22, /* ... a row for that call alone: a plain one keeps the boxed arm it has (merge) */
-  PF_LAST     = 1 << 17  /* answers only once no poly-receiver emitter of its own has claimed the name */
+  PF_RATIONAL = 1 << 12, /* TY_RATIONAL: an owner beside Integer and Float for the names Numeric gives all three (step) */
+  PF_OWNERS = 0x1fff,
+  PF_ARRAY_LIVE = 1 << 24, /* read a boxed Array across yields without copying its elements */
+  PF_MUT      = 1 << 13,  /* mutates the receiver: the result is written back through the box */
+  PF_STR_BANG = 1 << 14, /* String value-form bang: re-enter the plain name, nil when unchanged */
+  PF_STR_SELF = 1 << 15, /* ... but a bang that answers self (succ!/next!): never nil */
+  PF_ARGS_OWN = 1 << 16, /* the arguments must be of the owner's own kind (concat) */
+  PF_VAL_SELF = 1 << 17, /* a mutator whose value is the receiver: the box itself, or for a String the box its variable holds after the write */
+  PF_SAME_OK  = 1 << 19, /* ... and contents that are the receiver's own mean no write, so no frozen check (scrub!) */
+  PF_ENC      = 1 << 20, /* ... and the new contents carry the result's encoding, which a shared handle takes, binary or text (bytesplice) */
+  PF_STR_TYPED = 1 << 21, /* a String bang for a receiver known to be a String (ty_str_typed_bang_flags), whose row is the mutator kind's for a boxed receiver (reverse!, scrub!); PF_STR_SELF on it says it answers self, PF_SAME_OK that an unchanged String is no write */
+  PF_SPREAD   = 1 << 22, /* the owner's typed emitter takes a splat's operand list too (concat, prepend, merge): a call that spreads one re-enters it */
+  PF_SPREAD_ONLY = 1 << 23, /* ... a row for that call alone: a plain one keeps the boxed arm it has (merge) */
+  PF_LAST     = 1 << 18  /* answers only once no poly-receiver emitter of its own has claimed the name */
 };
 typedef struct {
   const char *name;
@@ -211,6 +212,7 @@ static inline TyKind ty_poly_face_kind(unsigned owner) {
     case PF_RANDOM: return TY_RANDOM;
     case PF_TRANGE: return TY_TIME_RANGE;
     case PF_ORANGE: return TY_OBJ_RANGE;
+    case PF_RATIONAL: return TY_RATIONAL;
   }
   return TY_UNKNOWN;
 }
@@ -220,6 +222,9 @@ int ty_builtin_ivar_less(TyKind t);    /* a builtin value that lays out no ivars
 int ty_bivar_keyed(TyKind t);          /* ...whose ivars the runtime's map can hold */
 int ty_is_numeric(TyKind t);           /* INT, BIGINT, or FLOAT */
 int ty_is_string(TyKind t);            /* TY_STRING. Repr distinguishes handles from byte views. */
+static inline int ty_is_range(TyKind t) {
+  return t == TY_RANGE || t == TY_FLOAT_RANGE || t == TY_STR_RANGE || t == TY_TIME_RANGE || t == TY_OBJ_RANGE;
+}
 static inline int ty_is_int_or_float(TyKind t)       { return t == TY_INT || t == TY_FLOAT; }
 static inline int ty_is_untyped(TyKind t)            { return t == TY_POLY || t == TY_UNKNOWN; }
 static inline int ty_is_nil_or_void(TyKind t)        { return t == TY_NIL || t == TY_VOID; }
@@ -297,6 +302,9 @@ int ty_recv_builtin_result(const char *name, int argc, TyKind arg0, TyKind arg1,
                             int range_has_float_bound, TyKind recv, int promote, TyKind *out,
                             const struct BuiltinOp **row);
 int ty_is_hash(TyKind t);
+/* Does a receiver of type t, which may be nil, lack logic operator name (`&`, `|`, `^`), so that NilClass's
+   answers for nil and the class raises: a String's or a Hash's all three, an Array's `^` */
+int nil_logic_recv_lacks(TyKind t, const char *name);
 /* Object's identity protocol on the native kinds (=== == != equal? eql?
    frozen? freeze, and on the IO family to_s and <=> as well), answered by
    emit_native_object_protocol and typed by infer_call from this ONE decision
@@ -373,12 +381,16 @@ static inline TyKind ty_poly_handle_face(const char *nm) {
     static const char *const ADDRINFO[] = {
       "ip_address", "unix_path", "afamily", "pfamily", "afamily_name",
       "ip_port", "socktype", "protocol", "ipv4?", "ipv6?", "unix?", "ip?",
-      "to_sockaddr", 0 };
+      "to_sockaddr", "inspect_sockaddr",
+      "ipv4_loopback?", "ipv4_multicast?", "ipv4_private?", "ipv6_loopback?",
+      "ipv6_multicast?", "ipv6_linklocal?", "ipv6_sitelocal?", "ipv6_unique_local?",
+      "ipv6_unspecified?", "ipv6_v4compat?", "ipv6_v4mapped?", "ipv6_mc_nodelocal?",
+      "ipv6_mc_linklocal?", "ipv6_mc_sitelocal?", "ipv6_mc_orglocal?", "ipv6_mc_global?", 0 };
     for (int i = 0; ADDRINFO[i]; i++) if (sp_streq(nm, ADDRINFO[i])) return TY_ADDRINFO;
   }
   {
     static const char *const SOCKOPT[] = {
-      "int", "bool", "level", "optname", "family", 0 };
+      "int", "bool", "level", "optname", "family", "linger", 0 };
     for (int i = 0; SOCKOPT[i]; i++) if (sp_streq(nm, SOCKOPT[i])) return TY_SOCKOPT;
   }
   {

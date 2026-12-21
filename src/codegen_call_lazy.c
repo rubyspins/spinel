@@ -119,6 +119,12 @@ static int lazy_alias_write_suppressible_d(Compiler *c, int write, int depth) {
     const char *wn = nt_str(nt, w, "name");
     if (wn && sp_streq(wn, vn) && comp_scope_of(c, w) == sc) return 0;
   }
+  /* nor a method's last statement: the write's value is what the method answers (`def lz; x = a.lazy;
+     end`), and suppressed it answered nil */
+  if (sc && sc->def_node >= 0 && sc->body >= 0) {
+    int bn = 0; const int *bs = nt_arr(nt, sc->body, "body", &bn);
+    if (bs && bn > 0 && bs[bn - 1] == write) return 0;
+  }
   /* every read must be the receiver of a fusion-capable forcing terminal */
   NT_FOREACH_KIND(nt, NK_LocalVariableReadNode, r) {
     const char *rn = nt_str(nt, r, "name");
@@ -385,7 +391,7 @@ int emit_lazy_size_expr(Compiler *c, int id, Buf *b) {
     }
   }
   /* endless source with no bounding take -> Float::INFINITY */
-  if (endless && !has_take) { buf_puts(b, "(1.0/0.0)"); return 1; }
+  if (endless && !has_take) { buf_puts(b, "(SP_FLT(1.0)/SP_FLT(0.0))"); return 1; }
   /* compute source length (INTPTR_MAX sentinel for an endless source; a take
      below reduces it to a finite value -- guaranteed here since has_take). */
   /* build the source-length expression into a local buffer first: an array
@@ -446,7 +452,7 @@ static void emit_lazy_item_binds(Compiler *c, int block, const char *value, cons
   if (np > 1 || (name && block_rest_marker(c, block))) {
     int t = ++g_tmp;
     emit_indent(g_pre, indent);
-    buf_printf(g_pre, "sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d);\n", t, value, t);
+    emit_root_rbval(g_pre, t, value, "\n");
     if (*pair != '0') {
       /* An earlier predicate can shrink a spread Array to one argument. */
       emit_indent(g_pre, indent);
@@ -482,7 +488,7 @@ static void emit_lazy_next_carrier(Compiler *c, int body, int carrier, int inden
   int bn = 0; const int *bb = nt_arr(c->nt, body, "body", &bn);
   char nx[24]; snprintf(nx, sizeof nx, "_t%d", carrier);
   CgLoopState sv_loop = cg_loop_enter();
-  g_ie_next_var = nx; g_ie_res_poly = 1; g_ie_next_ty = TY_UNKNOWN; g_ie_next_handle = 0; g_ie_next_oint = 0;
+  g_cg.loop.next_var = nx; g_cg.loop.res_poly = 1; g_cg.loop.next_ty = TY_UNKNOWN; g_cg.loop.next_handle = 0; g_cg.loop.next_oint = 0;
   emit_indent(g_pre, indent);
   buf_printf(g_pre, "sp_RbVal %s = sp_box_nil(); SP_GC_ROOT_RBVAL(%s);\n", nx, nx);
   emit_indent(g_pre, indent); buf_puts(g_pre, "do {\n");
@@ -535,7 +541,7 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b);
 /* (a source the chain's local keeps is bound to its read for the
    emission, and unbound after it) */
 int emit_lazy_pipeline_expr(Compiler *c, int id, Buf *b) {
-  int mark = g_n_argov;
+  int mark = g_argov.n;
   CgSelfState sv_self = g_cg.self;
   int sv_moves = comp_scope_move_depth();
   int r = emit_lazy_pipeline_expr_1(c, id, b);
@@ -745,7 +751,7 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
   int tres = ++g_tmp;
   if (!is_each) {
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);\n", tres, tres);
+    emit_root_new(g_pre, "sp_PolyArray", tres, "\n");
   }
   /* Per-stage state for the blockless counter stages: evaluate the count once
      into a limit temp and start a zeroed counter, both before the loop. */
@@ -769,8 +775,7 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
       ops[oi].lim = ++g_tmp; emit_indent(g_pre, g_indent);
       buf_printf(g_pre, "sp_int _t%d = %s;\n", ops[oi].lim, ab.p ? ab.p : "0"); free(ab.p);
       ops[oi].cnt = ++g_tmp; emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);\n",
-                 ops[oi].cnt, ops[oi].cnt);
+      emit_root_new(g_pre, "sp_PolyArray", ops[oi].cnt, "\n");
       continue;
     }
     if (ops[oi].kind != OP_TAKE && ops[oi].kind != OP_DROP) continue;
@@ -801,14 +806,14 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
   if (src_is_intarr) {
     Buf sb = expr_buf(c, lazy_src);
     tsrc = ++g_tmp; emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "sp_IntArray *_t%d = %s; SP_GC_ROOT(_t%d);\n", tsrc, sb.p ? sb.p : "0", tsrc); free(sb.p);
+    emit_root_ptr(g_pre, "sp_IntArray", tsrc, sb.p ? sb.p : "0", "\n"); free(sb.p);
   }
   if (src_is_arr) {
     /* snapshot the source's elements boxed (shared element walker) */
     Buf sb = {0};
     emit_boxed(c, lazy_src, &sb);
     tsrc = ++g_tmp; emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "sp_PolyArray *_t%d = sp_enum_items_from(%s); SP_GC_ROOT(_t%d);\n", tsrc, sb.p ? sb.p : "0", tsrc); free(sb.p);
+    emit_root_ptrf(g_pre, "sp_PolyArray", tsrc, "\n", "sp_enum_items_from(%s)", sb.p ? sb.p : "0"); free(sb.p);
   }
 
   int tloop = ++g_tmp, tv = ++g_tmp;
@@ -854,15 +859,14 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
     buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < sp_IntArray_length(_t%d)%s; _t%d++) {\n",
                tloop, tloop, tsrc, limit, tloop);
     emit_indent(g_pre, g_indent + 1);
-    buf_printf(g_pre, "sp_RbVal _t%d = sp_box_oint(sp_IntArray_oget(_t%d, _t%d)); SP_GC_ROOT_RBVAL(_t%d);\n",
-               tv, tsrc, tloop, tv);
+    emit_root_rbvalf(g_pre, tv, "\n", "sp_box_oint(sp_IntArray_oget(_t%d, _t%d))", tsrc, tloop);
   }
   else if (src_is_arr) {
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < _t%d->len%s; _t%d++) {\n",
                tloop, tloop, tsrc, limit, tloop);
     emit_indent(g_pre, g_indent + 1);
-    buf_printf(g_pre, "sp_RbVal _t%d = _t%d->data[_t%d]; SP_GC_ROOT_RBVAL(_t%d);\n", tv, tsrc, tloop, tv);
+    emit_root_rbvalf(g_pre, tv, "\n", "_t%d->data[_t%d]", tsrc, tloop);
   }
   else {
     /* Enumerator source: drive a fresh run one value at a time -- a generator
@@ -873,11 +877,11 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
     Buf sb = expr_buf(c, lazy_src);
     emit_indent(g_pre, g_indent);
     if (src_is_srange)
-      buf_printf(g_pre, "sp_Enumerator *_t%d = sp_poly_lazy_src(sp_box_srange(%s)); SP_GC_ROOT(_t%d);\n", te, sb.p ? sb.p : "(sp_StrRange){0}", te);
+      emit_root_ptrf(g_pre, "sp_Enumerator", te, "\n", "sp_poly_lazy_src(sp_box_srange(%s))", sb.p ? sb.p : "(sp_StrRange){0}");
     else if (src_is_poly)
-      buf_printf(g_pre, "sp_Enumerator *_t%d = sp_poly_lazy_src(%s); SP_GC_ROOT(_t%d);\n", te, sb.p ? sb.p : "sp_box_nil()", te);
+      emit_root_ptrf(g_pre, "sp_Enumerator", te, "\n", "sp_poly_lazy_src(%s)", sb.p ? sb.p : "sp_box_nil()");
     else
-      buf_printf(g_pre, "sp_Enumerator *_t%d = %s; SP_GC_ROOT(_t%d);\n", te, sb.p ? sb.p : "0", te);
+      emit_root_ptr(g_pre, "sp_Enumerator", te, sb.p ? sb.p : "0", "\n");
     free(sb.p);
     /* the walk starts here, where an Enumerator over a
        String handle lays its items out from the String; the walk reads a
@@ -1055,7 +1059,7 @@ static int emit_lazy_pipeline_expr_1(Compiler *c, int id, Buf *b) {
       lazy_stage_value(c, bb[bn - 1], carrier, g_indent + 1, &eb);
       int tfm = ++g_tmp, tfj = ++g_tmp;
       emit_indent(g_pre, g_indent + 1);
-      buf_printf(g_pre, "sp_RbVal _t%d = %s; SP_GC_ROOT_RBVAL(_t%d);\n", tfm, eb.p ? eb.p : "sp_box_nil()", tfm); free(eb.p);
+      emit_root_rbval(g_pre, tfm, eb.p, "\n"); free(eb.p);
       /* a program object answering #to_ary splices as that Array, and one
          whose to_ary gives a non-Array is CRuby's TypeError (the eager
          flat_map's rule) */

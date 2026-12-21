@@ -69,6 +69,7 @@ static int dt_env_mode(void) {
   if (m < 0) { const char *e = getenv("SPINEL_DSEND"); m = !e ? 0 : sp_streq(e, "table") ? 1 : sp_streq(e, "switch") ? 2 : 0; }
   return m;
 }
+int dsend_env_mode(void) { return dt_env_mode(); }
 /* Below that, the table where its C is the smaller. A name a builtin
    answers keeps its case at every send either way; for each other name, a
    send's switch holds about 360 bytes, the table about 840, and the table
@@ -178,7 +179,7 @@ static const char *dt_entry(Compiler *c, int mi, int cls, int *amin, int *amax) 
   ArmProbe ap;
   arm_probe_begin(c, &ap, &pre);
   const char *volatile fn = NULL;
-  if (setjmp(g_unsup_recover) == 0) fn = cls >= 0 ? emit_method_dsend_entry_cls(c, mi, cls, amin, amax) : emit_method_dsend_entry(c, mi, amin, amax);
+  if (setjmp(g_unsup.recover) == 0) fn = cls >= 0 ? emit_method_dsend_entry_cls(c, mi, cls, amin, amax) : emit_method_dsend_entry(c, mi, amin, amax);
   else { fn = NULL; arm_probe_dropped(&ap); }
   arm_probe_end(c, &ap, fn != NULL);
   /* (an entry whose binding left statements for its caller has no caller to put them) */
@@ -215,7 +216,7 @@ static DtAns dt_answer(Compiler *c, int k, const char *n, int side) {
   /* (a method no reached code calls has no function: a send the analysis
      lets reach it keeps its case, whose default raised for it; nor has a
      class method copied away into each subclass that calls it) */
-  const char *fn = fmi >= 0 && iter_scope_emitted(c, fmi) && !comp_scope_copied_away(c, fmi)
+  const char *fn = fmi >= 0 && scope_written(c, &c->scopes[fmi]) && !comp_scope_copied_away(c, fmi)
                        ? dt_entry(c, fmi, side ? k : -1, &amin, &amax) : NULL;
   if (!fn) { a.kind = DT_SITE; return a; }
   a.kind = DT_FN;

@@ -378,6 +378,31 @@ static sp_StrArray *fx_bt_build(const FxFrameStack *s, int top, int skip) {
   return a;
 }
 
+/* The path and line of the innermost frame of s below top after the skip
+   innermost ones, as fx_bt_build lists it: NULL when there is none. The
+   line is -1 for a frame with no source node. */
+static const char *fx_bt_site(const FxFrameStack *s, int top, int skip, int *line) {
+  for (int d = top - 1 - skip; d >= 0; d--) {
+    const FxTrace *t = &s->tr[d];
+    if (fx_bt_unstarted(t)) continue;
+    const pm_node_t *n = t->at ? t->at : t->body;
+    *line = n ? fx_line(n) : -1;
+    return n ? fx_source_of(n)->path : L.path;
+  }
+  return NULL;
+}
+
+/* Whether the innermost frame of s below top is the builtin method name,
+   in either form (Kernel#warn, Kernel.warn) */
+static int fx_bt_top_builtin(const FxFrameStack *s, int top, const char *name) {
+  for (int d = top - 1; d >= 0; d--) {
+    const FxTrace *t = &s->tr[d];
+    if (fx_bt_unstarted(t)) continue;
+    return t->kind == FX_TR_BUILTIN && t->bname && !strcmp(t->bname, name);
+  }
+  return 0;
+}
+
 /* At a landing (FX_TRY_LANDED): the backtrace of the frames that the
    raise unwound, read before the landing cuts them. It goes on the
    exception, when it has none yet (a raise of a caught exception keeps
@@ -637,7 +662,7 @@ static void fx_bind_keywords(FxFrame *f, const pm_parameters_node_t *ps, sp_RbVa
                                              fx_key_list(missing)));
   sp_PolyPolyHash *rest = sp_PolyPolyHash_new();
   SP_GC_ROOT(rest);
-  for (sp_int i = 0; h && i < h->len; i++) {
+  for (sp_int i = 0; h && i < SP_HLEN(h); i++) {
     sp_RbVal k = h->keys[h->order[i]];
     if (!sp_PolyArray_include(used, k)) sp_PolyPolyHash_set(rest, k, h->vals[h->order[i]]);
   }
@@ -792,6 +817,13 @@ static sp_RbVal fx_yield_at(const FxBlock *b, int argc, sp_RbVal *argv, int stri
 static sp_RbVal fx_invoke_at(const FxMethod *m, const FxEntry *at, sp_RbVal self, int argc, sp_RbVal *argv,
                                const FxBlock *blk);
 
+/* Whether the builtin entry m answers to_h of a Data as Enumerable's: the choice
+   that its alias made, or else the one the class has now. */
+static int fx_alias_data_enum_to_h(const FxMethod *m, sp_RbVal self, const char *name) {
+  if (m->data_to_h) return m->data_to_h == FX_DATA_TO_H_ENUM;
+  return fx_data_enum_to_h(self, name);
+}
+
 static sp_RbVal fx_invoke(const FxMethod *m, sp_RbVal self, int argc, sp_RbVal *argv) {
   return fx_invoke_at(m, NULL, self, argc, argv, NULL);
 }
@@ -805,6 +837,7 @@ static sp_RbVal fx_invoke_b(const FxMethod *m, sp_RbVal self, int argc, sp_RbVal
    (fx_find_super). */
 static sp_RbVal fx_invoke_at(const FxMethod *m, const FxEntry *at, sp_RbVal self, int argc, sp_RbVal *argv,
                                const FxBlock *blk) {
+  self = fx_bsub_unview(self);
   /* an accessor keeps the slot of its ivar in the method, which is heap
      memory that the callers see as const */
   if (m->kind == FX_M_READER) {
@@ -828,7 +861,7 @@ static sp_RbVal fx_invoke_at(const FxMethod *m, const FxEntry *at, sp_RbVal self
     if (self.tag == SP_TAG_CLASS && fx_class_core(NULL, self, name, argc, argv, blk, &out)) return out;
     /* after the methods of a Struct, a method of Enumerable under an
        alias, over the each of the object */
-    if (fx_is_fx_object(self) ? fx_record_core(self, name, argc, argv, blk, &out) ||
+    if (fx_is_fx_object(self) ? (!fx_alias_data_enum_to_h(m, self, name) && fx_record_core(self, name, argc, argv, blk, &out)) ||
                                     fx_enum_core(self, name, argc, argv, blk, &out) ||
                                     fx_object_core(self, name, argc, argv, &out)
                               : fx_builtin_call(self, name, argc, argv, blk, &out))
@@ -1700,6 +1733,19 @@ static int fx_refined_call(FxCallCache *cc, const pm_node_t *n, sp_RbVal recv, s
   return 0;
 }
 
+/* `self.private`, `self.public` and `self.protected` with no arguments in a
+   class body set the default visibility of the scope, as the bare call does */
+static int fx_self_vis_call(const pm_call_node_t *c, const FxFrame *f, const char *name, int argc) {
+  if (argc != 0 || !PM_NODE_TYPE_P(c->receiver, PM_SELF_NODE) || f->self.tag != SP_TAG_CLASS ||
+      (strcmp(name, "private") && strcmp(name, "public") && strcmp(name, "protected")))
+    return 0;
+  /* not in a method, whose self is a class for a class method: the scope that holds the default is a class
+     body, or a block with a scope of its own that is not a method's (Class.new) */
+  const FxFrame *vf = f;
+  while (vf->parent && !vf->vis_scope) vf = vf->parent;
+  return !vf->method || (vf->parent && vf->method == vf->parent->method);
+}
+
 static sp_RbVal fx_call(FxFrame *f, const pm_call_node_t *c) {
   SP_GC_SAVE();
   const sp_sym sym = fx_sym(c->name);
@@ -1749,7 +1795,7 @@ static sp_RbVal fx_call(FxFrame *f, const pm_call_node_t *c) {
     L.vcall = PM_NODE_FLAG_P((const pm_node_t *)c, PM_CALL_NODE_FLAGS_VARIABLE_CALL);
     /* a receiver other than `self.` sees the public methods, and the
        protected ones of a class of self */
-    if (!c->receiver) v = fx_call_self(f, name, argc, argv, blk);
+    if (!c->receiver || fx_self_vis_call(c, f, name, argc)) v = fx_call_self(f, name, argc, argv, blk);
     else v = fx_send_v(recv, name, argc, argv, blk, !PM_NODE_TYPE_P(c->receiver, PM_SELF_NODE), &f->self);
   }
   L.kwhash = NULL;
@@ -2066,6 +2112,10 @@ static sp_RbVal fx_call_self(FxFrame *f, const char *name, int argc, sp_RbVal *a
   /* a method of Queue, called on self in a subclass of Thread::Queue */
   if (fx_is_fx_object(self) && fx_class_by_id(self.cls_id)->qkind != 1 && fx_queue_delegate(self, name, argc, argv, blk, &out))
     return out;
+  /* a method of a Struct or a Data, called on self in a class of the
+     program below it (`to_a` in a method of class Opts < Struct) */
+  if (fx_is_fx_object(self) && fx_record_own(self, name, argc, argv, blk, &out)) return out;
+  if (fx_is_fx_object(self) && fx_record_of(fx_class_of(self)) && fx_enum_core(self, name, argc, argv, blk, &out)) return out;
   if (fx_math_self(self, NULL, name, argc, argv, blk, &out)) return out;
   /* a function of Kernel is in the backtrace from here to the return */
   int kd __attribute__((cleanup(fx_bt_builtin_exit))) = fx_bt_kernel_enter(name);
@@ -2073,7 +2123,7 @@ static sp_RbVal fx_call_self(FxFrame *f, const char *name, int argc, sp_RbVal *a
   /* Kernel#eval needs the frame of the call for its locals */
   if (argc >= 1 && !blk && !strcmp(name, "eval")) return fx_eval_string(f, argc, argv);
   /* to_enum and enum_for of self (`return to_enum(:each) unless block_given?`) */
-  if (!strcmp(name, "to_enum") || !strcmp(name, "enum_for")) return fx_to_enum(self, argc, argv);
+  if (!strcmp(name, "to_enum") || !strcmp(name, "enum_for")) return fx_to_enum_b(self, argc, argv, blk);
   /* class_eval "src" and its kin in a class body */
   if (fx_eval_block(self, name, argc, argv, blk, &out)) return out;
   if (blk) return fx_send_b(self, name, argc, argv, blk);
@@ -2144,7 +2194,7 @@ static const void *fx_zsuper_args(FxFrame *f, const pm_node_t *n, sp_PolyArray *
     kwrest = rn ? *fx_local(f, n, rn, 0) : f->anon[1];
   }
   sp_PolyPolyHash *r = kwrest.tag == SP_TAG_NIL ? NULL : sp_poly_as_poly_poly_hash(kwrest);
-  for (sp_int i = 0; r && i < r->len; i++) sp_PolyPolyHash_set(h, r->keys[r->order[i]], r->vals[r->order[i]]);
+  for (sp_int i = 0; r && i < SP_HLEN(r); i++) sp_PolyPolyHash_set(h, r->keys[r->order[i]], r->vals[r->order[i]]);
   if (h->len == 0) return NULL;
   sp_PolyArray_push(out, sp_box_obj(h, SP_BUILTIN_POLY_POLY_HASH));
   return h;
@@ -2210,6 +2260,8 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
   if (!strcmp(name, "method_missing") && argc >= 1 && argv[0].tag == SP_TAG_SYM)
     fx_no_method_args(f->self, sp_sym_to_s((sp_sym)argv[0].v.i), argc - 1, argv + 1, L.mm_why);
   if (!strcmp(name, "respond_to_missing?")) return sp_box_bool(0);
+  /* the builtin instance_variables_to_inspect: nil, each variable */
+  if (!strcmp(name, "instance_variables_to_inspect") && argc == 0) return sp_box_nil();
   /* the builtin initialize: an exception takes its message, a Struct or a
      Data its members */
   if (!strcmp(name, "initialize")) {
@@ -2226,11 +2278,31 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
   /* an object of the program: the defaults of Object, which do not call
      the hooks (to_s through a hook would call the program's to_s again) */
   if (fx_is_fx_object(f->self)) {
+    /* a Struct's or a Data's own method (each, to_a, select, ...) reads the members; the names of Enumerable alone
+       go over the each of the object */
+    /* (a Data that includes Enumerable answers to_h from Enumerable, which comes before Data's own) */
+    const FxClass *rk = fx_record_of(fx_class_of(f->self));
+    int data_enum_to_h = fx_data_enum_to_h(f->self, name);
+    if (rk && !data_enum_to_h && (!fx_record_enum(name) || !strcmp(name, "select") || !strcmp(name, "filter")) &&
+        fx_record_core(f->self, name, argc, argv, blk, &out))
+      return out;
     /* a method of Enumerable, over the each of the object */
     if (fx_enum_core(f->self, name, argc, argv, blk, &out)) return out;
+    /* (a record whose class has no each of the program: the members) */
+    if (rk && !data_enum_to_h && fx_record_core(f->self, name, argc, argv, blk, &out)) return out;
     if (fx_queue_delegate(f->self, name, argc, argv, blk, &out)) return out;
     if (blk) fx_gap(sp_sprintf("super with a block to the builtin %s", name));
     if (fx_object_core(f->self, name, argc, argv, &out)) return out;
+  } else if (argc == 1 && fx_bsub_tail(f->self) && (!strcmp(name, "<=>") || !strcmp(name, "==") || !strcmp(name, "eql?"))) {
+    /* the builtin operator reads the values: on the instance it would run
+       the operator of the program again */
+    sp_RbVal plain[2] = { sp_box_nil(), argv[0] };
+    SP_GC_ROOT_RBVAL(plain[0]);
+    SP_GC_ROOT_RBVAL(plain[1]);
+    plain[0] = sp_poly_dup(f->self, 0);
+    if (argv[0].tag == SP_TAG_OBJ && argv[0].v.p == f->self.v.p) plain[1] = plain[0];
+    else if (fx_bsub_tail(argv[0])) plain[1] = sp_poly_dup(argv[0], 0);
+    if (fx_builtin_call(plain[0], name, 1, plain + 1, NULL, &out)) return out;
   } else if (fx_builtin_call(f->self, name, argc, argv, blk, &out)) {
     return out;
   } else if (blk) {
@@ -2241,7 +2313,12 @@ static sp_RbVal fx_super_call(FxFrame *f, const pm_node_t *n, const pm_arguments
   /* a function of Kernel (warn, puts, ...): the super of a method of a
      module that Kernel or Object prepends, as prism's polyfill of warn; a
      BasicObject has no Kernel */
-  if (!blk && !fx_basic_only(f->self, name) && fx_kernel(name, argc, argv, &out)) return out;
+  if (!blk && !fx_basic_only(f->self, name)) {
+    if (fx_kernel(name, argc, argv, &out)) return out;
+    if ((!strcmp(name, "require") || !strcmp(name, "load")) &&
+        fx_load_call(NULL, f->self, 1, name, argc, argv, &out))
+      return out;
+  }
   /* initialize_copy and its kin of Object do nothing: a super from the
      program's answers the object */
   if (fx_is_fx_object(f->self) &&
@@ -3024,6 +3101,16 @@ static sp_RbVal fx_new_string(const uint8_t *p, size_t len) {
   return sp_box_str_new(d);
 }
 
+/* The same, in the encoding of the String src that the bytes come from: a
+   substring of a binary String is binary. */
+static sp_RbVal fx_new_string_like(const char *src, const uint8_t *p, size_t len) {
+  char *d = sp_str_alloc(len);
+  if (len) memcpy(d, p, len);
+  d[len] = 0;
+  sp_str_bin_like(src, d);
+  return sp_box_str_new(d);
+}
+
 /* The frozen String of a literal. One text has one String, as in CRuby
    with frozen literals and in the code that spinel emits: two literals of
    the same bytes are equal?, and a literal answers the same object at each
@@ -3109,26 +3196,14 @@ static int fx_str_interned(sp_RbVal v) {
   return hit == s;
 }
 
-/* Each part of the literal is a plain String: adjacent literals ("a" "b"),
-   with no `#{}`. */
-static int fx_lit_parts_plain(const pm_node_list_t *parts) {
-  for (size_t i = 0; i < parts->size; i++) {
-    const pm_node_t *p = parts->nodes[i];
-    if (PM_NODE_TYPE_P(p, PM_STRING_NODE)) continue;
-    if (!PM_NODE_TYPE_P(p, PM_INTERPOLATED_STRING_NODE)) return 0;
-    if (!fx_lit_parts_plain(&((const pm_interpolated_string_node_t *)p)->parts)) return 0;
-  }
-  return 1;
-}
-
-/* prism marks each plain literal: frozen by default or with
-   `# frozen_string_literal: true` at the top of the file, mutable with
-   `false` there. spinel freezes a literal of a file that says `false` too,
-   so the default does the same. --disable=frozen-string-literal leaves the
-   comment of the file to decide, as ruby does. A literal with a `#{}`
-   part has no mark, and is a new mutable String at each run. */
-static inline int fx_lit_frozen_p(const pm_node_t *n, pm_node_flags_t frozen, pm_node_flags_t mutable) {
-  return PM_NODE_FLAG_P(n, frozen) || (fx_frozen_literals && PM_NODE_FLAG_P(n, mutable));
+/* prism marks each plain literal frozen: by default (the option is on, and
+   a file with no comment gets the mark), or with `# frozen_string_literal:
+   true` at the top of the file. A file that says `false` leaves its
+   literals mutable, as CRuby does. --disable=frozen-string-literal leaves
+   the comment of the file to decide. A literal with a `#{}` part has no
+   mark, and is a new mutable String at each run. */
+static inline int fx_lit_frozen_p(const pm_node_t *n, pm_node_flags_t frozen) {
+  return PM_NODE_FLAG_P(n, frozen);
 }
 
 /* As CRuby does, a part that is not a String converts with to_s when it
@@ -3208,7 +3283,7 @@ static sp_RbVal fx_hash_lit(FxFrame *f, const pm_node_list_t *elts) {
       if (fx_is_fx_object(v)) v = fx_send(v, "to_hash", 0, NULL);
       sp_PolyPolyHash *o = sp_poly_as_poly_poly_hash(v);
       if (!o) sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Hash", sp_poly_class_name(v)));
-      for (sp_int j = 0; j < o->len; j++) sp_PolyPolyHash_set(h, o->keys[o->order[j]], o->vals[o->order[j]]);
+      for (sp_int j = 0; j < SP_HLEN(o); j++) sp_PolyPolyHash_set(h, o->keys[o->order[j]], o->vals[o->order[j]]);
       continue;
     }
     const pm_assoc_node_t *a = (const pm_assoc_node_t *)e;
@@ -3350,6 +3425,11 @@ static sp_RbVal fx_class_def(FxFrame *f, const pm_node_t *path, const pm_node_t 
   } else if (scope == L.object) {
     k = fx_builtin(cname);   /* reopen a builtin class */
     if (!k && !fx_fill && fx_unknown_builtin(cname)) fx_gap(sp_sprintf("reopening of the builtin %s", cname));
+  } else if (fx_kernel_cls(scope->cls_id)) {
+    /* A class of the kernel nested in another one is no constant of
+       scope: the kernel names it by its full name, as a read of the
+       constant finds it (fx_const_read). The body reopens that class. */
+    k = fx_builtin(sp_sprintf("%s::%s", scope->name, cname));
   }
   /* fill mode enters a class of the kernel, and makes no class. The
      kernel names a nested class by its full name. */
@@ -4227,8 +4307,11 @@ static const char *fx_defined(FxFrame *f, const pm_node_t *n) {
     if (scope == L.object) return fx_const_scoped_peek(L.object, name, &v) ? "constant" : NULL;
     /* A::X looks in A and its ancestors, but not in Object, as CRuby's
        rb_const_defined_from; a builtin class also has its nested ones */
-    for (const FxEntry *e = fx_anc_first(scope); e; e = fx_anc_next(e))
-      if (e->mod != L.object && fx_const_find(e->mod, name, 0)) return "constant";
+    for (const FxEntry *e = fx_anc_first(scope); e; e = fx_anc_next(e)) {
+      if (e->mod == L.object) continue;
+      if (fx_const_autoload_dead(e->mod, name)) return NULL;
+      if (fx_const_find(e->mod, name, 0)) return "constant";
+    }
     if ((scope->cls_id < 0 || fx_kernel_cls(scope->cls_id)) && fx_const_scoped_peek(scope, name, &v)) return "constant";
     return NULL;
   }
@@ -4344,20 +4427,19 @@ static sp_RbVal fx_eval(FxFrame *f, const pm_node_t *n) {
     return sp_box_float(((const pm_float_node_t *)n)->value);
   case PM_STRING_NODE: {
     const pm_string_t *s = &((const pm_string_node_t *)n)->unescaped;
-    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN, PM_STRING_FLAGS_MUTABLE))
+    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN))
       return fx_frozen_literal(pm_string_source(s), pm_string_length(s));
     return fx_new_string(pm_string_source(s), pm_string_length(s));
   }
   case PM_INTERPOLATED_STRING_NODE: {
     const pm_node_list_t *parts = &((const pm_interpolated_string_node_t *)n)->parts;
     sp_RbVal v = fx_interpolate(f, parts);
-    /* adjacent plain literals ("a" "b") are one literal: the frozen
-       String of the joined text. A literal with a `#{}` is mutable, as in
-       the code of spinel, also when each `#{}` holds a plain literal
-       ("#{'a'}"): prism marks that one MUTABLE too, and CRuby freezes
-       "a" "#{'b'}", so the parts decide here. */
-    if (fx_lit_frozen_p(n, PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN, PM_INTERPOLATED_STRING_NODE_FLAGS_MUTABLE) &&
-        fx_lit_parts_plain(parts) && L.ctl == FX_CTL_NONE && fx_is_string(v)) {
+    /* adjacent literals ("a" "b") and "a" "#{'b'}" are one frozen String of
+       the joined text: prism sets the mark only when every part is a static
+       string. A `#{}` of another kind, or the mark of a file that says
+       `false`, leaves the literal mutable. */
+    if (fx_lit_frozen_p(n, PM_INTERPOLATED_STRING_NODE_FLAGS_FROZEN) &&
+        L.ctl == FX_CTL_NONE && fx_is_string(v)) {
       SP_GC_ROOT_RBVAL(v);
       const char *s = sp_rbval_string_bytes(v);
       return fx_frozen_literal((const uint8_t *)s, sp_str_byte_len(s));
@@ -4732,7 +4814,7 @@ static sp_RbVal fx_eval(FxFrame *f, const pm_node_t *n) {
     return fx_re_literal(f, n);
   case PM_SOURCE_FILE_NODE: {
     const pm_string_t *s = &((const pm_source_file_node_t *)n)->filepath;
-    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN, PM_STRING_FLAGS_MUTABLE))
+    if (fx_lit_frozen_p(n, PM_STRING_FLAGS_FROZEN))
       return fx_frozen_literal(pm_string_source(s), pm_string_length(s));
     return fx_new_string(pm_string_source(s), pm_string_length(s));
   }

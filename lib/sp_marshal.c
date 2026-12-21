@@ -213,7 +213,7 @@ static inline void sp_mar_sym_e(sp_mar_buf *b) {
    w_float output ("0", "-0", "inf", "-inf", "nan"; fixed when -4 <= exp < nd,
    else scientific with no '+' and no leading exponent zeros). Writes NUL-
    terminated text into buf (>= 64 bytes) and returns its byte length. */
-static size_t sp_mar_float_str(double f, char *buf) {
+static size_t sp_mar_float_str(sp_float f, char *buf) {
   if (isnan(f)) { memcpy(buf, "nan", 4); return 3; }
   if (isinf(f)) {
     if (f < 0) { memcpy(buf, "-inf", 5); return 4; }
@@ -558,7 +558,7 @@ void sp_mar_w(sp_mar_buf *b, sp_RbVal v) {
       if (sp_mar_seen(b, flonum ? (void *)(uintptr_t)(fb ? fb : 0x3000000000000000ull) : NULL)) break;
       sp_mar_b(b, 'f');
       char fbuf[64];
-      size_t flen = sp_mar_float_str((double)v.v.f, fbuf);
+      size_t flen = sp_mar_float_str((sp_float)v.v.f, fbuf);
       sp_mar_bytes(b, fbuf, flen);
       break;
     }
@@ -641,6 +641,19 @@ void sp_mar_w(sp_mar_buf *b, sp_RbVal v) {
       sp_mar_long(b, (long)nwords);
       sp_mar_raw(b, (const char *)buf, outbytes);  /* LE, padded */
       if (buf != sbuf) free(buf);
+      break;
+    }
+    case SP_TAG_CLASS: {
+      /* (an id is no heap address: odd, so no object's link takes it) */
+      void *key = v.cls_id == SP_CLASS_BY_NAME ? (void *)v.v.s : (void *)(uintptr_t)(((uint64_t)(uint32_t)v.v.i << 3) | 1);
+      if (sp_mar_seen(b, key)) break;
+      if (!sp_marshal_v.cls_name) mar_raise("TypeError", "unsupported value for Marshal.dump");
+      int mod = 0;
+      const char *shown = "";
+      const char *cn = sp_marshal_v.cls_name(v, &mod, &shown);
+      if (!cn) mar_raise("TypeError", sp_sprintf("can't dump anonymous %s %s", mod ? "module" : "class", shown));
+      sp_mar_b(b, mod ? 'm' : 'c');
+      sp_mar_bytes(b, cn, sp_str_byte_len(cn));
       break;
     }
     default:
@@ -1061,8 +1074,20 @@ static sp_RbVal sp_mar_r(sp_mar_rd *r) {
     case 'I': {
       if (r->pos < r->len && r->s[r->pos] == 'C') { r->pos++; return sp_mar_r_bsub(r, 1); }
       if (r->pos < r->len && r->s[r->pos] == 'u') { r->pos++; return sp_mar_r_user(r, 1); }
+      int rec = r->pos < r->len && r->s[r->pos] == 'S';
       sp_RbVal inner = sp_mar_r(r); SP_GC_ROOT_RBVAL(inner);
       long nivar = sp_mar_rlong(r);
+      /* (a Struct with instance variables beside its members: set by the class's loader, by name) */
+      if (rec && inner.tag == SP_TAG_OBJ && inner.v.p && inner.cls_id >= 0 && sp_obj_cls_name_fn) {
+        sp_RbVal siv = sp_marshal_v.arr_new(); SP_GC_ROOT_RBVAL(siv);
+        for (long i = 0; i < nivar; i++) {
+          sp_marshal_v.arr_push(siv, sp_mar_r(r));
+          sp_marshal_v.arr_push(siv, sp_mar_r(r));
+        }
+        int ok = 0;
+        if (nivar) sp_marshal_v.obj_load(sp_obj_cls_name_fn(inner.cls_id), inner, siv, &ok);
+        return inner;
+      }
       /* (an instance of a subclass of Range: the instance variables around
          its record are its own, set by the class's loader) */
       int rk = inner.tag == SP_TAG_OBJ && inner.v.p && sp_bsub_cls_fn && sp_obj_cls_name_fn &&
@@ -1094,6 +1119,32 @@ static sp_RbVal sp_mar_r(sp_mar_rd *r) {
       }
       return inner;
     }
+    case 'c': case 'm': case 'M': {
+      long n = sp_mar_rlong(r);
+      if (n < 0 || (size_t)n > r->len - r->pos) {
+        mar_raise("ArgumentError", "marshal data too short");
+        return mk_nil();
+      }
+      int id = sp_mar_reg(r);
+      const char *cn = sp_str_from_bytes(r->s + r->pos, (size_t)n);
+      SP_GC_ROOT_STR(cn);
+      r->pos += (size_t)n;
+      sp_RbVal k = mk_nil();
+      int mod = 0;
+      if (!sp_marshal_v.cls_of_name || !sp_marshal_v.cls_of_name(cn, &k, &mod)) {
+        /* (CRuby names the path up to the first segment that names nothing, with the `::` after it) */
+        const char *e = cn;
+        while ((e = strstr(e, "::")) != NULL) {
+          const char *pre = sp_str_from_bytes(cn, (size_t)(e - cn));
+          if (!sp_marshal_v.cls_of_name || !sp_marshal_v.cls_of_name(pre, &k, &mod)) break;
+          e += 2;
+        }
+        mar_raise("ArgumentError", sp_sprintf("undefined class/module %.*s", (int)(e ? e - cn + 2 : (long)strlen(cn)), cn));
+      }
+      if (t == 'c' && mod) mar_raise("ArgumentError", sp_sprintf("%s does not refer to class", cn));
+      if (t == 'm' && !mod) mar_raise("ArgumentError", sp_sprintf("%s does not refer to module", cn));
+      return r->objs[id] = k;
+    }
     case 'C': return sp_mar_r_bsub(r, 0);
     case 'u': return sp_mar_r_user(r, 0);
     case '@': {
@@ -1113,6 +1164,28 @@ static sp_RbVal sp_mar_r(sp_mar_rd *r) {
       else if (!strcmp(cn, "Rational")) v = sp_marshal_v.box_rational(poly_i(a0), poly_i(a1));
       else { mar_raise("ArgumentError", "unsupported user class in Marshal.load"); v = mk_nil(); }
       r->objs[id] = v; return v;
+    }
+    case 'S': {
+      /* a Struct or Data: the class, then each member's name and value; a host
+         that sets sp_marshal_v.records makes the record and sets the members
+         by name (no `@`) */
+      if (!sp_marshal_v.records) mar_raise("ArgumentError", "unsupported type in Marshal.load");
+      int id = sp_mar_reg(r);
+      sp_RbVal clssym = sp_mar_r(r);
+      const char *cn = (clssym.tag == SP_TAG_SYM && sp_sym_name_fn) ? sp_sym_name_fn((sp_sym)clssym.v.i) : "";
+      sp_RbVal iv = sp_marshal_v.arr_new(); SP_GC_ROOT_RBVAL(iv);
+      int ok = 0;
+      sp_RbVal v = sp_marshal_v.obj_load(cn, mk_nil(), iv, &ok);
+      if (!ok) mar_raise("ArgumentError", "undefined class/module in Marshal.load");
+      SP_GC_ROOT_RBVAL(v);
+      r->objs[id] = v;
+      long n = sp_mar_rlong(r);
+      for (long i = 0; i < n; i++) {
+        sp_marshal_v.arr_push(iv, sp_mar_r(r));   /* member symbol */
+        sp_marshal_v.arr_push(iv, sp_mar_r(r));   /* member value  */
+      }
+      sp_marshal_v.obj_load(cn, v, iv, &ok);
+      return v;
     }
     case 'o': {
       /* the object is made and registered first, so an ivar that links back

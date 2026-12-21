@@ -57,8 +57,7 @@ int emit_op_rational_round(Compiler *c, const BopCtx *x, Buf *b) {
       tn = ++g_tmp;
       if (dplain) { buf_printf(b, "sp_int _t%d = ", tn); emit_int_expr(c, argv[0], b); buf_puts(b, "; "); }
       else {
-        buf_printf(b, "sp_RbVal _t%d = ", tn); emit_boxed(c, argv[0], b);
-        buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", tn);
+        emit_root_boxed_node(c, argv[0], tn, " ", b);
       }
     }
     /* only #round takes a tie-break mode. CRuby's words for a Rational
@@ -120,14 +119,26 @@ int emit_op_rational_round(Compiler *c, const BopCtx *x, Buf *b) {
   return 0;
 }
 
-/* Keep Float digits unconverted until the keyword expressions have run. */
+/* Keep Float digits unconverted until the keyword expressions have run, and digits that are not an Integer
+   for sure (nil, a boxed value) too: CRuby raises their TypeError after it evaluates every argument.
+   1 for a Float, 2 for such a value, 0 for an Integer: emit_round_precision_read reads it */
 int emit_round_precision_bind(Compiler *c, int node, int temp, Buf *b) {
-  int is_float = repr_as_ty(c, node) == TY_FLOAT;
-  buf_printf(b, "%s _t%d = ", is_float ? "double" : "sp_int", temp);
+  TyKind t = repr_as_ty(c, node);
+  int is_float = t == TY_FLOAT, boxed = !is_float && (t == TY_NIL || repr_of(c, node).kind == RK_BOXED);
+  if (boxed) {
+    buf_printf(b, "sp_RbVal _t%d = ", temp);
+    emit_boxed(c, node, b);
+    buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", temp);
+    return 2;
+  }
+  buf_printf(b, "%s _t%d = ", is_float ? "sp_float" : "sp_int", temp);
   if (is_float) emit_scalar_operand(c, node, "0", b);
   else emit_int_expr(c, node, b);
   buf_puts(b, "; ");
   return is_float;
+}
+void emit_round_precision_read(int how, int temp, Buf *b) {
+  buf_printf(b, how == 1 ? "sp_float_arg_i(_t%d)" : how == 2 ? "sp_poly_arg_int_chk(_t%d)" : "_t%d", temp);
 }
 
 /* Integer#div / #modulo given an operand with no number in it (a String,
@@ -166,8 +177,8 @@ int emit_op_int_round(Compiler *c, const BopCtx *x, Buf *b) {
       } else {
         int tm = emit_round_kw_binds(c, &kw, b);
         buf_printf(b, "sp_int_round_half_v(_t%d, ", tr);
-        if (nd_float) buf_printf(b, "sp_float_arg_i(_t%d), ", tn);
-        else buf_printf(b, "_t%d, ", tn);
+        emit_round_precision_read(nd_float, tn, b);
+        buf_puts(b, ", ");
         if (tm >= 0) buf_printf(b, "_t%d", tm); else buf_puts(b, "sp_box_nil()");
         buf_puts(b, repr_as_ty(c, id) == TY_POLY ? "); })" : ").v.i; })");
       }
@@ -247,8 +258,8 @@ int emit_op_int_divmod(Compiler *c, const BopCtx *x, Buf *b) {
   TyKind ret = repr_as_ty(c, id);
   if (a0 == TY_FLOAT) {
     int tb = ++g_tmp, tq = ++g_tmp, tm = ++g_tmp, o = ++g_tmp;
-    buf_printf(b, "({ double _t%d = ", tb); emit_expr(c, argv[0], b);
-    buf_printf(b, "; double _t%d, _t%d; sp_flo_divmod((double)(%s), _t%d, &_t%d, &_t%d);"
+    buf_printf(b, "({ sp_float _t%d = ", tb); emit_expr(c, argv[0], b);
+    buf_printf(b, "; sp_float _t%d, _t%d; sp_flo_divmod((sp_float)(%s), _t%d, &_t%d, &_t%d);"
                   " sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);"
                   " sp_PolyArray_push(_t%d, sp_box_divmod_q(_t%d));"
                   " sp_PolyArray_push(_t%d, sp_box_float(_t%d)); _t%d; })",
@@ -287,7 +298,7 @@ int emit_op_int_div(Compiler *c, const BopCtx *x, Buf *b) {
     int tx = ++g_tmp, tn = ++g_tmp;
     buf_printf(b, "({ sp_int _t%d = (%s); sp_float _t%d = ", tx, r, tn);
     emit_expr(c, argv[0], b);
-    buf_printf(b, "; sp_float_div_%s((double)_t%d, _t%d); })",
+    buf_printf(b, "; sp_float_div_%s((sp_float)_t%d, _t%d); })",
                repr_of(c, id).kind == RK_BOXED ? "v" : "i", tx, tn);
   } else if (repr_of(c, argv[0]).big) {
     emit_int_big_call_held(c, "sp_bigint_to_int(sp_bigint_div(", r, argv[0], "))", b);
@@ -348,7 +359,7 @@ int emit_op_int_modulo(Compiler *c, const BopCtx *x, Buf *b) {
     emit_int_big_call_held(c, "sp_bigint_mod(", r, argv[0], ")", b);
   } else if (int_divisor_coerce_fail(c, r, argv[0], b)) {
   } else if (a0 == TY_FLOAT) {
-    buf_printf(b, "sp_fmod((double)(%s), ", r); emit_expr(c, argv[0], b); buf_puts(b, ")");
+    buf_printf(b, "sp_fmod((sp_float)(%s), ", r); emit_expr(c, argv[0], b); buf_puts(b, ")");
   } else if (a0 == TY_RATIONAL) {
     buf_printf(b, "sp_int_rat_mod(%s, ", r); emit_expr(c, argv[0], b); buf_puts(b, ")");
   } else if (repr_of(c, argv[0]).kind == RK_BOXED) {
@@ -371,9 +382,9 @@ int emit_op_int_remainder(Compiler *c, const BopCtx *x, Buf *b) {
   TyKind a0 = repr_as_ty(c, argv[0]);
   if (a0 == TY_FLOAT) {
     int tb = ++g_tmp;
-    buf_printf(b, "({ double _t%d = ", tb); emit_expr(c, argv[0], b);
+    buf_printf(b, "({ sp_float _t%d = ", tb); emit_expr(c, argv[0], b);
     buf_printf(b, "; _t%d == 0 ? (sp_raise_cls(\"ZeroDivisionError\", \"divided by 0\"), 0.0)"
-                  " : (double)(%s) - _t%d * trunc((double)(%s) / _t%d); })",
+                  " : (sp_float)(%s) - _t%d * trunc((sp_float)(%s) / _t%d); })",
                tb, r, tb, r, tb);
   } else if (a0 == TY_RATIONAL) {
     buf_printf(b, "sp_int_rat_rem(%s, ", r); emit_expr(c, argv[0], b); buf_puts(b, ")");
@@ -450,9 +461,9 @@ int emit_op_int_clamp(Compiler *c, const BopCtx *x, Buf *b) {
       /* an excluded end cannot clamp, as CRuby says (after the receiver) */
       if (hi3 >= 0 && nt_kind(nt, hi3) != NK_NilNode && nt_range_excl(nt, argv[0]))
         buf_puts(b, " sp_raise_cls(\"ArgumentError\", \"cannot clamp with an exclusive range\");");
-      buf_printf(b, " double _lo%d = ", tv3);
+      buf_printf(b, " sp_float _lo%d = ", tv3);
       if (lo3 >= 0) emit_float_expr(c, lo3, b); else buf_puts(b, "-HUGE_VAL");
-      buf_printf(b, "; double _hi%d = ", tv3);
+      buf_printf(b, "; sp_float _hi%d = ", tv3);
       if (hi3 >= 0) emit_float_expr(c, hi3, b); else buf_puts(b, "HUGE_VAL");
       buf_printf(b, "; (sp_int_flt_cmp(_t%d, _lo%d) < 0) ? sp_box_float(_lo%d)"
                     " : (sp_int_flt_cmp(_t%d, _hi%d) == 1) ? sp_box_float(_hi%d)"
@@ -483,7 +494,7 @@ int emit_op_int_digits(Compiler *c, const BopCtx *x, Buf *b) {
     int tdb = ++g_tmp;
     buf_printf(b, "({ (void)("); emit_expr_for_effect(c, argv[0], b);
     buf_printf(b, "); if ((%s) < 0) sp_raise_cls(\"Math::DomainError\", \"out of domain\");", r);
-    buf_printf(b, " sp_IntArray *_t%d = sp_IntArray_new(); SP_GC_ROOT(_t%d);", tdb, tdb);
+    buf_puts(b, " "); emit_root_new(b, "sp_IntArray", tdb, "");
     buf_printf(b, " sp_IntArray_push(_t%d, %s); _t%d; })", tdb, r, tdb);
   } else {
     buf_printf(b, "sp_int_digits(%s, ", r); emit_to_int_expr(c, argv[0], b); buf_puts(b, ")");
@@ -526,9 +537,24 @@ int emit_op_int_ceildiv(Compiler *c, const BopCtx *x, Buf *b) {
   if (argc != 1) return 0;
   const char *r = x->rtext;
   if (repr_as_ty(c, argv[0]) == TY_FLOAT) {
-    buf_printf(b, "((sp_int)ceil((double)(%s) / (", r); emit_expr(c, argv[0], b); buf_puts(b, ")))");
+    buf_printf(b, "((sp_int)ceil((sp_float)(%s) / (", r); emit_expr(c, argv[0], b); buf_puts(b, ")))");
   } else {
     buf_printf(b, "sp_ceildiv(%s, ", r); emit_int_expr(c, argv[0], b); buf_puts(b, ")");
+  }
+  return 1;
+}
+
+/* Only the fixed Integer and Rational answers are emitted directly.
+   A large denominator or a dynamic base goes through the boxed power. */
+int emit_negative_int_power(Compiler *c, int id, int recv, int exp, const char *r, Buf *b) {
+  long long e, base;
+  if (repr_of(c, id).kind == RK_BOXED || !an_pow_literal(c->nt, exp, &e) || e >= 0 ||
+      !an_pow_literal(c->nt, recv, &base)) return 0;
+  if (base == 1 || base == -1) buf_printf(b, "(sp_int)%d", base < 0 && (e & 1) ? -1 : 1);
+  else {
+    buf_puts(b, "sp_rational_pow(sp_rational_new((sp_int)(");
+    if (r) buf_puts(b, r); else emit_expr(c, recv, b);
+    buf_printf(b, "), 1), %lldLL)", e);
   }
   return 1;
 }
@@ -566,13 +592,8 @@ int emit_op_int_pow(Compiler *c, const BopCtx *x, Buf *b) {
     return 1;
   }
   if (argc == 1) {
-    if (nt_kind(nt, argv[0]) == NK_IntegerNode &&
-        !nt_str(nt, argv[0], "bigval") && nt_int(nt, argv[0], "value", 0) < 0) {
-      long long ex = (long long)nt_int(nt, argv[0], "value", 0);
-      int ub = an_unit_int_literal(nt, x->recv);
-      if (ub) buf_printf(b, "(sp_int)%d", ub < 0 && (ex & 1) ? -1 : 1);
-      else buf_printf(b, "sp_rational_pow(sp_rational_new((sp_int)(%s), 1), %lldLL)", r, ex);
-    } else if (repr_as_ty(c, argv[0]) == TY_FLOAT) {
+    if (emit_negative_int_power(c, id, x->recv, argv[0], r, b)) return 1;
+    if (repr_as_ty(c, argv[0]) == TY_FLOAT) {
       /* (CRuby's fix_pow: a zero base raised to NaN is 0.0, sp_int_pow_float) */
       buf_printf(b, "sp_int_pow_float((sp_int)(%s), ", r); emit_float_expr(c, argv[0], b); buf_puts(b, ")");
     } else if (repr_as_ty(c, id) == TY_BIGINT) {
@@ -692,7 +713,7 @@ int emit_op_float_clamp(Compiler *c, const BopCtx *x, Buf *b) {
         nt_type(nt, nt_paren_single(nt, argv[0])) &&
         nt_kind(nt, nt_paren_single(nt, argv[0])) != NK_RangeNode) {
       int tf = ++g_tmp;
-      buf_printf(b, "({ double _t%d = (%s); sp_FloatRange _fr%d = ", tf, r, tf); emit_expr(c, argv[0], b);
+      buf_printf(b, "({ sp_float _t%d = (%s); sp_FloatRange _fr%d = ", tf, r, tf); emit_expr(c, argv[0], b);
       buf_printf(b, "; sp_box_float(_t%d < _fr%d.first ? _fr%d.first : (_t%d > _fr%d.last ? _fr%d.last : _t%d)); })",
                  tf, tf, tf, tf, tf, tf, tf);
       return 1;
@@ -710,15 +731,15 @@ int emit_op_float_clamp(Compiler *c, const BopCtx *x, Buf *b) {
         int tf3 = ++g_tmp, tlo = -1, thi = -1;
         int lo_f = flo >= 0 && repr_as_ty(c, flo) == TY_FLOAT;
         int hi_f = fhi >= 0 && repr_as_ty(c, fhi) == TY_FLOAT;
-        buf_printf(b, "({ double _t%d = (%s);", tf3, r);
+        buf_printf(b, "({ sp_float _t%d = (%s);", tf3, r);
         if (flo >= 0) {
           tlo = ++g_tmp;
-          buf_printf(b, " %s _t%d = ", lo_f ? "double" : "sp_int", tlo);
+          buf_printf(b, " %s _t%d = ", lo_f ? "sp_float" : "sp_int", tlo);
           emit_expr(c, flo, b); buf_puts(b, ";");
         }
         if (fhi >= 0) {
           thi = ++g_tmp;
-          buf_printf(b, " %s _t%d = ", hi_f ? "double" : "sp_int", thi);
+          buf_printf(b, " %s _t%d = ", hi_f ? "sp_float" : "sp_int", thi);
           emit_expr(c, fhi, b); buf_puts(b, ";");
         }
         if (excl3 && fhi >= 0)
@@ -730,15 +751,15 @@ int emit_op_float_clamp(Compiler *c, const BopCtx *x, Buf *b) {
         }
         buf_puts(b, " ");
         if (flo >= 0)
-          buf_printf(b, "(_t%d < (double)_t%d) ? %s(_t%d) : ", tf3, tlo,
+          buf_printf(b, "(_t%d < (sp_float)_t%d) ? %s(_t%d) : ", tf3, tlo,
                      lo_f ? "sp_box_float" : "sp_box_int", tlo);
         if (fhi >= 0)
-          buf_printf(b, "(_t%d > (double)_t%d) ? %s(_t%d) : ", tf3, thi,
+          buf_printf(b, "(_t%d > (sp_float)_t%d) ? %s(_t%d) : ", tf3, thi,
                      hi_f ? "sp_box_float" : "sp_box_int", thi);
         buf_printf(b, "sp_box_float(_t%d); })", tf3);
       } else {
         int tf2 = ++g_tmp, trg2 = ++g_tmp;
-        buf_printf(b, "({ double _t%d = (%s); sp_Range _t%d = ", tf2, r, trg2);
+        buf_printf(b, "({ sp_float _t%d = (%s); sp_Range _t%d = ", tf2, r, trg2);
         emit_expr(c, argv[0], b);
         buf_printf(b, "; sp_float_clamp_range(_t%d, _t%d); })", tf2, trg2);
       }
@@ -766,14 +787,14 @@ int emit_op_float_clamp(Compiler *c, const BopCtx *x, Buf *b) {
     if ((t0 == TY_INT || t0 == TY_FLOAT) && (t1 == TY_INT || t1 == TY_FLOAT)) {
       int lo_f2 = t0 == TY_FLOAT, hi_f2 = t1 == TY_FLOAT;
       int tf4 = ++g_tmp, tlo2 = ++g_tmp, thi2 = ++g_tmp;
-      buf_printf(b, "({ double _t%d = (%s); %s _t%d = ", tf4, r, lo_f2 ? "double" : "sp_int", tlo2);
+      buf_printf(b, "({ sp_float _t%d = (%s); %s _t%d = ", tf4, r, lo_f2 ? "sp_float" : "sp_int", tlo2);
       emit_expr(c, argv[0], b);
-      buf_printf(b, "; %s _t%d = ", hi_f2 ? "double" : "sp_int", thi2);
+      buf_printf(b, "; %s _t%d = ", hi_f2 ? "sp_float" : "sp_int", thi2);
       emit_expr(c, argv[1], b);
-      buf_printf(b, "; if ((double)_t%d > (double)_t%d)"
+      buf_printf(b, "; if ((sp_float)_t%d > (sp_float)_t%d)"
                     " sp_raise_cls(\"ArgumentError\", \"min argument must be less than or equal to max argument\");"
-                    " (_t%d < (double)_t%d) ? %s(_t%d)"
-                    " : (_t%d > (double)_t%d) ? %s(_t%d)"
+                    " (_t%d < (sp_float)_t%d) ? %s(_t%d)"
+                    " : (_t%d > (sp_float)_t%d) ? %s(_t%d)"
                     " : sp_box_float(_t%d); })",
                  tlo2, thi2,
                  tf4, tlo2, lo_f2 ? "sp_box_float" : "sp_box_int", tlo2,
@@ -838,11 +859,11 @@ int emit_op_float_eqq(Compiler *c, const BopCtx *x, Buf *b) {
   } else if (a0q == TY_RATIONAL) {
     int tq = ++g_tmp;
     buf_printf(b, "({ sp_Rational _t%d = ", tq); emit_expr(c, argv[0], b);
-    buf_printf(b, "; ((double)_t%d.num / (double)_t%d.den) == (%s); })", tq, tq, r);
+    buf_printf(b, "; ((sp_float)_t%d.num / (sp_float)_t%d.den) == (%s); })", tq, tq, r);
   } else if (a0q == TY_COMPLEX) {
     int tq = ++g_tmp;
     buf_printf(b, "({ sp_Complex _t%d = ", tq); emit_expr(c, argv[0], b);
-    buf_printf(b, "; sp_complex_im_f(_t%d) == 0.0 && sp_complex_re_f(_t%d) == (%s); })", tq, tq, r);
+    buf_printf(b, "; sp_complex_im_f(_t%d) == SP_FLT(0.0) && sp_complex_re_f(_t%d) == (%s); })", tq, tq, r);
   } else if (a0qr.kind == RK_BOXED) {
     int tq = ++g_tmp;
     buf_printf(b, "({ sp_RbVal _t%d = ", tq); emit_boxed(c, argv[0], b);
@@ -1044,7 +1065,7 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
          62, or past the word) is no character, its RangeError (the receiver
          and the encoding evaluated first). */
       int t = ++g_tmp;
-      buf_printf(b, "({ sp_Bigint *_t%d = %s; SP_GC_ROOT(_t%d); ", t, r, t);
+      buf_puts(b, "({ "); emit_root_ptr(b, "sp_Bigint", t, r, " ");
       /* NULL is the slot's nil, whose #chr is CRuby's NoMethodError (after
          the encoding is evaluated) */
       buf_printf(b, "if (!_t%d) { ", t);
@@ -1075,7 +1096,7 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
       buf_printf(b, " if (_t%d < 2) sp_raise_cls(\"ArgumentError\", sp_sprintf(\"invalid radix %%lld\", (long long)_t%d));", tb2, tb2);
       buf_printf(b, " sp_int *_t%d = NULL; sp_int _t%d = sp_bigint_digits_buf(_t%d, _t%d, &_t%d);", ti2, tn2, tr2, tb2, ti2);
       buf_printf(b, " if (_t%d < 0) sp_raise_cls(\"Math::DomainError\", \"out of domain\");", tn2);
-      buf_printf(b, " sp_IntArray *_t%d = sp_IntArray_new(); SP_GC_ROOT(_t%d);", td, td);
+      buf_puts(b, " "); emit_root_new(b, "sp_IntArray", td, "");
       buf_printf(b, " for (sp_int _i = 0; _i < _t%d; _i++) sp_IntArray_push(_t%d, _t%d[_i]);", tn2, td, ti2);
       buf_printf(b, " free(_t%d); _t%d; })", ti2, td);
       break;
@@ -1135,6 +1156,13 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
       break;
     }
     case BG_INTOP:
+      if (is_pow_name(name) && repr_of(c, id).kind == RK_BOXED) {
+        int tr = ++g_tmp;
+        buf_printf(b, "({ sp_Bigint *_t%d = %s; SP_GC_ROOT(_t%d); sp_poly_int_pow(sp_box_bigint(_t%d), ", tr, r, tr, tr);
+        emit_boxed(c, argv[0], b);
+        buf_puts(b, "); })");
+        break;
+      }
       emit_bigint_intop_call(c, b, r, arm->a, argv[0]);
       break;
     case BG_FDIV: {
@@ -1143,7 +1171,7 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
       buf_printf(b, "(sp_bigint_to_double(%s) / ", r);
       if (ar.big) { buf_puts(b, "sp_bigint_to_double("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
       else if (at == TY_FLOAT) { buf_puts(b, "("); emit_expr(c, argv[0], b); buf_puts(b, ")"); }
-      else { buf_puts(b, "(double)("); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); }
+      else { buf_puts(b, "(sp_float)("); emit_int_expr(c, argv[0], b); buf_puts(b, ")"); }
       buf_puts(b, ")");
       break;
     }
@@ -1177,9 +1205,9 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
         buf_printf(b, "; sp_float _t%d, _t%d;"
                       " if (isnan(_t%d)) _t%d = _t%d = _t%d;"
                       " else { if (_t%d == 0.0) sp_raise_cls(\"ZeroDivisionError\", \"divided by 0\");"
-                      " _t%d = (_t%d == 0.0 || (isinf(_t%d) && !isinf(_t%d))) ? _t%d : fmod(_t%d, _t%d);"
+                      " _t%d = (_t%d == SP_FLT(0.0) || (isinf(_t%d) && !isinf(_t%d))) ? _t%d : fmod(_t%d, _t%d);"
                       " _t%d = (isinf(_t%d) && !isinf(_t%d)) ? _t%d : round((_t%d - _t%d) / _t%d);"
-                      " if (_t%d * _t%d < 0) { _t%d += _t%d; _t%d -= 1.0; } }"
+                      " if (_t%d * _t%d < 0) { _t%d += _t%d; _t%d -= SP_FLT(1.0); } }"
                       " sp_RbVal _t%d = sp_box_f_to_int(_t%d); SP_GC_ROOT_RBVAL(_t%d);"
                       " sp_PolyArray *_t%d = sp_PolyArray_new(); SP_GC_ROOT(_t%d);"
                       " sp_PolyArray_push(_t%d, _t%d); sp_PolyArray_push(_t%d, sp_box_float(_t%d)); _t%d; })",
@@ -1293,6 +1321,14 @@ int emit_call_bigint_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, cons
            sign bit, or 0 below bit 0 (sp_bigint_shift_count saturates it) */
         if (repr_of(c, argv[0]).kind != RK_BOXED && repr_as_ty(c, argv[0]) == TY_BIGINT) {
           buf_puts(b, "sp_bigint_shift_count("); emit_expr(c, argv[0], b); buf_puts(b, ")");
+        }
+        /* (and so does a boxed one that holds a Bignum, a local that may hold a String as well) */
+        else if (repr_of(c, argv[0]).kind == RK_BOXED) {
+          int tv = ++g_tmp;
+          buf_printf(b, "({ sp_RbVal _t%d = ", tv);
+          emit_boxed(c, argv[0], b);
+          buf_printf(b, "; _t%d.tag == SP_TAG_BIGINT && _t%d.v.p ? sp_bigint_shift_count((sp_Bigint *)_t%d.v.p) : sp_poly_arg_int_chk(_t%d); })",
+                     tv, tv, tv, tv);
         }
         else emit_int_expr(c, argv[0], b);
         buf_printf(b, "; _t%d < 0 ? (sp_int)0 : (sp_int)(sp_bigint_to_int(sp_bigint_shr(_t%d, _t%d)) & 1); })",
@@ -1412,7 +1448,7 @@ int emit_call_iter_expr_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
      receiver range (Ruby returns self) (#2415) */
   if (recv >= 0 && nt_ref(nt, id, "block") >= 0 && is_step_call(name) &&
       (repr_of(c, recv).range == TY_INT || repr_of(c, recv).range == TY_FLOAT)) {
-    int slot = g_n_argov, bound = iter_recv_bind_once(c, recv);
+    int slot = g_argov.n, bound = iter_recv_bind_once(c, recv);
     buf_puts(b, "({ ");
     emit_iteration_stmt(c, id, b, 0);
     emit_expr(c, recv, b); buf_puts(b, "; })");
@@ -1432,7 +1468,7 @@ int emit_call_iter_expr_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
          repr_of(c, recv).big || an_rat_value(c, recv))))) {
     /* the receiver is read twice, by the loop and as the answer: one that
        acts (`next_n.times { }`) is bound once */
-    int slot = g_n_argov, bound = iter_recv_bind_once(c, recv);
+    int slot = g_argov.n, bound = iter_recv_bind_once(c, recv);
     buf_puts(b, "({ ");
     emit_iteration_stmt(c, id, b, 0);
     emit_expr(c, recv, b); buf_puts(b, "; })");
@@ -1477,8 +1513,8 @@ int emit_call_iter_expr_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
         /* a boxed or Bignum limit is labeled as it is, and bounds the walk by
            its kind */
         int tv = ++g_tmp;
-        buf_printf(b, "sp_RbVal _t%d = ", tv); emit_boxed(c, argv[0], b);
-        buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_int _t%d = sp_int_step_lim(_t%d, %d)", tv, tl, tv, up);
+        emit_root_boxed_node(c, argv[0], tv, " ", b);
+        buf_printf(b, "sp_int _t%d = sp_int_step_lim(_t%d, %d)", tl, tv, up);
         if (up) buf_printf(b, "; sp_int_step_enum((sp_Range){ .first = _t%d, .last = _t%d, .excl = 0 }", tr, tl);
         else buf_printf(b, "; sp_int_step_enum(sp_range_new_step(_t%d, _t%d, 0, -1LL)", tr, tl);
         buf_printf(b, ", _t%d, \"%s\", _t%d); })", tr, name, tv);
@@ -1554,24 +1590,32 @@ int emit_op_float_rationalize(Compiler *c, const BopCtx *x, Buf *b) {
   int argc;
   const int *argv = call_args(c->nt, x->id, &argc);
   int arg = argv[0];
-  /* the receiver as a float: a Float, or a Rational's value (the Rational
-     row of the same name ends here too) */
+  /* the receiver: a Float, or a Rational (the Rational row of the same name
+     ends here too, and answers through sp_rational_rationalize) */
   Buf rf; memset(&rf, 0, sizeof rf);
-  if (x->rt == TY_RATIONAL) buf_puts(&rf, "sp_rational_to_f(");
   if (x->rtext) buf_puts(&rf, x->rtext);
   else emit_expr(c, x->recv, &rf);
-  if (x->rt == TY_RATIONAL) buf_puts(&rf, ")");
   const char *r = rf.p ? rf.p : "";
   TyKind et = repr_as_ty(c, arg);
   if (!rationalize_eps_is_number(et)) {
     buf_printf(b, "({ (void)(%s); ", r);
     emit_rationalize_eps_raise(c, arg, b);
-    buf_puts(b, " sp_float_rationalize0(0.0); })");
+    buf_puts(b, " sp_float_rationalize0(SP_FLT(0.0)); })");
   }
-  else {
+  else if (x->rt != TY_RATIONAL) {
     buf_printf(b, "sp_float_rationalize(%s, ", r);
     emit_rationalize_eps_float(c, arg, et, b);
     buf_puts(b, ")");
+  }
+  else if (ty_is_untyped(et)) {
+    buf_printf(b, "sp_rational_rationalize_v(%s, ", r);
+    emit_boxed(c, arg, b);
+    buf_puts(b, ")");
+  }
+  else {
+    buf_printf(b, "sp_rational_rationalize(%s, ", r);
+    emit_rationalize_eps_float(c, arg, et, b);
+    buf_printf(b, ", %d)", et != TY_FLOAT && et != TY_COMPLEX);
   }
   free(rf.p);
   return 1;
@@ -1637,7 +1681,7 @@ int poly_kind_arms_open(Compiler *c, int id, PolyKindArms *pa, Buf *b) {
   memset(pa, 0, sizeof *pa);
   const char *name = nt_str(nt, id, "name");
   int recv = nt_ref(nt, id, "receiver");
-  if (!name || recv < 0 || nt_call_has_block_arg(nt, id) || g_n_argov + 8 > MAX_ARG_OVERRIDE) return 0;
+  if (!name || recv < 0 || nt_call_has_block_arg(nt, id) || g_argov.n + 8 > MAX_ARG_OVERRIDE) return 0;
   int argc; const int *argv = call_args(nt, id, &argc);
   if (nt_argv_has(nt, argv, argc, NT_ARG_SPLAT | NT_ARG_BLOCK | NT_ARG_KEYWORDS)) return 0;
   int blk = nt_ref(nt, id, "block") >= 0, any = 0;
@@ -1651,7 +1695,7 @@ int poly_kind_arms_open(Compiler *c, int id, PolyKindArms *pa, Buf *b) {
   Buf ab; memset(&ab, 0, sizeof ab);
   for (int i = 0; i < ns; i++) {
     argov_reserve();
-    int slot = g_n_argov;
+    int slot = g_argov.n;
     view_bind(recv, S[i].fmt, tv);
     int fv = view_push_typed_face(c, recv, S[i].k, 0);
     size_t pre = g_pre->len;

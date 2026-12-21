@@ -24,12 +24,14 @@ typedef struct {
   sp_RbVal recv;         /* to_enum: the receiver and the method it calls */
   const char *meth;
   int kw;                /* to_enum: the last of args is the keywords of the call */
+  FxProc *size;          /* to_enum: the block of the call, which Enumerator#size calls */
 } FxFiberData;
 
 static void fx_fiber_data_scan(void *p) {
   FxFiberData *d = (FxFiberData *)p;
   if (d->proc) sp_gc_mark(d->proc);
   if (d->args) sp_gc_mark(d->args);
+  if (d->size) sp_gc_mark(d->size);
   sp_mark_rbval(d->recv);
   if (d->meth) sp_mark_string(d->meth);
 }
@@ -204,7 +206,112 @@ static int fx_toenum_each(sp_RbVal r, const FxBlock *blk, sp_RbVal *out) {
   return 1;
 }
 
-static sp_RbVal fx_to_enum(sp_RbVal recv, int argc, sp_RbVal *argv) {
+typedef struct {
+  sp_Enumerator *src;
+  sp_int n;
+  int cons;
+} FxRegroupSize;
+
+static void fx_regroup_size_scan(void *p) {
+  FxRegroupSize *s = (FxRegroupSize *)p;
+  if (s->src) sp_gc_mark(s->src);
+}
+
+static sp_int fx_toenum_size_fn(void *cap, sp_int argc, sp_int *args) {
+  (void)argc;
+  (void)args;
+  FxFiberData *d = (FxFiberData *)cap;
+  SP_GC_ROOT(d);
+  sp_PolyArray *a = sp_PolyArray_new();
+  SP_GC_ROOT(a);
+  for (sp_int i = 0; d->args && i < d->args->len; i++) sp_PolyArray_push(a, d->args->data[i]);
+  if (d->kw) L.kwhash = a->data[a->len - 1].v.p;
+  sp_RbVal r = fx_yield_x(&d->size->b, (int)a->len, a->data, 1);
+  L.kwhash = NULL;
+  sp_proc_ret_set(r);
+  return 0;
+}
+
+static sp_int fx_regroup_size_fn(void *cap, sp_int argc, sp_int *args) {
+  (void)argc;
+  (void)args;
+  FxRegroupSize *s = (FxRegroupSize *)cap;
+  SP_GC_ROOT(s);
+  sp_RbVal z = sp_box_nil();
+  if (!fx_toenum_size(sp_box_obj(s->src, SP_BUILTIN_ENUMERATOR), &z)) z = sp_Enumerator_size(s->src);
+  if (L.ctl != FX_CTL_NONE) {
+    sp_proc_ret_set(sp_box_nil());
+    return 0;
+  }
+  SP_GC_ROOT_RBVAL(z);
+  sp_RbVal r = sp_box_nil();
+  if (z.tag == SP_TAG_INT) {
+    sp_int v = z.v.i;
+    if (v <= 0) r = sp_box_int(0);
+    else if (s->cons) r = sp_box_int(v >= s->n ? v - s->n + 1 : 0);
+    else r = sp_box_int(v / s->n + (v % s->n != 0));
+  } else if (z.tag == SP_TAG_BIGINT) {
+    sp_RbVal zero = sp_box_int(0), bn = sp_box_int(s->n);
+    if (sp_poly_truthy(fx_send(z, "<=", 1, &zero))) {
+      r = zero;
+    } else if (s->cons) {
+      if (sp_poly_truthy(fx_send(z, ">=", 1, &bn))) {
+        sp_RbVal diff = fx_send(z, "-", 1, &bn);
+        SP_GC_ROOT_RBVAL(diff);
+        sp_RbVal one = sp_box_int(1);
+        r = fx_send(diff, "+", 1, &one);
+      } else {
+        r = zero;
+      }
+    } else {
+      sp_RbVal one = sp_box_int(1);
+      sp_RbVal q = fx_send(z, "-", 1, &one);
+      SP_GC_ROOT_RBVAL(q);
+      q = fx_send(q, "/", 1, &bn);
+      SP_GC_ROOT_RBVAL(q);
+      r = fx_send(q, "+", 1, &one);
+    }
+  } else if (z.tag == SP_TAG_FLT && isinf(z.v.f) && z.v.f > 0) {
+    r = z;
+  }
+  sp_proc_ret_set(r);
+  return 0;
+}
+
+static int fx_is_size_proc(sp_RbVal v) {
+  if (v.tag != SP_TAG_OBJ || v.cls_id != SP_BUILTIN_PROC || !v.v.p) return 0;
+  const sp_Proc *p = (const sp_Proc *)v.v.p;
+  return p->fn == (void *)fx_toenum_size_fn || p->fn == (void *)fx_regroup_size_fn;
+}
+
+/* Enumerator#size of an Enumerator carrying a Fluxpinel size proc (from
+   to_enum with a size block, or derived via with_index / each_slice /
+   each_cons). */
+static int fx_toenum_size(sp_RbVal r, sp_RbVal *out) {
+  if (r.tag != SP_TAG_OBJ || r.cls_id != SP_BUILTIN_ENUMERATOR || !r.v.p) return 0;
+  const sp_Enumerator *e = (const sp_Enumerator *)r.v.p;
+  if (!fx_is_size_proc(e->size)) return 0;
+  (void)sp_proc_call((sp_Proc *)e->size.v.p, 0, NULL);
+  *out = _sp_proc_poly_ret;
+  return 1;
+}
+
+static void fx_regroup_size_attach(sp_Enumerator *res, sp_Enumerator *src, sp_int n, int cons) {
+  if (!res || !src || !res->gen || !src->gen || res->size.tag != SP_TAG_NIL || src->size.tag == SP_TAG_NIL) return;
+  if (src->size_nil && !fx_is_size_proc(src->size)) return;
+  SP_GC_ROOT(res);
+  SP_GC_ROOT(src);
+  FxRegroupSize *s = (FxRegroupSize *)sp_gc_alloc(sizeof *s, NULL, fx_regroup_size_scan);
+  s->src = src;
+  s->n = n;
+  s->cons = cons;
+  SP_GC_ROOT(s);
+  sp_RbVal sz = sp_box_proc(sp_proc_new((void *)fx_regroup_size_fn, s, sp_bm_cap_scan));
+  sp_gc_wb(res);
+  res->size = sz;
+}
+
+static sp_RbVal fx_to_enum_b(sp_RbVal recv, int argc, sp_RbVal *argv, const FxBlock *blk) {
   SP_GC_ROOT_RBVAL(recv);
   /* a String of the heap: the scan of d marks it */
   const char *meth = sp_sprintf("%s", argc ? fx_name_arg(argv[0]) : "each");
@@ -219,11 +326,15 @@ static sp_RbVal fx_to_enum(sp_RbVal recv, int argc, sp_RbVal *argv) {
   d->recv = recv;
   d->meth = meth;
   d->kw = kw;
+  d->size = NULL;
   sp_PolyArray *a = sp_PolyArray_new();
   SP_GC_ROOT(a);
   for (int i = 1; i < argc; i++) sp_PolyArray_push(a, argv[i]);
+  FxProc *sz = blk ? fx_fiber_proc(blk) : NULL;
+  SP_GC_ROOT(sz);
   sp_gc_wb(d);
   d->args = a;
+  d->size = sz;
   const char *label = meth;
   SP_GC_ROOT_STR(label);
   if (argc > 1) {
@@ -237,10 +348,17 @@ static sp_RbVal fx_to_enum(sp_RbVal recv, int argc, sp_RbVal *argv) {
     }
     label = sp_sprintf("%s(%s)", meth, in);
   }
-  sp_Enumerator *e = sp_Enumerator_new_gen(fx_fiber_body, d, sp_box_nil());
+  sp_RbVal size = sp_box_nil();
+  SP_GC_ROOT_RBVAL(size);
+  if (sz) size = sp_box_proc(sp_proc_new((void *)fx_toenum_size_fn, d, sp_bm_cap_scan));
+  sp_Enumerator *e = sp_Enumerator_new_gen(fx_fiber_body, d, size);
   SP_GC_ROOT(e);
   sp_enum_with_src(e, recv, label);
   return sp_box_obj(e, SP_BUILTIN_ENUMERATOR);
+}
+
+static sp_RbVal fx_to_enum(sp_RbVal recv, int argc, sp_RbVal *argv) {
+  return fx_to_enum_b(recv, argc, argv, NULL);
 }
 
 /* ---- the class methods ---- */
@@ -500,6 +618,15 @@ static sp_RbVal fx_synchronize(sp_mutex *m, const FxBlock *blk) {
   return v;
 }
 
+static sp_sym fx_thread_key(sp_RbVal v, const char *name) {
+  if (v.tag == SP_TAG_SYM) return (sp_sym)v.v.i;
+  if (fx_is_string(v)) {
+    const char *s = sp_poly_recv_s(v, name);
+    return sp_sym_intern_n(s, sp_str_byte_len(s));
+  }
+  return sp_thread_local_key(v);
+}
+
 static int fx_fiber_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                            sp_RbVal *out) {
   if (r.tag == SP_TAG_CLASS) {
@@ -529,15 +656,47 @@ static int fx_fiber_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
       *out = sp_box_nil();
       return 1;
     }
-    /* the fiber-local slots, by a Symbol or a String */
-    if ((FX_IS("[]") || FX_IS("key?")) && argc == 1 && fx_is_string(argv[0])) {
-      sp_sym k = sp_sym_intern(sp_poly_recv_s(argv[0], name));
+    /* fiber-local slots (t->tls) and thread-local variables (t->tvars). The generated wrapper answers a slot
+       with a Symbol as its key. */
+    int sym_key = argc >= 1 && argv[0].tag == SP_TAG_SYM;
+    if ((FX_IS("[]") || FX_IS("key?")) && !(argc == 1 && sym_key)) {
+      if (argc != 1) fx_arity_error(argc, 1, 0, 0);
+      sp_sym k = fx_thread_key(argv[0], name);
       *out = name[0] == 'k' ? sp_box_bool(sp_Thread_tls_key(t, k)) : sp_Thread_tls_get(t, k);
       return 1;
     }
-    if (FX_IS("[]=") && argc == 2 && fx_is_string(argv[0])) {
-      *out = sp_Thread_tls_set(t, sp_sym_intern(sp_poly_recv_s(argv[0], name)), argv[1]);
+    if (FX_IS("[]=") && !(argc == 2 && sym_key)) {
+      if (argc != 2) fx_arity_error(argc, 2, 0, 0);
+      sp_sym k = fx_thread_key(argv[0], name);
+      *out = sp_Thread_tls_set(t, k, argv[1]);
       return 1;
+    }
+    if (FX_IS("thread_variable_get") || FX_IS("thread_variable?")) {
+      if (argc != 1) fx_arity_error(argc, 1, 0, 0);
+      sp_sym k = fx_thread_key(argv[0], name);
+      int is_q = name[strlen(name) - 1] == '?';
+      *out = is_q ? sp_box_bool(sp_Thread_tvar_key(t, k)) : sp_Thread_tvar_get(t, k);
+      return 1;
+    }
+    if (FX_IS("thread_variable_set")) {
+      if (argc != 2) fx_arity_error(argc, 2, 0, 0);
+      sp_sym k = fx_thread_key(argv[0], name);
+      *out = sp_Thread_tvar_set(t, k, argv[1]);
+      return 1;
+    }
+    if (FX_IS("thread_variables")) {
+      if (argc != 0) fx_arity_error(argc, 0, 0, 0);
+      *out = sp_box_poly_array(sp_Thread_tvar_keys(t));
+      return 1;
+    }
+    if (FX_IS("fetch")) {
+      if (argc < 1 || argc > 2) fx_arity_error(argc, 1, 1, 0);
+      sp_sym k = fx_thread_key(argv[0], name);
+      if (sp_Thread_tls_key(t, k)) { *out = sp_Thread_tls_get(t, k); return 1; }
+      if (blk) { *out = fx_yield(blk, 1, &argv[0]); return 1; }
+      if (argc == 2) { *out = argv[1]; return 1; }
+      sp_exc_stage_recv(r);
+      sp_raise_key_not_found(argv[0]);
     }
     return 0;
   }
