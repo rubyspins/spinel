@@ -2849,6 +2849,29 @@ static int seed_new_initialize(Compiler *c, int id, const char *name) {
 /* Resolve direct call targets for --strict-rbs: covers ConstantPathNode,
    Cls.new -> Cls#initialize, SelfNode, and CP_DIRECT call plans in addition
    to seed_call_target. */
+static int seed_call_target_strict(Compiler *c, int id, const char *name);
+/* Did a call that only may reach method mi widen this parameter: a call on a
+   poly receiver (a class held in a variable, `dc.new(v)`) that bound its
+   arguments here as one of the methods it may reach (bind_dynamic_new_initializers,
+   bind_param_candidates), a call that names no method of its own? Should it
+   ever reach mi, its conversion raises TypeError where it runs, as the
+   version-entry skips above leave to run time; the seed holds for every call
+   that names mi. */
+static int strict_rbs_speculative_widening(Compiler *c, int mi, const LocalVar *lv) {
+  const NodeTable *nt = c->nt;
+  int w = lv->why.node;
+  if (w < 0) return 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    int argc = 0; const int *argv = nt_call_args(nt, id, &argc);
+    for (int a = 0; a < argc; a++) {
+      if (argv[a] != w) continue;
+      const char *name = nt_str(nt, id, "name");
+      return name && seed_call_target_strict(c, id, name) != mi;
+    }
+  }
+  return 0;
+}
+
 static int seed_call_target_strict(Compiler *c, int id, const char *name) {
   int mi = seed_call_target(c, id, name);
   if (mi >= 0) return mi;
@@ -3321,7 +3344,8 @@ static void strict_rbs_check_calls(Compiler *c) {
           rbs_state(c)->seed_bad = 1;
         }
       }
-      if (dropped && !(param_reported && i < 64 && param_reported[mi * 64 + i])) {
+      if (dropped && !(param_reported && i < 64 && param_reported[mi * 64 + i]) &&
+          !strict_rbs_speculative_widening(c, mi, lv)) {
         const char *file = NULL; int ln = 0;
         seed_node_loc(nt, m->def_node, &file, &ln);
         fprintf(stderr,

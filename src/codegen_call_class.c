@@ -3214,7 +3214,15 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
             continue;
           }
           if (ffi_spec_is_str(spec)) {
-            if (at == TY_POLY) {
+            const char *bad = ty_is_array(at) || ty_is_hash(at) || ty_is_int_or_float(at) ? builtin_class_of_type(at) : NULL;
+            if (bad) {
+              /* An Array or a number is no C string: the ffi gem raises
+                 TypeError (in a branch the types say is dead, the value
+                 still has to be well-typed C) */
+              buf_puts(&call_buf, "((void)("); emit_expr_for_effect(c, argv[ai], &call_buf);
+              buf_printf(&call_buf, "), sp_raise_cls(\"TypeError\", \"no implicit conversion of %s into String\"), (const char *)0)", bad);
+            }
+            else if (at == TY_POLY) {
               /* a boxed String may be a shared handle (a mutable String boxed
                  as SP_BUILTIN_STRBUF), whose .v.s is the handle, not the
                  bytes; nil is FFI's NULL, anything else a TypeError (#5679) */
@@ -7956,13 +7964,9 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
      receiving class rides in (cmethod_takes_self_cls) resolve the name at run
      time rather than folding the defining class's. */
   /* bare `name` inside a class method body -> the class name */
-  if (argc == 0 && (recv < 0 ? is_class_name_name(name) :
-      (is_name_reader(name) &&
-       nt_kind(nt, recv) == NK_SelfNode &&
-       !nt_pass_flag(nt, recv, NT_PF_SCLASS_VALUE)))) {   /* a singleton class's is its own */
+  if (argc == 0 && call_is_cmethod_class_name(c, id)) {
     Scope *encl = comp_scope_of(c, id);
-    if (encl && encl->is_cmethod && encl->class_id >= 0 &&
-        cplan_cmethod_target(c, id, encl->class_id, name, 0) < 0) {
+    {
       if (cmethod_takes_self_cls(c, encl))
         buf_printf(b, "%s(%s)", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), cmethod_self_cls(c, encl));
       else if (comp_class_anonymous(c, encl->class_id))
@@ -7977,6 +7981,27 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
     }
   }
   return 0;
+}
+
+/* `name`, or self.name / self.to_s / self.inspect, in a class method body
+   with no class method of that name: codegen answers the class's name as
+   bytes (sp_class_name_or_nil, or a literal), never a String handle, even
+   where the plan took the call for a dispatch over the program's own
+   instance methods of that name (an implicit self typed as a boxed value). */
+int call_is_cmethod_class_name(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  if (id < 0 || nt_kind(nt, id) != NK_CallNode) return 0;
+  const char *name = nt_str(nt, id, "name");
+  int recv = nt_ref(nt, id, "receiver"), argc = 0;
+  call_args(nt, id, &argc);
+  if (!name || argc != 0) return 0;
+  if (recv < 0 ? !is_class_name_name(name) :
+      !(is_name_reader(name) && nt_kind(nt, recv) == NK_SelfNode &&
+        !nt_pass_flag(nt, recv, NT_PF_SCLASS_VALUE)))   /* a singleton class's is its own */
+    return 0;
+  Scope *encl = comp_scope_of(c, id);
+  return encl && encl->is_cmethod && encl->class_id >= 0 &&
+         cplan_cmethod_target(c, id, encl->class_id, name, 0) < 0;
 }
 
 static int emit_root_reopen_call_plain(Compiler *c, int id, Buf *b, const NodeTable *nt, int recv, int ci, int mi);
