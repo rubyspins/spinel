@@ -74,7 +74,7 @@ typedef struct sp_Fiber{sp_fiber_ctx ctx;sp_fiber_ctx caller_ctx;char*stack;size
   void *tsan_fiber;                 /* __tsan fiber handle for this coroutine */
   struct sp_Fiber *caller_fiber;    /* who switched into us (the swap-out target) */
 #endif
-}sp_Fiber;
+unsigned char asking_name;/* inside a class method name a NoMethodError text asks (sp_nomethod_user_class_name) */}sp_Fiber;
 /* A thread's fiber is done with its stack once its body has returned and the
    worker has switched off it: the stack goes back to the cache (sp_fiber.c). */
 void sp_fiber_release_stack(sp_Fiber *f);
@@ -86,6 +86,8 @@ void sp_fiber_release_stack(sp_Fiber *f);
    root fiber it is initialized to stays a shared static until per-worker root
    fibers land with the workers.) */
 extern SP_TLS sp_Fiber *sp_fiber_current;
+/* asking_name for a thread whose sp_fiber_current is NULL */
+extern SP_TLS unsigned char sp_main_asking_name;
 
 /* Adopt the calling OS thread's root fiber (its native scheduler stack) as its
    current coroutine, and read that per-worker root back. Worker 0 calls
