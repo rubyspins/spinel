@@ -460,8 +460,8 @@ static const char *struct_layout_prefix(Compiler *c, int k, const char *f) {
    (#10549). `def` itself when no ancestor qualifies. */
 static int reader_layout_class(Compiler *c, int def, const char *rn) {
   if (def < 0 || def >= c->nclasses || !rn) return def;
-  char ivn[256]; snprintf(ivn, sizeof ivn, "@%s", rn);
-  char f[256]; snprintf(f, sizeof f, "%s", iv_c(rn));
+  SP_NAME(ivnn); const char *ivn = sp_namef(&ivnn, "@%s", rn);
+  SP_NAME(fn); const char *f = sp_namef(&fn, "%s", iv_c(rn));
   ClassInfo *dc = &c->classes[def];
   HolderRef dh;
   int ivx = holder_ivar_named(c, def, ivn, IVS_INST | IVS_CLASS, &dh) ? dh.idx : -1;
@@ -624,6 +624,10 @@ static void emit_poly_user_arm0(Compiler *c, int id, const char *name, TyKind re
     return;
   }
   if (a->kind == PA_SYNTH_ENUM) {
+    if (sp_streq(name, "each_with_index"))
+      buf_printf(b, " case %d: _t%d = sp_box_obj(sp_Enumerator_new_ewi(sp_obj_struct_values_fn(_t%d), 0), "
+                    "SP_BUILTIN_ENUMERATOR); break;", k, tr, tv);
+    else
     buf_printf(b, " case %d: _t%d = sp_box_obj(sp_Enumerator_new_from(%s(_t%d)), "
                   "SP_BUILTIN_ENUMERATOR); break;",
                k, tr, is_each_name(name) ? "sp_obj_struct_values_fn" : "sp_obj_to_h_fn", tv);
@@ -2096,6 +2100,33 @@ int emit_poly_dispatch_block(Compiler *c, int id, const char *name, int zero_arg
   return blk_tmp;
 }
 
+/* Is instance of class k walked over its members where a boxed receiver's `name` takes a block: a Struct with no
+   method of the program's for the name, and, but for Struct's own select and filter, no #each of its own? */
+int poly_struct_walks(Compiler *c, int id, int k, const char *name) {
+  static const char *const walks[] = { "map", "collect", "select", "filter", "find_all", "reject", "sort_by", NULL };
+  const ClassInfo *ci = &c->classes[k];
+  if (!name || !str_in(name, walks) || !ci->is_struct || ci->is_data || !ci->instantiated) return 0;
+  /* (a method or a member of the name is the class's own) */
+  if (call_answers(c, id, k, name, 0, NULL)) return 0;
+  /* (an undefined or non-public name raises, as the default arm does) */
+  CplanPresence own;
+  cplan_table_presence(c, k, 0, name, &own);
+  if (own.undef || own.vis != SP_VIS_PUBLIC) return 0;
+  static const char *const reopened[] = { "Struct", "Enumerable" };
+  for (int i = 0; i < 2; i++) {
+    int m = comp_builtin_class_named(c, reopened[i]);
+    if (m >= 0 && call_answers(c, id, m, name, 0, NULL)) return 0;
+  }
+  if (sp_streq(name, "select") || sp_streq(name, "filter")) return 1;
+  /* (the `each` a Struct class is given has no source line; an undefined one
+     or a member of the name leaves the walk nothing to run) */
+  if (cplan_undefined(c, k, 0, "each")) return 0;
+  MethodLookup each = { .def_class = -1 };
+  int e = call_target(c, id, k, "each", 0, &each);
+  if (each.kind == ML_ATTR) return 0;
+  return e < 0 || nt_int(c->nt, c->scopes[e].def_node, "node_line", 0) <= 0;
+}
+
 /* The rest of a zero-argument poly dispatch's pre-arms, after the tag
    chain (emit_poly_prearms0): the block a candidate takes, hoisted once as
    a proc (its temp is the result), a builtin container or Mutex driving
@@ -2133,6 +2164,21 @@ void emit_poly_prearms0_blk(Compiler *c, int id, const char *name, const PolySpe
       buf_printf(b, ") { _t%d = ", tr);
       plan_put_result(c, id, ret, pcall, b);
       buf_puts(b, "; }\nelse ");
+      /* a Struct walks the Array of its members */
+      int nwalk = 0;
+      for (int k = 0; g_cgp.gen_obj_struct_values && k < c->nclasses; k++) {
+        if (!poly_struct_walks(c, id, k, name)) continue;
+        if (!nwalk++) buf_printf(b, "if (_t%d.tag == SP_TAG_OBJ && (", tv);
+        else buf_puts(b, " || ");
+        buf_printf(b, "_t%d.cls_id == %d", tv, k);
+      }
+      if (nwalk) {
+        char scall[160];
+        snprintf(scall, sizeof scall, "sp_poly_struct_enum_proc(_t%d, %s, _t%d)", tv, pen_op, blk_tmp0);
+        buf_printf(b, ")) { _t%d = ", tr);
+        plan_put_result(c, id, ret, scall, b);
+        buf_puts(b, "; }\nelse ");
+      }
     } }
   /* Builtin block-taking pre-arms (Mutex#synchronize, Array#each_index,
      Integer#times, String/IO#each_line/each_char/each_byte/each_codepoint)
@@ -2197,17 +2243,31 @@ void emit_poly_prearms0_blk(Compiler *c, int id, const char *name, const PolySpe
         buf_printf(&lcall, "sp_penum_call1(_t%d, SP_SEBOX(_t%d)); } _t%d; })", blk_tmp0, line, tv);
       }
       else {
-        int ta = ++g_tmp, ti = ++g_tmp;
-        if (ba->op == PB0_EACH_CHAR)
-          buf_printf(&lcall, "({ sp_StrArray *_t%d = %s(sp_poly_recv_s(_t%d, \"%s\")); SP_GC_ROOT(_t%d);"
-                                      " for (sp_int _t%d = 0; _t%d < sp_StrArray_length(_t%d); _t%d++)"
-                                      " sp_penum_call1(_t%d, SP_SEBOX(sp_StrArray_get_e(_t%d, _t%d))); _t%d; })",
-                     ta, ba->fn, tv, name, ta, ti, ti, ta, ti, blk_tmp0, ta, ti, tv);
-        else
-          buf_printf(&lcall, "({ sp_IntArray *_t%d = %s(sp_poly_recv_s(_t%d, \"%s\")); SP_GC_ROOT(_t%d);"
-                                      " for (sp_int _t%d = 0; _t%d < sp_IntArray_length(_t%d); _t%d++)"
-                                      " sp_penum_call1(_t%d, sp_box_int(sp_IntArray_get(_t%d, _t%d))); _t%d; })",
-                     ta, ba->fn, tv, name, ta, ti, ti, ta, ti, blk_tmp0, ta, ti, tv);
+        /* (walked as the inline arms walk a boxed String, emit_poly_call0_arms: the characters by byte offset over a
+           copy of the bytes, the bytes as they are on each turn; a list of every element, made first, cost the whole
+           String to a block that leaves early) */
+        int th = ++g_tmp, ta = ++g_tmp, ti = ++g_tmp;
+        buf_printf(&lcall, "({ sp_String *_t%d = sp_poly_recv_strbuf(_t%d, \"%s\"); SP_GC_ROOT(_t%d);", th, tv, name, th);
+        if (ba->op == PB0_EACH_CHAR) {
+          int ts = ++g_tmp, tn = ++g_tmp, te = ++g_tmp;
+          buf_printf(&lcall, " const char *_t%d = sp_strbuf_read_own(_t%d); SP_GC_ROOT_STR(_t%d);"
+                             " size_t _t%d = sp_str_byte_len(_t%d);"
+                             " for (size_t _t%d = 0; _t%d < _t%d; ) { sp_String *_t%d = sp_String_new_shared(sp_str_char_step(_t%d, _t%d, &_t%d));"
+                             " SP_GC_ROOT(_t%d); sp_penum_call1(_t%d, SP_SEBOX(_t%d)); } _t%d; })",
+                     ts, th, ts, tn, ts, ti, ti, tn, te, ts, tn, ti, te, blk_tmp0, te, tv);
+        }
+        else {
+          int bytes = ba->op == PB0_EACH_BYTE;
+          if (!bytes) buf_printf(&lcall, " sp_IntArray *_t%d = sp_str_codepoints_walk(_t%d); SP_GC_ROOT(_t%d);", ta, th, ta);
+          if (bytes)
+            buf_printf(&lcall, " for (sp_int _t%d = 0; _t%d < (sp_int)sp_str_byte_len(sp_String_cstr(_t%d)); _t%d++)"
+                               " sp_penum_call1(_t%d, sp_box_int((sp_int)(unsigned char)sp_String_cstr(_t%d)[_t%d])); _t%d; })",
+                       ti, ti, th, ti, blk_tmp0, th, ti, tv);
+          else
+            buf_printf(&lcall, " for (sp_int _t%d = 0; _t%d < (_t%d ? sp_IntArray_length(_t%d) : (sp_int)sp_str_byte_len(sp_String_cstr(_t%d))); _t%d++)"
+                               " sp_penum_call1(_t%d, sp_box_int(_t%d ? sp_IntArray_get(_t%d, _t%d) : (sp_int)(unsigned char)sp_String_cstr(_t%d)[_t%d])); _t%d; })",
+                       ti, ti, ta, ta, th, ti, blk_tmp0, ta, ta, ti, th, ti, tv);
+        }
       }
       buf_printf(b, "if (sp_rbval_is_string(_t%d)) { _t%d = ", tv, tr);
       plan_put_result(c, id, ret, lcall.p, b);

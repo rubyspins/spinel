@@ -41,3 +41,9 @@ end
 puts Dialect.new.name
 p Model.problems
 puts Record.schema_problems
+
+class Named
+  def self.name = "custom"
+  def self.label = "#{name}/#{self.name}"
+end
+puts Named.label
