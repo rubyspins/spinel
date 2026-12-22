@@ -604,6 +604,9 @@ typedef struct {
      (register_attr_versions), whose calls the slot stands in for
      (cplan_sg_accessor) */
   unsigned char versioned, replaced, attr_version;
+  /* A visible accessor declaration keeps the attr call's own location
+     and parameters. Only aliases need the original declaration below. */
+  unsigned char accessor_decl;
   /* the method made of an accessor an alias names
      (alias_accessor_method): 1 + the node of the attr_* call that declares
      it, 0 for none */
@@ -624,6 +627,14 @@ typedef struct {
   int pf_clone;
   int pf_source;
   int pf_by_name;
+  /* a proc-form clone made only because a block of the body reads the `&b`,
+     of a method no other path reaches the clone of (pf_blk_cell_only_ok):
+     whether that block runs as a proc, and b needs its cell, is known only
+     once the yield lowering and the capture marking have run; pf_unrun is the
+     settled answer (pf_settle_blk_cell_clones): b is no cell, every call
+     splices the source, and nothing runs the clone (proc_form_live) */
+  unsigned char pf_blk_cell_only;
+  unsigned char pf_unrun;
   /* a type clone (make_type_clones): 1 + the method it copies, the copy
      the calls passing one settled argument type bind instead (Compiler
      ts_site); 0 for none */
@@ -931,7 +942,7 @@ static inline int scope_by_name_hidden(const Scope *s) {
    replaces: CRuby's Method of it has the accessor's parameter list (`_`
    for a writer's one), not the synthesized def's */
 static inline int scope_of_accessor(const Scope *s) {
-  return s->attr_version || s->accessor_of;
+  return s->attr_version || s->accessor_decl || s->accessor_of;
 }
 
 static inline TyKind scope_set_ret(Scope *s, TyKind t) {
@@ -2429,6 +2440,14 @@ typedef struct {
      pass-level mode flags). */
   struct {
     int final_bind_pass;
+    /* Set for the one pass that decides, on the settled types, the container
+       seeds a box reached while the fixpoint ran: a parameter's, a return's and
+       an ivar's (LocalVar.rbs_box_held, Scope.ret_rbs_box_held,
+       ClassInfo.ivar_box_held; an_settle_seed_boxes). */
+    int seed_box_settled;
+    int pbs_ran;
+    unsigned pbs_nt_ver;
+    unsigned long pbs_nt_edits;
     int infer_ignore_brk;
     int ret_no_new_poly;
     int ivn_entries_hold;
@@ -2449,6 +2468,7 @@ typedef struct {
     int yvt_mi_init;
     int yvt_mi_init_mi;
   } an;
+  void *new_call_idx;           /* lazy class-bucketed index of `new`/`super` init calls (analyze_pass.c) */
   int repr_sealed;              /* set by repr_seal() once analysis is final */
   struct Repr *node_repr;       /* lazily materialized plain Repr per node (repr_seal) */
   unsigned *node_repr_ver;      /* node_repr_epoch when node_repr[i] was computed (0 = empty) */
@@ -2465,6 +2485,13 @@ typedef struct {
   RfEnv *rf_envs;
   int nrf_envs, crf_envs;
 } Compiler;
+/* analyze_pass.c: a loop of the fixpoint that reads the container walks' typed answers past their generation.
+   begin and iter answer and take whether it does; exit answers 1 where the loop may end, 0 where what it read
+   no longer holds and it runs an iteration afresh. */
+int cmr_opt_begin(void);
+void cmr_opt_iter(int opt);
+int cmr_opt_exit(Compiler *c, int *opt);
+void cmr_opt_end(Compiler *c, int *opt);
 /* A scope's shape moved: its name, its class, is_cmethod, its entry kind or the flags that say what copy it is and what it
    guards (mixin_guarded, guard_behind, mixin_unversioned, mixin_conditional, shadow, is_include_copy, is_extend_copy,
    is_prepend_copy, origin_module_ci). Kept apart from the type edits (comp_touch_scope alone), as the position memos
@@ -2494,6 +2521,7 @@ void codegen_call_caches_free(const Compiler *c);  /* codegen_call.c */
 void codegen_poly_plan_caches_free(const Compiler *c); /* codegen_poly_plan.c */
 void analyze_cls_caches_free(const Compiler *c);   /* analyze_cls.c */
 void analyze_util_caches_free(const Compiler *c);  /* analyze_util.c */
+void an_new_call_idx_free(Compiler *c);            /* analyze_pass.c */
 void codegen_stmt_caches_free(void);               /* codegen_stmt.c */
 /* Is `name` one of the n strings in `list`? (0 for a NULL name) */
 int name_list_has(char **list, int n, const char *name);
@@ -2831,6 +2859,9 @@ int class_const_by_may_mixin_ahead(Compiler *c, int k, const char *nm, const cha
 /* ...that module's slot (its class in *mm, its key in *mk) where it is held as lv, the one the lookup without it
    finds, is: a read chooses between the two by the run (codegen_util.c); NULL for none */
 const LocalVar *const_may_mixin_ahead_slot(Compiler *c, int k, const char *nm, const LocalVar *lv, int *mm, const char **mk);
+/* K::NM where an included module ahead of NM's sure holder assigns NM under a condition: that module's slot, the
+   sure holder's in *sure (NULL for none such) */
+const LocalVar *const_flagged_mixin_pair(Compiler *c, int k, const char *nm, const LocalVar **sure);
 /* analyze_util.c: does class k or one above it reach the runtime's exception class nm (a module that includes
    Errno reaches Errno::ENOENT), its qualified name in out (when not NULL) */
 int class_reaches_runtime_exc_named(Compiler *c, int k, const char *nm, char *out, size_t on);
@@ -3287,7 +3318,7 @@ int        comp_arysub_name_is_array(Compiler *c, int id, int cid, const char *n
 int        comp_arysub_call(Compiler *c, int id, TyKind rt, TyKind *kind);
 int        comp_arysub_answer(Compiler *c, int id, int hash);
 int        comp_arysub_self_result(Compiler *c, int id, int hash);
-int        comp_arysub_args_viewed(Compiler *c, int id, TyKind rt);
+int        comp_arysub_args_viewed(Compiler *c, int id, TyKind rt, const char *n);
 int        comp_arysub_kernel_array(Compiler *c, int id);
 int        comp_array_method_name(const char *n);
 /* the class chain of cid embeds a Hash, not an Array */
@@ -3432,6 +3463,13 @@ int cls_fact_unbounded(Compiler *c, int node);
    chain's attr form with other parameters; an undef, a mixin), or the
    program reaches objects by reflection */
 int cls_fact_join(Compiler *c, int a, int b);
+/* The nearest class at or above every class of cls[0..n): two or more
+   classes of the program, each a plain object class on a plain chain (no
+   module, Struct, Data, native or value class, reopened builtin or
+   exception class on it). -1 when there is none or a class is not such a
+   class. A declared union of them (`# @rbs @x: A | B`) leaves the slot to
+   inference, which joins it there when its uses allow (cls_fact_join). */
+int cls_family_base(Compiler *c, const int *cls, int n);
 /* Once inference has settled: each node typed as a class a join allowed,
    whose class fact does not show it (an element read back out of an Array,
    what a block takes from one: the facts hold the classes beside the
@@ -3591,6 +3629,13 @@ int comp_scope_has_other_body(Compiler *c, int mi);
    memo cannot tell (the scope index is not frozen, or a class aliases the name): every class may. A pass that
    asks every class of the program about a name asks these alone. */
 int comp_chain_classes(Compiler *c, const char *name, int is_cm, int **out, int *n);
+/* The classes that may own or inherit a method, reader, or alias named `name`,
+   ascending (caller frees *out). Returns 1 when NameOwners answered (*n may be
+   0 with *out == NULL), 0 when the index is unavailable (caller scans all
+   classes). Flags: NO_ALWAYS adds native classes and their subclasses, NO_DESC
+   adds descendants of owners, NO_ANC adds ancestors of owners. */
+enum { NO_ALWAYS = 1, NO_DESC = 2, NO_ANC = 4 };
+int comp_name_owner_classes(Compiler *c, const char *name, unsigned flags, int **out, int *n);
 int scope_is_initialize(const Scope *s);   /* is s compiled as a void initialize (codegen.c) */
 int comp_scope_copied_away(Compiler *c, int s);
 int comp_scope_may_run(Compiler *c, int s);

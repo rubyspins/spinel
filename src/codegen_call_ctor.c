@@ -654,7 +654,7 @@ void ctor_arm_arg(Compiler *c, Scope *is, int j, const char *val, int pd_uid,
                          Buf *pdpre, Buf *args) {
   const char *pn = is && is->pnames ? is->pnames[j] : NULL;
   LocalVar *pv = pn ? scope_local(is, pn) : NULL;
-  if (!pd_uid || !pn || g_ren.n >= MAX_RENAME) {
+  if (!pd_uid || !pn) {
     buf_puts(args, val);
     return;
   }
@@ -3147,9 +3147,7 @@ void emit_class_value_new_kw(Compiler *c, int id, int recv, int boxed, Buf *b) {
       held_splat = emit_new_rest(c, spl, kw_hash >= 0 || nt_call_has_block_arg(nt, id), b);
       view_bind_typed_temp(c, spl, held_splat, TY_POLY_ARRAY);
     }
-    int n = 0;
-    const int *el = kw_hash >= 0 ? nt_arr(nt, kw_hash, "elements", &n) : NULL;
-    for (int j = 0; j < n; j++) emit_kw_arg_first(c, el[j], j + 1 < n || nt_call_has_block_arg(nt, id));
+    if (kw_hash >= 0) emit_keyword_operands(c, kw_hash, nt_call_has_block_arg(nt, id));
   }
   CgCtorBlock sv_cbt = ctor_block_enter(c, id, b);
   cg_pre_leave(pre);
@@ -6267,7 +6265,7 @@ static void emit_hash_default_function(Compiler *c, int id, Buf *b) {
   CgFnState saved = g_cg.fn;
   CgLoopState loop = g_cg.loop;
   CgEnsureStacks outer;
-  if (g_cg.fn.ensure_depth || g_cg.fn.rescue_save_depth) outer = g_eh;
+  if (g_cg.fn.ensure_depth) outer = g_eh;
   g_cg.loop = (CgLoopState){ .brk_skip_id = -1, .brk_call = -1 };
   g_cg.fn.fn_pr_label = g_cg.fn.method_pr_label = NULL;
   g_cg.fn.fn_pr_var = g_cg.fn.method_pr_var = NULL;
@@ -6281,7 +6279,7 @@ static void emit_hash_default_function(Compiler *c, int id, Buf *b) {
   ahead_body_leave(c);
   g_cg.fn = saved;
   g_cg.loop = loop;
-  if (g_cg.fn.ensure_depth || g_cg.fn.rescue_save_depth) g_eh = outer;
+  if (g_cg.fn.ensure_depth) g_eh = outer;
   cg_pre_leave(sv_pre); g_cg.self.self = sv_self;
   buf_puts(pb, "}\n");
   buf_drain_to(&dproc_buf, &g_pbuf.procs);

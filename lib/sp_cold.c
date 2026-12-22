@@ -5442,6 +5442,17 @@ sp_Enumerator *sp_Enumerator_clone(sp_Enumerator *e) {SP_GC_ROOT(e);
   d->feed = sp_box_nil(); d->has_feed = FALSE;
   return d;
 }
+/* find(ifnone)'s Enumerator: a new one over what the receiver's each
+   answered, from its start and with no size. The answered one may be an
+   object the program holds, so it is left as it is. */
+sp_Enumerator *sp_enum_sizeless_copy(sp_Enumerator *e) {SP_GC_ROOT(e);
+  if (!e) return e;
+  sp_Enumerator *d = sp_Enumerator_dup(e);
+  d->frozen = FALSE; d->size_nil = TRUE; d->cursor = 0; d->peeked = FALSE;
+  d->fib = NULL; d->gen_finished = FALSE; d->gen_result = sp_box_nil();
+  d->feed = sp_box_nil(); d->has_feed = FALSE;
+  return d;
+}
 /* Public dup clears frozen state; internal walkers keep raw copies. */
 sp_Enumerator *sp_Enumerator_dup_unfrozen(sp_Enumerator *e) {SP_GC_ROOT(e);
   /* an arithmetic sequence has no allocator in CRuby: its dup raises */
@@ -7323,7 +7334,7 @@ sp_RbVal sp_env_shift(void) {
   size_t n = eq ? (size_t)(eq - ent) : strlen(ent);
   char *k = sp_str_alloc(n);
   memcpy(k, ent, n); k[n] = 0;
-  ((unsigned char *)k)[-1] = 0xfa;
+  ((unsigned char *)k)[-1] = SP_STR_MARKER_HEAP_FROZEN;
   SP_GC_ROOT_STR(k);
   const char *v = sp_env_str(eq ? eq + 1 : "");
   SP_GC_ROOT_STR(v);
@@ -7457,13 +7468,13 @@ const char *sp_str_setbyte_cow(const char *s, sp_int i, sp_int v) {SP_GC_ROOT_ST
   }
   {
     unsigned char m = ((const unsigned char *)s)[-1];
-    if (m == 0xfe || m == 0xfd) {
+    if (m == SP_STR_MARKER_HEAP || m == SP_STR_MARKER_PAYLOAD) {
       sp_str_hdr *h = ((sp_str_hdr *)(s - 1)) - 1;
       ((char *)s)[i] = (char)(v & 0xff);
       sp_str_hash_word_store(h, 0);  /* invalidate cached key hash */
       /* clear the 7-bit answer and invalidate cached char count/validity
          (an invalid byte changes both) */
-      if (m == 0xfd) {
+      if (m == SP_STR_MARKER_PAYLOAD) {
         sp_str_fd_publish_flags(h, 0);
       } else {
         sp_str_hdr_size_and(h, ~SP_STR_SIZE_ASCII7);
@@ -7935,7 +7946,7 @@ sp_StrArray *sp_get_ARGV(void) {
     for (sp_int i = 0; i < sp_argv.len; i++) {
       /* frozen, as CRuby's are, and collectible like ENV's copies (sp_env_str) */
       unsigned char *m = (unsigned char *)sp_argv.data[i] - 1;
-      if (*m == 0xfe) *m = 0xfa;
+      if (*m == SP_STR_MARKER_HEAP) *m = SP_STR_MARKER_HEAP_FROZEN;
       sp_StrArray_push_e(sp_argv_array_cache, sp_String_new_shared(sp_argv.data[i]));
     }
   }
@@ -8524,6 +8535,9 @@ sp_Enumerator *sp_srange_stepped_enum(sp_RbVal src, sp_int n, const char *label,
   SP_GC_ROOT_RBVAL(src);
   sp_StrRange r = *(sp_StrRange *)src.v.p;
   SP_GC_ROOT_SRANGE(r);
+  /* a bare step of a beginless Range: CRuby's ArgumentError at the call
+     (a bounded or endless one steps by 1) */
+  if (!written && !r.first) sp_raise_cls("ArgumentError", "step is required for non-numeric ranges");
 #if INTPTR_MAX > 0x7fffffff
   /* CRuby walks a String Range by succ only for a Fixnum step; any other
      Integer is added to the String (or Symbol), which has no such + */
@@ -9399,15 +9413,51 @@ sp_RbVal sp_complex_abs2_v(sp_Complex a) {
   if (!sp_complex_re_is_f(a) && !sp_complex_im_is_f(a)) return sp_complex_comp_v(v, 0);
   return sp_box_float(v);
 }
-unsigned char sp_class_frozen_map[4096];
 unsigned char *(*sp_rtclass_frozen_fn)(sp_int id);
 sp_int (*sp_obj_rtclass_fn)(sp_RbVal v);
-/* (the pointer is published by another thread's first sp_rtclass_new) */
+
+/* Keep the common case direct. Builtins have negative ids and singleton
+   classes occupy separate ranges. Key the remaining slots by the full id
+   so a large program class can neither alias a builtin nor lose a freeze.
+   Entries only ever become frozen and live for the process. */
+static unsigned char sp_frozen_classes[4096];
+typedef struct sp_FrozenClass {
+  sp_int id;
+  struct sp_FrozenClass *next;
+} sp_FrozenClass;
+static sp_FrozenClass *sp_frozen_extra[256];
+
+static sp_bool sp_class_freeze_state(sp_int id, int set) {
+  if (id == SP_CLASS_NIL_ID || id == SP_CLASS_BY_NAME) return 0;
+  unsigned char *slot = NULL;
+  if (id >= 0 && id < (sp_int)sizeof sp_frozen_classes) slot = &sp_frozen_classes[id];
+  else if (sp_rtclass_id_p(id)) {
+    unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
+    if (rf) slot = rf(id);
+  }
+  if (slot) {
+    if (set) SP_ATOMIC_STORE(slot, 1, __ATOMIC_RELEASE);
+    return SP_ATOMIC_LOAD(slot, __ATOMIC_ACQUIRE);
+  }
+  sp_FrozenClass **bucket = &sp_frozen_extra[id & 255];
+  sp_FrozenClass *head = SP_ATOMIC_LOAD(bucket, __ATOMIC_ACQUIRE);
+  for (;;) {
+    for (sp_FrozenClass *p = head; p; p = p->next) if (p->id == id) return 1;
+    if (!set) return 0;
+    sp_FrozenClass *entry = malloc(sizeof *entry);
+    if (!entry) sp_oom_die();
+    *entry = (sp_FrozenClass){ id, head };
+    if (SP_ATOMIC_CAS(bucket, &head, entry, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return 1;
+    free(entry);
+  }
+}
 void sp_class_freeze_id(sp_int cls_id) {
-  unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
-  if (rf && sp_rtclass_id_p(cls_id)) { *rf(cls_id) = 1; return; }
-  sp_int ix = cls_id >= 0 ? cls_id : (3900 - cls_id);
-  if (ix >= 0 && ix < 4096) sp_class_frozen_map[ix] = 1;
+  sp_class_freeze_state(cls_id, 1);
+}
+sp_bool sp_class_frozen_id(sp_int cls_id) {
+  /* Freezing a class freezes its singleton class too, in that direction only. */
+  return sp_class_freeze_state(cls_id, 0) ||
+         (sp_sclass_id_p(cls_id) && sp_class_freeze_state(sp_sclass_base_id(cls_id), 0));
 }
 #ifdef SP_THREADS
 #include <pthread.h>
@@ -9441,12 +9491,6 @@ sp_int sp_class_civ_slot(sp_Class k, sp_int nb) {
     return slot;
   }
   return k.cls_id < 0 && k.cls_id > -nb ? -k.cls_id : 0;
-}
-sp_bool sp_class_frozen_id(sp_int cls_id) {
-  unsigned char *(*rf)(sp_int) = SP_ATOMIC_LOAD(&sp_rtclass_frozen_fn, __ATOMIC_ACQUIRE);
-  if (rf && sp_rtclass_id_p(cls_id)) return (sp_bool)*rf(cls_id);
-  sp_int ix = cls_id >= 0 ? cls_id : (3900 - cls_id);
-  return (ix >= 0 && ix < 4096) ? (sp_bool)sp_class_frozen_map[ix] : 0;
 }
 
 /* ---- Round helpers / typed-array frozen-check / IO.pipe / sysopen --

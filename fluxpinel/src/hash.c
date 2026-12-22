@@ -83,8 +83,8 @@ static int fx_hash_class(sp_RbVal r, const char *name, int argc, sp_RbVal *argv,
     sp_PolyPolyHash *h = sp_PolyPolyHash_new();
     SP_GC_ROOT(h);
     if (argc == 1 && fx_is_hash(argv[0])) {
-      sp_PolyPolyHash *o = (sp_PolyPolyHash *)argv[0].v.p;
-      if (argv[0].cls_id != SP_BUILTIN_POLY_POLY_HASH) fx_gap("Hash[] of a typed Hash");
+      sp_PolyPolyHash *o = sp_poly_as_poly_poly_hash(argv[0]);
+      SP_GC_ROOT(o);
       for (sp_int i = 0; i < SP_HLEN(o); i++) sp_PolyPolyHash_set(h, o->keys[o->order[i]], o->vals[o->order[i]]);
     } else if (argc == 1 && fx_is_array(argv[0])) {
       sp_int n = sp_poly_length(argv[0]);
@@ -199,8 +199,12 @@ static sp_bool fx_value_eql(sp_RbVal x, sp_RbVal y) {
   if (x.tag == SP_TAG_OBJ && y.tag == SP_TAG_OBJ && x.v.p && x.v.p == y.v.p) return TRUE;
   SP_GC_ROOT_RBVAL(x);
   SP_GC_ROOT_RBVAL(y);
-  if (x.tag == SP_TAG_OBJ && x.v.p && fx_find_method(fx_lookup_class(x), sp_sym_intern("eql?")))
-    return sp_poly_truthy(fx_send(x, "eql?", 1, &y)) ? TRUE : FALSE;
+  if (x.tag == SP_TAG_OBJ && x.v.p) {
+    sp_sym eq = sp_sym_intern("eql?");
+    const FxClass *xk = fx_lookup_class(x);
+    /* (a class that undefines eql? sends it too: NoMethodError, or its method_missing) */
+    if (fx_find_method(xk, eq) || fx_undef_in(xk, eq, 0)) return sp_poly_truthy(fx_send(x, "eql?", 1, &y)) ? TRUE : FALSE;
+  }
   int ax = x.tag == SP_TAG_OBJ && x.v.p && sp_poly_is_array_kind(x.cls_id);
   int ay = y.tag == SP_TAG_OBJ && y.v.p && sp_poly_is_array_kind(y.cls_id);
   if (ax && ay) {
@@ -486,7 +490,7 @@ static int fx_hash_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv, 
     return 1;
   }
   /* replace(other): the entries of other, and its default */
-  if (argc == 1 && !blk && FX_IS("replace")) {
+  if (argc == 1 && !blk && (FX_IS("replace") || FX_IS("initialize_copy"))) {
     fx_hash_mut(r, name);
     sp_PolyPolyHash *x = fx_hash_arg(argv[0]);
     if (L.ctl != FX_CTL_NONE) { *out = sp_box_nil(); return 1; }

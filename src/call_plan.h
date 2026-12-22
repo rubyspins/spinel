@@ -813,6 +813,12 @@ int cplan_class_value_may_be_rt(Compiler *c, int node);
    k holds, which may be made at run time, so the lookup is no use that runs
    the site class's method in that class's place (cplan_rt_class_method_object). */
 int cplan_bind_call_rt_owner(Compiler *c, int id);
+/* A miss keeps a String until the spelling has an ID. A nonempty
+   cell tracks whether an eval or definition has supplied one. */
+void cplan_symbol_proc_id(Compiler *c, int id, int body, int bind);
+const LocalVar *cplan_next_computed_ivar_id(Compiler *c, int *cursor, const char **name);
+const LocalVar *cplan_ivar_id_write(Compiler *c, int id);
+int cplan_method_string_name(Compiler *c, int id, int arg, const char *name, char cell[32]);
 int cplan_class_new(const Compiler *c, int id, int *site);
 /* Is node a statement of a site class's body, of a site whose classes are
    made at run time, that each evaluation runs on the class it makes
@@ -967,6 +973,7 @@ int ver_cell_node(Compiler *c, const char *cell, int at, int v);
 /* statements g[0..ng) put ahead of statement list `list`'s first, in that order, one rebuild of the list */
 void ver_list_put_ahead(NodeTable *nt, int list, const int *g, int ng);
 int ver_cell_put_first(Compiler *c, const char *cell, int list, int at, int v);
+int ver_cell_put_unless(Compiler *c, const char *cell, const char *unless_cell, int list, int at, int v);
 void ver_cells_write(Compiler *c);
 /* The version a lone hook must have reached before it can answer at id.
    Zero when there is no single-definition guard to add. */
@@ -1042,10 +1049,10 @@ CallPlan cplan_user_fresh(Compiler *c, int id);
    for the emission (struct_conv_to_h_taken) */
 extern int g_cplan_inferring;
 /* Does call id bind the builtin's own method of its name, whatever the program
-   defines? A call a desugar wrote for the compiler's own use, or an alias that
-   captured the builtin (nt_mark_builtin_call). It reads the node's record only,
-   no types and no resolution, so every phase may ask it. The plan of such a
-   call is empty. */
+   defines? A call a desugar wrote for the compiler's own use, an alias that
+   captured the builtin (nt_mark_builtin_call), or the builtin transform
+   under a String bang during emission. Reads the node and active view
+   without resolving types or methods. The plan of such a call is empty. */
 int cplan_builtin_call(const Compiler *c, int id);
 /* Does a class of the program give `name` (at `argc`) an arm of a boxed
    receiver's dispatch, a def or a reader? Then a boxed call of it runs the
@@ -2250,6 +2257,7 @@ int cplan_protected_owner_open(Compiler *c, int caller, int singleton, int owner
 enum { CPLAN_SELF_UNKNOWN = -2 };
 int cplan_protected_caller(Compiler *c, int id, int caller);
 extern int g_prot_declared;
+extern int g_prot_rself_open;
 /* Both halves of ||= and &&= bind at the write's load point. Inference
    needs the targets before the caller's visibility can be decided. */
 typedef struct {
@@ -3123,6 +3131,10 @@ const char *cplan_boxed_instance_name(Compiler *c, int id, const char *name, TyK
 /* An immediate bind_call can use an addressable accessor body on
    either path. Replace the lookup only when the accessor wins. */
 int cplan_instance_bind_call(Compiler *c, int id);
+/* Does the builtin lookup on a fixed receiver have a known outcome?
+   Where a removal leaves no target, the class named by NameError, else -1. */
+int cplan_fixed_instance(Compiler *c, int id, const char *sym);
+int cplan_missing_instance_class(Compiler *c, int id);
 int cplan_bind_attr_target(Compiler *c, int ci, const char *sym, int mi, MethodLookup *ml);
 /* Shared by capture and immediate bind_call. The latter also handles
    attribute helpers and has its own policy for version entries. */
@@ -3134,12 +3146,18 @@ typedef enum { CP_IM_ABSENT, CP_IM_UNDEF, CP_IM_UNTOLD, CP_IM_ENTRY, CP_IM_COPIE
    The first arm records whether falling off the chain reaches a builtin. */
 typedef struct {
   CplanInstanceKind kind;
-  int mi, own, version, builtin_fallback, forward_owner1;
+  int mi, own, version, builtin_fallback, nforwards;
   char cell[32];
   const char *selector;  /* a conditional definition within this version */
   int choice;
 } CplanInstanceArm;
-int cplan_boxed_instance_arms(Compiler *c, int id, int cls, const char *sym, CplanInstanceArm *out);
+/* Each body takes a prefix of the same forwarding chain. Callers
+   with a fixed body take the first nfixed entries. Those interested
+   only in the targets may omit owners. Otherwise reuse
+   the buffer across classes and free its items after the last one. */
+typedef struct { int owner, from; char cell[32]; } CplanInstanceForward;
+typedef struct { CplanInstanceForward *items; int cap, nfixed; } CplanInstanceOwners;
+int cplan_boxed_instance_arms(Compiler *c, int id, int cls, const char *sym, CplanInstanceArm *out, CplanInstanceOwners *owners);
 /* Functions a dynamic class capture can hold. The caller frees *out. */
 int cplan_instance_targets(Compiler *c, int id, TyKind rt, int **out);
 /* The lookup must raise before a reader can evaluate its arguments. */
@@ -3148,7 +3166,9 @@ int cplan_instance_lookup_closed(Compiler *c, int id);
 int scope_is_emitted(Compiler *c, int s);
 /* The functions a boxed UnboundMethod can hold, each with a capture
    that supplies its calling convention. Shared by bind and bind_call. */
-typedef struct { int mi, capture; } CplanHeldMethod;
+typedef struct { int mi, capture, forwarded; } CplanHeldMethod;
+/* The prefix through mi, if it can be the receiver's current entry. */
+int cplan_bind_call_entry(Compiler *c, int id, int cls, int mi, CplanInstanceArm *arms);
 void cplan_record_held_methods(Compiler *c);
 const CplanHeldMethod *cplan_held_methods(const Compiler *c, int *n);
 /* The class capture id's receiver is, which CP_ABSENT_RECV's NameError names, or -1 where it cannot tell: self in an
@@ -3643,6 +3663,10 @@ CplanRtrLists *cplan_rtr_lists(Compiler *c, int cls);
    still are not). */
 typedef void (*CplanCandFn)(void *ud, const char *name, int vis);
 void cplan_list_candidates(Compiler *c, int cls, unsigned side, CplanCandFn fn, void *ud);
+/* Is class method `nm` of class cls (its own alone with own) defined only by defs that never run: each written in
+   the body of a top-level method nothing calls, with no alias or accessor of the name. A list made after the
+   analysis leaves such a name out, which no version cell of it says is live */
+int cplan_cmethod_never_defined(Compiler *c, int cls, int own, const char *nm);
 /* Is module m's instance-method list (`Mod.instance_methods`, `Mod.instance_methods(false)`, their public, private and
    protected forms) listable ahead of time: the module and the modules it includes are defined by `module` bodies
    and mix in nothing but each other through statements of the body itself, no two of them that are not one
@@ -3833,6 +3857,17 @@ CplanClassHook cplan_write_hook(Compiler *c, int k);
 CplanClassHook cplan_op_hook(Compiler *c, int k, const char *op, int ar);
 int cplan_aset_plain_nomm(Compiler *c, int k);
 int cplan_hash_reader_ivar(Compiler *c, int k, int *rdcls);
+/* Comparisons that use value equality, including delegated === and
+   structural eql?. The Struct plan returns the class whose fields are
+   compared, or -1 when the comparison needs another dispatch. */
+typedef enum { CVE_NONE, CVE_EQ, CVE_NE, CVE_STRICT } CplanValueEq;
+CplanValueEq cplan_value_equality(Compiler *c, int id, TyKind rt, const char *name);
+CplanValueEq cplan_reopen_nil_equality(Compiler *c, int id, CplanReopenArm arm, int recv, const char *name);
+int cplan_struct_equality(Compiler *c, int id, TyKind rt, TyKind at, CplanValueEq op);
+int cplan_core_eq_overridden(Compiler *c, int id, int core);
+typedef enum { CNE_BUILTIN, CNE_OBJECT, CNE_NUMERIC } CplanNilEq;
+CplanNilEq cplan_boxed_nil_equality(Compiler *c, int id, int eq);
+
 /* Equality after protocol delegation. A boxed comparison consults the
    receiver's == hook, a direct comparison uses the requested operator. */
 typedef struct {

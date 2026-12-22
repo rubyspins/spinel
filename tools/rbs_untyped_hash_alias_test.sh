@@ -60,4 +60,13 @@ fi
   echo "rbs-untyped-hash-alias-test: FAIL (output differs from Ruby's)"
   exit 1
 }
+# An explicit non-Hash result must still contradict this signature.
+echo 'class Req; def form = 42; end; puts Req.new.form' > "$tmp/bad.rb"
+printf 'class Req\n  def form: () -> Hash[untyped, untyped]\nend\n' > "$tmp/sig/main.rbs"
+if "$SPINEL" --rbs "$tmp/sig" --strict-rbs "$tmp/bad.rb" -c -o "$tmp/bad.c" > "$tmp/log" 2>&1 ||
+   ! grep -q -- '--strict-rbs.*form' "$tmp/log"; then
+  cat "$tmp/log" >&2
+  echo "rbs-untyped-hash-alias-test: FAIL (expected a return type contradiction)"
+  exit 1
+fi
 echo "rbs-untyped-hash-alias-test: pass"
