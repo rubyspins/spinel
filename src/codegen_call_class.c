@@ -1927,11 +1927,35 @@ static int emit_const_set_call(Compiler *c, int id, Buf *b, int recv, int argc, 
       TyKind cv_st = ch.r.as_ty;
       int cs_hdl = ch.r.handle && cs_vt == TY_STRING;
       if (cv && cv_st != TY_UNKNOWN && (cs_vt == cv_st || cs_hdl)) {
+        /* a receiver known only at run time may be a class that is not the
+           constant's owner, whose own N has no storage: setting the owner's
+           would answer wrong */
+        int own = const_set_owner_to_check(c, id, cs_qm, cs_key), v = 0;
+        if (own != -2) {
+          /* (the receiver, then the value, as CRuby evaluates the call's operands, and then the checks; a value that
+             is not stored is still evaluated) */
+          int r = ++g_tmp;
+          v = ++g_tmp;
+          buf_puts(b, "({ ");
+          emit_root_boxed_node(c, recv, r, " ", b);
+          buf_printf(b, "__typeof__(cst_%s) _t%d = ", cs_key, v);
+          if (cs_hdl) emit_strbuf_handle_of(c, argv[1], b);
+          else emit_expr(c, argv[1], b);
+          buf_puts(b, "; ");
+          buf_printf(b, "if (_t%d.tag != SP_TAG_CLASS) sp_raise_nomethod(sp_nomethod_msg_args(\"const_set\", _t%d, 0, NULL)); "
+                        "if (!sp_class_eq(sp_unbox_class(_t%d), ", r, r, r);
+          if (own >= 0) buf_printf(b, "((sp_Class){%d})", own);
+          else buf_puts(b, "sp_unbox_class(sp_box_class_name(\"Object\"))");
+          buf_printf(b, ")) sp_raise_cls(\"NotImplementedError\", \"const_set(:%s, ...) on a class or module other than "
+                        "the one the program defines %s in is not supported\"); ", cs_qm, cs_qm);
+        }
         buf_printf(b, "(cst_%s = ", cs_key);
-        if (cs_hdl) emit_strbuf_handle_of(c, argv[1], b);
+        if (own != -2) buf_printf(b, "_t%d", v);
+        else if (cs_hdl) emit_strbuf_handle_of(c, argv[1], b);
         else emit_expr(c, argv[1], b);
         if (const_has_flag(cv)) buf_printf(b, ", cst_%s__set = 1", cs_key);
         buf_printf(b, ", cst_%s)", cs_key);
+        if (own != -2) buf_puts(b, "; })");
         return 1;
       }
       static char csbuf[512];
@@ -2065,30 +2089,17 @@ static int emit_const_get_call(Compiler *c, int id, Buf *b, int recv, int argc, 
           buf_puts(b, "))");
           return 1;
         }
-        if (const_has_flag(cgv)) {
-          /* a constant not assigned yet is a NameError, qualified by a named receiver as below */
-          const char *cgq = cg_rk >= 0 && !is_object_root(c->classes[cg_rk].name) ? class_ruby_name(c, cg_rk) : NULL;
-          buf_printf(b, "((cst_%s__set ? (void)0 : sp_raise_cls(\"NameError\", \"uninitialized constant %s%s%s\")), ",
-                     cg_key, cgq ? cgq : "", cgq ? "::" : "", cg_qm);
+        if (!(cg_inherit && cgv && cg_mm < 0 && emit_const_get_mixin(c, id, cg_rk, cg_qm, cgv, b))) {
+          int flagged = const_has_flag(cgv);
+          if (flagged) {
+            const char *cgq = cg_rk >= 0 && !is_object_root(c->classes[cg_rk].name) ? class_ruby_name(c, cg_rk) : NULL;
+            buf_printf(b, "((cst_%s__set ? (void)0 : sp_raise_cls(\"NameError\", \"uninitialized constant %s%s%s\")), ",
+                       cg_key, cgq ? cgq : "", cgq ? "::" : "", cg_qm);
+          }
+          if (cgv && cgh.r.handle && !native_handle_wanted(c, id)) str_read_named_handle(b, "cst_", cg_key);
+          else buf_printf(b, "cst_%s", cg_key);
+          if (flagged) buf_puts(b, ")");
         }
-        /* a constant holding the shared handle reads as a ConstantReadNode
-           of it does (emit_constant_expr): the String, or the handle where
-           the read is marked for it */
-        /* (an NM a superclass holds, behind an include that may not run whose module holds one too: the
-           module's where the run says the include ran) */
-        int amm = -1;
-        const char *amk = NULL;
-        if (cg_mm < 0 && cg_inherit && cgv && !const_has_flag(cgv) && const_may_mixin_ahead_slot(c, cg_rk, cg_qm, cgv, &amm, &amk)) {
-          Buf cref = {0};
-          buf_printf(&cref, "(sp_class_le((sp_Class){%d}, (sp_Class){%d}) ? cst_%s : cst_%s)", cg_rk, amm, amk, cg_key);
-          if (cgh.r.handle) emit_strbuf_node_read(c, id, cref.p, b);
-          else buf_puts(b, cref.p);
-          free(cref.p);
-        }
-        else if (cgv && cgh.r.handle && !native_handle_wanted(c, id))
-          str_read_named_handle(b, "cst_", cg_key);
-        else buf_printf(b, "cst_%s", cg_key);
-        if (const_has_flag(cgv)) buf_puts(b, ")");
         if (cg_guard) buf_puts(b, ")");
         if (cg_mg) buf_puts(b, ")");
         return 1;
@@ -2486,40 +2497,6 @@ static void ffi_arg_hold(Buf *call, size_t at, Buf *pre, int tb, int ai) {
   free(arg.p);
 }
 
-/* Does call `call`, `obj.x = v` (receiver class arc, writer base name
-   `x`), reach the field of an attr writer, rather than an explicit `def x=` at an
-   equal-or-more-derived class? The class that defines the writer in *defc,
-   or -1 for the receiver's own. CRuby: attr_accessor defines an ordinary
-   writer method. Both as the plan answers the call: the writer where an
-   attr_writer of the name has run at it, the def it binds. */
-static int attr_writer_field(Compiler *c, int call, int arc, const char *base, const char *name, int *defc) {
-  MethodLookup ml = { .def_class = -1 }, wml = { .def_class = -1 };
-  int awins = call_attr_target(c, call, arc, base, CT_ATTR | CT_WRITER, &wml);
-  *defc = awins ? wml.def_class : -1;
-  if (awins && cplan_method_target(c, call, arc, name, 0, &ml) >= 0) {
-    for (int k = arc; k >= 0; k = c->classes[k].parent) {
-      if (k == ml.def_class) { awins = 0; break; }
-      if (k == *defc) { awins = 1; break; }
-    }
-  }
-  return awins;
-}
-
-/* The classes that define call `call`'s writer wn (`x=`, base name base)
-   themselves, as a boxed receiver's dispatch reaches them: their count, and for the last
-   one its explicit `def x=` in *mi, or -1 and its class in *cls for an attr
-   writer or a Struct member. */
-static int boxed_writer_defs(Compiler *c, int call, const char *wn, const char *base, int *mi, int *cls) {
-  int found = 0;
-  *mi = -1; *cls = -1;
-  for (int k = 0; k < c->nclasses; k++) {
-    int m = call_target(c, call, k, wn, CT_OWN, NULL), dc;
-    if (m >= 0) { found++; *mi = m; *cls = k; }
-    else if (attr_writer_field(c, call, k, base, wn, &dc) && (dc < 0 || dc == k)) { found++; *mi = -1; *cls = k; }
-  }
-  return found;
-}
-
 /* The ivar slot of an attribute assignment `obj.x = v` of one plain value
    that an attr writer makes: its holder in *out, or 0 for any other call.
    The assignment's value is v itself (the slot's String too:
@@ -2543,13 +2520,13 @@ int attr_assign_slot(Compiler *c, int id, HolderRef *out) {
      writer or a Struct member, the slot is that class's */
   if ((ty_is_untyped(rt))) {
     int wmi, wcls;
-    if (boxed_writer_defs(c, id, name, base, &wmi, &wcls) != 1 || wmi >= 0) return 0;
+    if (cplan_boxed_writer_defs(c, id, name, base, &wmi, &wcls) != 1 || wmi >= 0) return 0;
     snprintf(ivn, sizeof ivn, "@%s", base);
     return holder_ivar_named(c, wcls, ivn, IVS_INST | IVS_CLASS, out);
   }
   if (!ty_is_object(rt)) return 0;
   int defc;
-  if (!attr_writer_field(c, id, ty_object_class(rt), base, name, &defc)) return 0;
+  if (!cplan_attr_writer_field(c, id, ty_object_class(rt), base, name, &defc)) return 0;
   snprintf(ivn, sizeof ivn, "@%s", base);
   return holder_ivar_named(c, defc < 0 ? ty_object_class(rt) : defc, ivn, IVS_INST | IVS_CLASS, out);
 }
@@ -2615,14 +2592,9 @@ int user_assign_handle(Compiler *c, int id) {
     if (wl < 2 || wl - 1 >= sizeof base) return 0;
     memcpy(base, wn, wl - 1);
     base[wl - 1] = '\0';
-    int found = boxed_writer_defs(c, id, wn, base, &mi, &wcls);
+    int found = cplan_boxed_writer_defs(c, id, wn, base, &mi, &wcls);
     if (found == 0 || (found == 1 && mi < 0)) return 0;
-    for (int k = 0; k < c->nclasses; k++) {
-      int m = call_target(c, id, k, wn, CT_OWN, NULL);
-      const Scope *w = m >= 0 ? &c->scopes[m] : NULL;
-      if (w && !(w->nparams == 1 && w->rest_idx < 0 && w->kwrest_idx < 0 && !w->blk_param)) return 0;
-    }
-    return 1;
+    return cplan_boxed_writer_plain_one_param(c, id, wn);
   }
   if (!ty_is_object(rty)) return 0;
   const CallPlan p = cplan_user(c, id);
@@ -3632,7 +3604,7 @@ int emit_call_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, con
       if (base) {
         int _arc = ty_object_class(_art), _adefc = -1;
         /* An explicit writer or subclass dispatch takes priority over a field store. */
-        int _awins = attr_writer_field(c, id, _arc, base, name, &_adefc);
+        int _awins = cplan_attr_writer_field(c, id, _arc, base, name, &_adefc);
         if (_awins && cplan_subclass_dispatch(c, id, _arc, name)) _awins = 0;
         int owner = _adefc < 0 ? _arc : _adefc;
         HolderRef _ah;
@@ -3749,7 +3721,7 @@ void struct_nil_fill_stmts(Compiler *c, int ci, int given, const char *obj, Buf 
   ClassInfo *k = &c->classes[ci];
   if (!k->is_struct) return;
   for (int m = given < 0 ? 0 : given; m < k->nmembers; m++) {
-    char mvn[300]; snprintf(mvn, sizeof mvn, "@%s", k->readers[m]);
+    char mvn[300]; snprintf(mvn, sizeof mvn, "%s", k->ivars[m]);   /* (a subclass of a Struct class has no readers of its own) */
     HolderRef mh;
     if (!holder_ivar_named(c, ci, mvn, IVS_INST | IVS_CLASS, &mh) || mh.r.kind != RK_OPT) continue;
     char set[160]; ivar_nilbit_set(c, ci, mh.idx, obj, set, sizeof set);
@@ -3871,7 +3843,7 @@ static void emit_ctor_dyn_arm_body(Compiler *c, int id, int ci, int initm, int n
     int mvi = -1;
     /* a generated member constructor takes the member's own slot type */
     if (gen_ctor || c->classes[ci].is_struct) {
-      char mvn[300]; snprintf(mvn, sizeof mvn, "@%s", c->classes[ci].readers[j]);
+      char mvn[300]; snprintf(mvn, sizeof mvn, "%s", c->classes[ci].ivars[j]);
       HolderRef mh;
       mvi = holder_ivar_named(c, ci, mvn, IVS_INST | IVS_CLASS, &mh) ? mh.idx : -1;
       if (mvi >= 0 && mh.r.as_ty != TY_UNKNOWN) {
@@ -3883,7 +3855,7 @@ static void emit_ctor_dyn_arm_body(Compiler *c, int id, int ci, int initm, int n
       char probe[420];
       snprintf(probe, sizeof probe,
                "sp_poly_hash_probe(_t%d, sp_box_sym(sp_sym_intern(\"%s\")), &_kwf)",
-               atmp[0], c->classes[ci].readers[j]);
+               atmp[0], c->classes[ci].ivars[j] + 1);
       buf_puts(&ab, "({ sp_bool _kwf; sp_RbVal _kwv = ");
       buf_puts(&ab, probe);
       buf_puts(&ab, "; (void)_kwf; ");
@@ -5242,8 +5214,13 @@ static int emit_cvar_reflection(Compiler *c, int id, Buf *b, const NodeTable *nt
                   : (aty2_k == NK_StringNode) ? nt_str(nt, argv[0], "content") : NULL;
   NodeKind rty2_k = nt_kind(nt, recv);
   int ccid = nt_is_const_ref_kind(rty2_k) ? const_node_class_index(c, recv) : -1;
+  /* (a class-tag arm's: a set, a get or a defined? reads what the run
+     declared before only where an ancestor's tables hold the name, below; a
+     variable no ancestor can hold is the class's own, set in it, and read
+     through the flag the run sets with it) */
+  int arm_set = (is_cvar_set_name(name) && argc == 2) || ((is_cvar_get_name(name) || is_cvar_defined_name(name)) && argc == 1);
   if (cvn && cvn[0] == '@' && cvn[1] == '@' && ccid < 0)
-    ccid = view_class_is(c, recv, ELAB_GAIN_CVARS);   /* a class-tag arm's */
+    ccid = view_class_is(c, recv, arm_set ? ELAB_READ_SETTLED : ELAB_GAIN_CVARS);
   /* a name written out that is no class variable name (`:"@@x-y"`, `:x`):
      CRuby's NameError when the call runs, its receiver the class and its
      name the text, valued as the call's dead tail (the name's C identifier
@@ -5262,6 +5239,7 @@ static int emit_cvar_reflection(Compiler *c, int id, Buf *b, const NodeTable *nt
   if (cvn && ccid >= 0) {
     int rcid = ccid;   /* the receiver, which the NameError names */
     ccid = comp_cvar_owner(c, ccid, cvn);
+    if (arm_set && ccid != rcid) view_class_is(c, recv, ELAB_GAIN_CVARS);
     HolderRef ch;
     int cvi = holder_cvar(c, ccid, cvn, &ch) ? ch.idx : -1;
     /* (a module the class only extends lends its variables to the copies of
@@ -7089,7 +7067,7 @@ int emit_call_class_value_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
                not the defining class: every arm makes the same call otherwise,
                and an inherited body would answer `name` as the wrong class for
                all but one of them (#4217). */
-            const char *lead9 = rarm9 ? (buf_puts(&cb9, rcls9), ", ") : emit_cmethod_self_cls_arg(c, kmi, k, rcls9, &cb9);
+            const char *lead9 = rarm9 ? emit_cmethod_class_value_arg(c, kmi, rcls9, &cb9) : emit_cmethod_self_cls_arg(c, kmi, k, rcls9, &cb9);
             /* Every candidate is a separate C function with its own parameter
                list, so the arm fills THAT list, by the binder a direct call
                to it uses. What the binding puts ahead of the call (a splat's
@@ -7459,6 +7437,9 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
     if (!shadowed && g_cg.self.ie_class_id < 0 && (g_cg.self.emitting_class_id < 0 || g_cg.self.emitting_class_id == ecls) &&
         cplan_root_switch(c, id, ecls)) shadowed = 1;
     if (!shadowed && cplan_kernel_undef_at(c, id, g_cg.self.ie_class_id, g_cg.self.emitting_class_id)) shadowed = 1;
+    /* Module#name on the class precedes a top-level def on Object.
+       Keep the same byte representation as the class reader below. */
+    if (!shadowed && ecm && is_class_name_name(name) && call_is_cmethod_class_name(c, id)) shadowed = 1;
     if (!shadowed) { emit_method_call(c, id, b); return 1; }
   }
   /* bare call to a sibling class method (inside def self.foo, calling bar()) */
@@ -7966,19 +7947,17 @@ int emit_call_class_method_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
   /* bare `name` inside a class method body -> the class name */
   if (argc == 0 && call_is_cmethod_class_name(c, id)) {
     Scope *encl = comp_scope_of(c, id);
-    {
-      if (cmethod_takes_self_cls(c, encl))
-        buf_printf(b, "%s(%s)", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), cmethod_self_cls(c, encl));
-      else if (comp_class_anonymous(c, encl->class_id))
-        buf_printf(b, "%s((sp_Class){%d})", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), encl->class_id);
-      else {
-        /* the Ruby-visible name: the enclosing path, with any collision
-           qualification undone (`Brainfuck__Array` is `Brainfuck::Array`) */
-        const char *qn9 = class_ruby_name(c, encl->class_id);
-        buf_printf(b, "SPL(\"%s%s\")", qn9 ? qn9 : c->classes[encl->class_id].name, comp_class_inspect_suffix(c, encl->class_id, name));
-      }
-      return 1;
+    if (cmethod_takes_self_cls(c, encl))
+      buf_printf(b, "%s(%s)", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), cmethod_self_cls(c, encl));
+    else if (comp_class_anonymous(c, encl->class_id))
+      buf_printf(b, "%s((sp_Class){%d})", comp_class_reader_fn(c, name, cplan_pinned_builtin(c, id)), encl->class_id);
+    else {
+      /* the Ruby-visible name: the enclosing path, with any collision
+         qualification undone (`Brainfuck__Array` is `Brainfuck::Array`) */
+      const char *qn9 = class_ruby_name(c, encl->class_id);
+      buf_printf(b, "SPL(\"%s%s\")", qn9 ? qn9 : c->classes[encl->class_id].name, comp_class_inspect_suffix(c, encl->class_id, name));
     }
+    return 1;
   }
   return 0;
 }
@@ -9321,8 +9300,7 @@ static int g_dedit_inner = -1;
 int emit_dedit_observer(Compiler *c, int id, Buf *b, void (*emit)(Compiler *, int, Buf *)) {
   if (id == g_dedit_inner || nt_kind(c->nt, id) != NK_CallNode || !dedit_on(c) || id >= g_de.nread) return 0;
   /* a bound argument already ran: its temp holds the observer's answer */
-  for (int i = g_argov.n - 1; i >= 0; i--)
-    if (g_argov.node[i] == id) return 0;
+  if (view_slot_for(id) >= 0) return 0;
   int kind = dedit_observer_kind(c, id);
   if (!kind) return 0;
   const NodeTable *nt = c->nt;
@@ -10361,8 +10339,7 @@ int emit_dedit_undef(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   int kind = dedit_edit_call(c, id);
   if (!kind) return 0;
-  for (int i = g_argov.n - 1; i >= 0; i--)
-    if (g_argov.node[i] == id) return 0;
+  if (view_slot_for(id) >= 0) return 0;
   const Scope *s = comp_scope_of(c, id);
   char sb[48];
   const char *self_cls = s ? scope_self_cls_text(c, s, sb, sizeof sb) : NULL;

@@ -1,3 +1,4 @@
+# spinel: not-cruby -- ffi_source and ffi_func are native Spinel declarations.
 # FFI arguments in a branch the types rule out.
 #
 # Every call passes bind a String, so the `when Blob` arm is dead and its
@@ -33,3 +34,9 @@ end
 
 puts bind("hello")
 puts Blob.new("abc").bytes
+
+begin
+  Native.native_take([1], 1)
+rescue TypeError
+  puts "invalid string"
+end
