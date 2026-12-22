@@ -905,6 +905,7 @@ static int fx_dir_glob(const char *name, int argc, sp_RbVal *argv, const FxBlock
 /* A time of File.utime: a Time's seconds and nanoseconds, or a number of
    seconds (a Float or a Rational carries a fraction). */
 static int64_t fx_utime_arg(sp_RbVal v, int32_t *nsec) {
+  fx_timesub_check(v);
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_TIME && v.v.p) {
     const sp_Time *t = (const sp_Time *)v.v.p;
     *nsec = t->tv_nsec;
@@ -1360,8 +1361,21 @@ static int fx_io_popen(int argc, sp_RbVal *argv, const FxBlock *blk, sp_RbVal *o
   return 1;
 }
 
+/* foreach of File, IO or a subclass with no block: an Enumerator that opens the file when it is walked */
+static int fx_file_foreach_enum(const FxClass *k, int argc, sp_RbVal *argv, sp_RbVal *out) {
+  const FxClass *b = k->cls_id < 0 ? k : fx_builtin_base(k);
+  if (argc < 1 || !b || (strcmp(b->name, "File") && strcmp(b->name, "IO"))) return 0;
+  sp_PolyArray *a = sp_PolyArray_new();
+  SP_GC_ROOT(a);
+  sp_PolyArray_push(a, sp_box_sym(sp_sym_intern("foreach")));
+  for (int i = 0; i < argc; i++) sp_PolyArray_push(a, argv[i]);
+  *out = fx_to_enum_b(fx_class_box(k), (int)a->len, a->data, NULL);
+  return 1;
+}
+
 static int fx_file_class(const FxClass *k, const char *name, int argc, sp_RbVal *argv, const FxBlock *blk,
                          sp_RbVal *out) {
+  if (!blk && FX_IS("foreach") && fx_file_foreach_enum(k, argc, argv, out)) return 1;
   if (k->cls_id >= 0) return 0;
   if (!strcmp(k->name, "Dir")) return fx_dir_class(name, argc, argv, blk, out);
   /* File inherits IO's try_convert */
