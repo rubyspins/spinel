@@ -18388,8 +18388,9 @@ static int is_socket_constructor_class(const char *n) {
 
 /* TCPSocket.open(host, port) and the other socket classes' open without a
    block -> .new: the same constructor by another name, which otherwise
-   reached the private Kernel#open. The block form, which also closes the
-   socket when the block returns, keeps its call. A program defining a
+   reached the private Kernel#open. With a block, .open(args) { } ->
+   IO.__sp_socket_open(.new(args)) { }, which yields the socket and closes it
+   when the block ends (builtins/socket_open.rb). A program defining a
    class method named open on a class of its own with one of these names
    keeps its call too. */
 int desugar_socket_open_gate(Compiler *c, LowerCtx *lc) {
@@ -18418,12 +18419,33 @@ int desugar_socket_open_gate(Compiler *c, LowerCtx *lc) {
 int desugar_socket_open_left(Compiler *c, LowerCtx *lc, int id) {
   const NodeTable *nt = c->nt;
   const char *nm = nt_str(nt, id, "name");
-  if (!nm || !sp_streq(nm, "open") || nt_ref(nt, id, "block") >= 0) return 0;
+  if (!nm || !sp_streq(nm, "open")) return 0;
+  if (nt_ref(nt, id, "block") >= 0)
+    return lower_row_nt(nt, id, LR_SOCKET_OPEN) != NULL && lower_row_spliced(nt, LR_SOCKET_OPEN);
   return is_socket_constructor_class(top_level_const_name(nt, nt_ref(nt, id, "receiver")));
 }
 int desugar_socket_open_at(Compiler *c, LowerCtx *lc, int id) {
   if (!desugar_socket_open_left(c, lc, id)) return 0;
-  nt_node_set_str((NodeTable *)c->nt, id, "name", "new");
+  NodeTable *nt = (NodeTable *)c->nt;
+  if (nt_ref(nt, id, "block") < 0) {
+    nt_node_set_str(nt, id, "name", "new");
+    return 1;
+  }
+  int made = nt_new_node(nt, "CallNode"), args = nt_new_node(nt, "ArgumentsNode"), io = nt_new_node(nt, "ConstantReadNode");
+  if (made < 0 || args < 0 || io < 0) return 0;
+  static const char *const place[] = { "node_line", "node_file", "node_col" };
+  for (int i = 0; i < 3; i++) nt_node_set_int(nt, made, place[i], nt_int(nt, id, place[i], 0));
+  nt_node_set_str(nt, made, "name", "new");
+  nt_node_set_ref(nt, made, "receiver", nt_ref(nt, id, "receiver"));
+  nt_node_set_ref(nt, made, "arguments", nt_ref(nt, id, "arguments"));
+  nt_node_set_ref(nt, made, "block", -1);
+  nt_node_set_arr(nt, args, "arguments", &made, 1);
+  nt_node_set_str(nt, io, "name", "IO");
+  nt_node_set_str(nt, id, "name", lower_row_of(LR_SOCKET_OPEN)->target);
+  nt_node_set_ref(nt, id, "receiver", io);
+  nt_node_set_ref(nt, id, "arguments", args);
+  comp_grow_node_arrays(c);
+  c->nscope[made] = c->nscope[args] = c->nscope[io] = c->nscope[id];
   return 1;
 }
 

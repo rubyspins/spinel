@@ -3513,6 +3513,19 @@ static const LowerRow lower_rows[] = {
     "__enumw_sort_by", "builtins/enumerator" },
   { LR_ENUM_WALK, "zip", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
     "__enumw_zip1", "builtins/enumerator" },
+  /* TCPSocket.open(host, port) { |s| ... }: the socket yielded, closed after (is_socket_class_name's classes) */
+  { LR_SOCKET_OPEN, "open", LR_RECV_CONST, "Socket", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
+    "__sp_socket_open", "builtins/socket_open" },
+  { LR_SOCKET_OPEN, "open", LR_RECV_CONST, "TCPServer", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
+    "__sp_socket_open", "builtins/socket_open" },
+  { LR_SOCKET_OPEN, "open", LR_RECV_CONST, "TCPSocket", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
+    "__sp_socket_open", "builtins/socket_open" },
+  { LR_SOCKET_OPEN, "open", LR_RECV_CONST, "UDPSocket", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
+    "__sp_socket_open", "builtins/socket_open" },
+  { LR_SOCKET_OPEN, "open", LR_RECV_CONST, "UNIXServer", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
+    "__sp_socket_open", "builtins/socket_open" },
+  { LR_SOCKET_OPEN, "open", LR_RECV_CONST, "UNIXSocket", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
+    "__sp_socket_open", "builtins/socket_open" },
 };
 #define LOWER_ROW_N ((int)(sizeof lower_rows / sizeof lower_rows[0]))
 

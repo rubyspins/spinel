@@ -1,0 +1,15 @@
+"ping\n"
+TCPSocket
+true
+:left
+true
+"inside"
+true
+:closed_in_block
+false
+TCPSocket
+false
+true
+UDPSocket
+Socket
+"over unix\n"
