@@ -29078,6 +29078,12 @@ static int fwd_rest_callee_pass(Compiler *c, FwdCtx *fx, int wait) {
        that also uses the block needs the explicit & for the splice. */
     int implicit_block = self_new && only_super && !fwd_subtree_uses_yield_or_block(nt, def);
     int fwd_block = !implicit_block && ((shape & 4) || fwd_caller_channels(nt, dname, 4, 0));
+    /* A target that takes a block needs the & only where one can arrive. With it the forwarder is spliced at each
+       call, so a chain of them doubled the C at every level that forwards at two calls. (A name the runtime or
+       `new` calls, or a missing call, has callers this does not see.) */
+    if (fwd_block && !fwd_caller_channels(nt, dname, 4, 0) && !fwd_uncalled_rest(dname) && !fwd_takes_anything_name(dname) &&
+        !sp_streq(dname, "new") && !is_initialize_name(dname) && !is_method_missing_name(dname) &&
+        !fwd_subtree_uses_yield_or_block(nt, def) && !method_may_get_block(c, dname)) fwd_block = 0;
     int base = nt->count;
     /* def m(a, ...) -> def m(a, __fwdb_0, __fwdb_1) for the two arguments
        its callers pass on, after any optionals, which they then fill */
