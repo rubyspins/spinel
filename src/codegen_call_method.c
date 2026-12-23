@@ -2646,7 +2646,9 @@ int emit_op_method_owner(Compiler *c, const BopCtx *x, Buf *b) {
 }
 
 /* Does a Method looked up on mrecv keep mrecv's value, which the program may
-   rebind (a local's or an ivar's) before #receiver asks? A bound lookup
+   rebind (a local's or an ivar's) before #receiver asks, or which a literal
+   makes anew each time it runs (`[0].method(:push)`, whose receiver is the
+   Array the pushes went to, no fresh `[0]`)? A bound lookup
    keeps an object, a String, an Array or a Hash by its pointer, an Integer,
    a true or false and a Symbol by value and a boxed receiver in its holder
    (emit_method_obj_target), and a class value by sp_bm_set_self_class
@@ -2654,7 +2656,7 @@ int emit_op_method_owner(Compiler *c, const BopCtx *x, Buf *b) {
    none. */
 static int method_keeps_receiver(Compiler *c, int mrecv) {
   NodeKind k = nt_kind(c->nt, mrecv);
-  if (!nt_is_lvar_or_ivar_read_kind(k)) return 0;
+  if (!nt_is_lvar_or_ivar_read_kind(k) && k != NK_ArrayNode && k != NK_HashNode && k != NK_StringNode) return 0;
   Repr r = repr_of(c, mrecv);
   TyKind t = r.as_ty;
   if (r.kind == RK_STRUCT) return t == TY_CLASS;
@@ -4447,7 +4449,7 @@ static int emit_method_obj_target(Compiler *c, int id, Buf *b, const NodeTable *
     if (argc < 1) return 0;
     CallPlan plan = cplan_method_call(c, id);
     int t2 = plan.mi;
-    if (plan.dispatch != CP_SWITCH && emit_bind_call_target(c, id, recv, t2, argv, argc, b)) return 1;
+    if (emit_bind_call_target(c, id, recv, &plan, argv, argc, b)) return 1;
     /* ...and where no direct call fits (a boxed receiver's wrapper, whose
        obj rides a holder; an obj the record cannot prove an instance of the
        owner), bind(obj).call(args...) through the Method, which tests obj

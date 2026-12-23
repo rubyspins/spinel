@@ -692,6 +692,7 @@ int call_targets_yielding_method(Compiler *c, int id);   /* codegen_iter.c */
 #define ARGOV_HANDLE   8u
 #define ARGOV_RETAINED 16u
 #define ARGOV_STORE    32u
+#define ARGOV_COPIED   64u  /* a spread's own copy of its source */
 /* Only an unconverted temporary can be reused as a value. A String
    may also carry the handle captured during evaluation. read_handle
    identifies the source of a direct byte read, even for a substitution
@@ -1011,7 +1012,6 @@ extern CgFaceLive g_face_live;
    the value in g_method_pr_var; a returning proc's body longjmps to the home
    frame named by g_proc_return_home (a C expr reading the proc's capture). */
 int cmethod_takes_self_cls(Compiler *c, const Scope *s);
-int call_is_cmethod_class_name(Compiler *c, int id);   /* codegen_call_class.c */
 /* self, boxed, in method scope s of class s->class_id: a builtin's reopening holds it as the builtin's own value */
 void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b);
 /* A receiver value already known at the call site, independent of the static owner. */
@@ -1557,9 +1557,22 @@ void emit_unreached_splat_count(Compiler *c, Scope *m, const int *argv, int argc
    rewrites them, and a nil value, skipped as if it were a raise, ran after
    the keywords, or never when their check raised. */
 void emit_args_run(Compiler *c, const int *argv, int argc);
+/* Only computed keys need a temporary of their own. */
+static inline int kw_operand_key(const NodeTable *nt, int elem) {
+  int key = nt_ref(nt, elem, "key");
+  return key >= 0 && nt_kind(nt, key) != NK_SymbolNode && nt_kind(nt, key) != NK_StringNode ? key : -1;
+}
 /* A positional list ending in a KeywordHashNode before &expr. The
    initializer can read the operands or the literal itself. */
 void emit_kw_arg_first(Compiler *c, int elem, int snapshot);
+/* Can evaluating the subtree change an Array or a Hash the program holds?
+   A call can, and so can one the program does not write (the to_s of an
+   interpolated object); a new value for a variable changes neither, nor
+   does a builtin's read. */
+int subtree_may_change_object(Compiler *c, int id);
+/* Can evaluating this later operand change what an earlier spread holds?
+   A `**` converted where it stands may run a to_hash of the program. */
+int dispatch_operand_runs(Compiler *c, int node);
 void emit_keyword_operands(Compiler *c, int kwh, int followed_by_block);
 void emit_held_keyword_hash(Compiler *c, int id, int block);
 void emit_args_run_before(Compiler *c, const int *argv, int argc, int block);
@@ -3001,6 +3014,7 @@ int class_builtin_parent(Compiler *c, int cid);      /* codegen.c */
 int class_includes_module(Compiler *c, int cid, int mod);
 int an_class_includes_enumerable(Compiler *c, int ci);   /* analyze.c */
 int class_isa_user(Compiler *c, int k, int cid);  /* codegen_call.c */
+int class_is_user_numeric(Compiler *c, int cid);  /* codegen.c */
 void emit_numeric_subclass_arms(Compiler *c, const char *v, int exact, Buf *b);  /* codegen_call.c */
 void emit_exc_box_isa_arms(Compiler *c, int cid, const char *v, int exact, int *first, Buf *b);  /* codegen_call.c */
 int dispatch_impl_count(Compiler *c, int call, int cid, const char *name);
@@ -3360,6 +3374,8 @@ int view_held_handle(int node);
    temp): the value is aliased rather than single-use fresh storage. */
 void view_retain(int slot);
 int view_retained(int node);
+int view_copied(int node);
+void view_mark_copied(int node, int start);
 /* A receiver used as an lvalue must not write into a trial operand. */
 void emit_recv_lvalue(Compiler *c, int node, Buf *b);
 int view_store_since(int first);
@@ -3716,9 +3732,11 @@ void emit_object_ivar_remove(Compiler *c, int id, int recv, const char *held, Ty
    the name as an sp_sym, its NameError check, the read by name over a
    class's ivars, and the whole call on a receiver of a known class */
 void emit_ivar_get_by_name(Compiler *c, int k, const char *objp, const char *syv, const char *out, const char *boxv, Buf *b);
+void emit_member_get_by_name(Compiler *c, int k, const char *objp, const char *syv, const char *out, const char *boxv, Buf *b);
 int  emit_object_ivar_get_computed(Compiler *c, int id, const char *objp, int recv, int cid, int arg, Buf *b);
 void emit_ivar_reflect_answer(Compiler *c, int id, const char *ivn, Buf *b);
 void emit_ivar_set_by_name(Compiler *c, int k, const char *obj, const char *syv, const char *val, const char *boxv, Buf *b);
+void emit_member_set_by_name(Compiler *c, int k, const char *obj, const char *syv, const char *val, const char *boxv, Buf *b);
 void emit_ivar_defined_by_name(Compiler *c, int k, const char *objp, const char *obj, const char *syv,
                                const char *out, Buf *b);
 void emit_class_ivar_by_name(Compiler *c, int tv, const char *syv, char op, const char *bst, Buf *b);

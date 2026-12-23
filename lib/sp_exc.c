@@ -685,16 +685,27 @@ void sp_exc_gc_scan(void *p) {
  * this return value (the sp_RbVal of the stored array) to satisfy
  * `e.set_backtrace(bt)` in a chain. */
 sp_RbVal sp_Exception_set_backtrace(sp_Exception *e, sp_StrArray *bt) {
+  int from_locs = sp_exc_bt_arg_locations;
+  void *locs = sp_exc_bt_arg_locs;
+  sp_exc_bt_arg_locations = 0;
+  sp_exc_bt_arg_locs = NULL;
   SP_GC_ROOT(e);
   SP_GC_ROOT(bt);
+  SP_GC_ROOT(locs);
   sp_gc_wb((void *)e);   /* the receiver may be old; bt is not */
   e->backtrace = bt;
   e->bt_frames = NULL;
-  /* (a nil one is nil, not the raise point's; Locations are answered again) */
-  e->raise_site = bt && sp_exc_bt_arg_locations ? &sp_raise_site_none : NULL;
-  sp_exc_bt_arg_locations = 0;
-  e->has_bt_locs = 0;   /* (the Locations are made again of the new one) */
-  e->bt_locs = sp_box_nil();
+  if (bt && from_locs) {
+    e->raise_site = &sp_raise_site_none;
+    e->has_bt_locs = locs != NULL;
+    e->bt_locs = locs ? sp_box_obj(locs, SP_BUILTIN_POLY_ARRAY) : sp_box_nil();
+    return locs ? e->bt_locs : sp_box_obj(bt, SP_BUILTIN_STR_ARRAY);
+  }
+  e->raise_site = NULL;
+  if (bt) {
+    e->has_bt_locs = 0;
+    e->bt_locs = sp_box_nil();
+  }
   return bt ? sp_box_obj(bt, SP_BUILTIN_STR_ARRAY) : sp_box_nil();
 }
 /* cls_name is rodata -- every caller passes a bare literal, and the scan below
@@ -1635,6 +1646,7 @@ SP_TLS const sp_raise_site_t *sp_raise_site = NULL;
 SP_TLS const sp_raise_site_t *sp_raise_last_site = NULL;
 const sp_raise_site_t sp_raise_site_none = { NULL, 0, NULL };
 SP_TLS int sp_exc_bt_arg_locations = 0;
+SP_TLS void *sp_exc_bt_arg_locs = NULL;
 SP_NORETURN SP_COLD void sp_raise_zerodiv_at(const sp_raise_site_t *s) {
   sp_raise_site = s;
   sp_raise_cls("ZeroDivisionError", "divided by 0");
@@ -2123,6 +2135,8 @@ void sp_exc_take_backtrace(sp_Exception *e) {
   /* (a frozen one takes none, as CRuby leaves its backtrace nil: one given
      it by set_backtrace is raised as a copy, sp_raise_exc) */
   if (e->backtrace || e->raise_site || sp_gc_is_frozen((void *)e)) return;
+  e->has_bt_locs = 0;   /* (those kept over a set_backtrace(nil) are an earlier raise's) */
+  e->bt_locs = sp_box_nil();
 #if SP_BT_AVAILABLE
   /* (a debug build's: the frames, kept as they are and named when the
      backtrace is read, sp_exc_backtrace: naming them starts atos or
@@ -2389,10 +2403,10 @@ void sp_exc_print_uncaught(const char *cls, const char *msg, sp_StrArray *bt) {
    landing pad reads the class and message from the slots, and restores the
    root watermark itself. With no handler armed there is nothing to jump to,
    so the caller's report stands and the process dies as before. */
-void sp_raise_stack_overflow(void) {
+static void sp_raise_from_fault(const char *cls, const char *msg) {
   if (sp_exc_top <= 0) return;   /* nothing armed: let the handler report */
-  sp_exc_msg[sp_exc_top-1] = (&("\xff" "stack level too deep")[1]);
-  sp_exc_cls[sp_exc_top-1] = "SystemStackError";
+  sp_exc_msg[sp_exc_top-1] = msg;
+  sp_exc_cls[sp_exc_top-1] = cls;
   sp_exc_obj[sp_exc_top-1] = NULL;
   sp_pending_exc_obj = NULL;
   sp_pending_cause = NULL;
@@ -2400,7 +2414,7 @@ void sp_raise_stack_overflow(void) {
   sp_inflight_cause = NULL;
   sp_explicit_cause = NULL;
   sp_explicit_cause_set = 0;
-  sp_last_exc_cls = "SystemStackError";
+  sp_last_exc_cls = cls;
   sp_unwind_kind = SP_UNWIND_NONE;
   sp_handler_stacks_unwind();
   sp_poly_recur_unwind();
@@ -2416,6 +2430,17 @@ void sp_raise_stack_overflow(void) {
   }
 #endif
   longjmp(sp_exc_stack[sp_exc_top-1], 1);
+}
+void sp_raise_stack_overflow(void) {
+  sp_raise_from_fault("SystemStackError", (&("\xff" "stack level too deep")[1]));
+}
+/* A release build read or wrote through nil's NULL in the program's or the
+   runtime's own code (the fault handler in sp_fiber.c decides that): the
+   call on nil CRuby rejects with NoMethodError. The handler knows neither
+   the method nor the receiver's expression, so the message names neither;
+   a --debug build checks the receiver before the call and names it. */
+void sp_raise_null_fault(void) {
+  sp_raise_from_fault("NoMethodError", (&("\xff" SP_NULL_FAULT_MSG)[1]));
 }
 /* Whether `obj` is on the cause chain that starts at `c` (c itself
    included). The walk stops at a cycle that does not pass through `obj`. */

@@ -2184,7 +2184,10 @@ int an_re_has_captures(const char *src) {
    pattern every write to the local in the read's scope assigns, or -1. A
    local is its scope's, so two methods' `r` are two locals (they were
    resolved by name, and the second method matched with the first's
-   pattern), and a local written twice (`r = /a/ ... r = /b/`, or again in
+   pattern). Each write must be a statement of the scope's own body, and the
+   read come after the first: one under a condition, in a loop, a block or a
+   rescue may not have run, and the local is nil until one has (`re = /a/ if
+   flag` read where flag is false). A local written twice (`r = /a/ ... r = /b/`, or again in
    a block) holds whichever write ran last, which no one literal names. A
    parameter holds its caller's. Only looks: inference (an_regex_lit_src)
    and codegen (re_lit_node) both ask it, so a type rule and the emit arm
@@ -2195,7 +2198,8 @@ int an_regex_local_lit(Compiler *c, int read) {
   Scope *sc = nm ? comp_scope_of(c, read) : NULL;
   LocalVar *lv = sc ? scope_local(sc, nm) : NULL;
   if (!lv || lv->is_param || lv->is_block_param) return -1;
-  int found = -1;
+  const int *par = nt_parents((NodeTable *)nt);
+  int found = -1, first = -1;
   for (int k = 0; k < nt->count; k++) {
     NodeKind kk = nt_kind(nt, k);
     if (!nt_is_lvar_write_kind(kk)) continue;
@@ -2203,13 +2207,21 @@ int an_regex_local_lit(Compiler *c, int read) {
     if (!kn || !sp_streq(kn, nm) || comp_scope_of(c, k) != sc) continue;
     int v = kk == NK_LocalVariableWriteNode ? nt_ref(nt, k, "value") : -1;
     if (v < 0 || nt_kind(nt, v) != NK_RegularExpressionNode) return -1;
+    int up = par[k], owner = up >= 0 ? par[up] : -1;
+    NodeKind ok = owner >= 0 ? nt_kind(nt, owner) : NK_NONE;
+    if (up < 0 || nt_kind(nt, up) != NK_StatementsNode ||
+        !(ok == NK_DefNode || ok == NK_ProgramNode || ok == NK_BlockNode || ok == NK_LambdaNode ||
+          ok == NK_ClassNode || ok == NK_ModuleNode || ok == NK_SingletonClassNode) ||
+        comp_scope_of(c, up) != sc)
+      return -1;
+    if (first < 0) first = k;
     if (found >= 0 &&
         (nt_regexp_opts(nt, v) != nt_regexp_opts(nt, found) ||
          !sp_streq(nt_str(nt, v, "unescaped"), nt_str(nt, found, "unescaped"))))
       return -1;
     if (found < 0) found = v;
   }
-  return found;
+  return found >= 0 && read > first ? found : -1;
 }
 /* The source text of the regex literal behind `nid`, or NULL when the pattern
    is only known at run time (an interpolated literal, a `Regexp.new(s)` call,
@@ -3394,6 +3406,12 @@ int lazy_alias_chain(Compiler *c, int var_read) {
       if (wn && sp_streq(wn, vn) && comp_scope_of(c, w) == sc) return -1;
     }
   return val;
+}
+
+/* See compiler.h. */
+int recv_is_lazy_chain(Compiler *c, int recv) {
+  if (recv >= 0 && nt_kind(c->nt, recv) == NK_LocalVariableReadNode) recv = lazy_alias_chain(c, recv);
+  return chain_is_lazy_valued(c, recv);
 }
 
 /* A bare call to a parameterless user method whose whole body is a lazy chain
@@ -5951,7 +5969,9 @@ TyKind yield_value_type(Compiler *c, int mi) {
      only through a Method) hands on a real proc no literal types: its value
      is poly, where an unknown one unboxed it into the other arm's slot. */
   free(site);
-  if (result == TY_UNKNOWN && pf_fwd) result = TY_POLY;
+  /* A saved version can also be the arm of a parent entry whose
+     only block arrives through the Method's proc calling convention. */
+  if (result == TY_UNKNOWN && (pf_fwd || comp_capture_def_scope(c, mi))) result = TY_POLY;
   /* The only calls were on a poly receiver (a proc parameter, a value out of a
      poly collection). They still run this method with their block, and the
      yield reads that block's value boxed, so it is poly. Left unknown, a local
@@ -8428,6 +8448,33 @@ static MethodKind method_expr_kind_d(Compiler *c, int recv, int depth) {
 }
 MethodKind method_expr_kind(Compiler *c, int recv) { return method_expr_kind_d(c, recv, 0); }
 
+/* A captured definition bypasses ordinary inheritance. Passing another
+   class as self works for a body that uses it as a value. A lookup on
+   self, super or a class instance variable needs a body specialized for
+   that receiver, which might have overridden this very method. */
+static NtWalkAction singleton_bind_lookup(const NodeTable *nt, int id, int depth, void *ud) {
+  (void)depth;
+  NodeKind k = nt_kind(nt, id);
+  if (nt_is_ivar_kind(k) || nt_is_super_kind(k)) return NT_WALK_STOP;
+  if (k == NK_CallNode) {
+    int r = nt_ref(nt, id, "receiver");
+    const char *name = nt_str(nt, id, "name");
+    /* A nested Method can capture the class through a parameter or
+       local too. Its lookup is not covered by the outer proof. */
+    if (!name || is_bound_method_maker(name)) return NT_WALK_STOP;
+    if ((r < 0 || nt_kind(nt, r) == NK_SelfNode) &&
+        (!sp_streq(name, "block_given?") || comp_name_answered(ud, name, 1))) return NT_WALK_STOP;
+  }
+  return NT_WALK_CONTINUE;
+}
+
+int an_singleton_bind_shared(Compiler *c, const Scope *s) {
+  if (nt_walk_preorder(c->nt, s->body, singleton_bind_lookup, c)) return 0;
+  for (int i = 0; s->pdefault && i < s->nparams; i++)
+    if (nt_walk_preorder(c->nt, s->pdefault[i], singleton_bind_lookup, c)) return 0;
+  return 1;
+}
+
 /* Do two `method(:sym)` nodes bind the same method the same way: the one
    target, both with or both without a receiver, and a constant receiver
    (the class a class method runs on) the same constant? */
@@ -8445,7 +8492,14 @@ static int method_nodes_same_target(Compiler *c, int a, int b) {
     if (!sa || !sb || !sp_streq(sa, sb)) return 0;
   }
   int ta = method_obj_target_mi(c, a);
-  return ta >= 0 && ta == method_obj_target_mi(c, b);
+  if (ta < 0 || ta != method_obj_target_mi(c, b)) return 0;
+  /* Distinct parent lookups can straddle a removal even when the
+     static table answers the same function. A version entry already
+     accounts for all its possible functions. */
+  const Scope *s = &c->scopes[ta];
+  if (is_super_method_name(na) && s->is_cmethod && !s->entry)
+    return cplan_singleton_capture_fixed(c, a, ta) && cplan_singleton_capture_fixed(c, b, ta);
+  return 1;
 }
 
 /* Does the local `vn` of scope `sc` take a value that no plain write of it
