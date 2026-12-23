@@ -63,6 +63,9 @@ Dir.mktmpdir("rubyspec-extract-") do |dir|
     check("#{File.basename(program)}: #{log}", log.lines.last == "MSPEC-DONE pass=2 fail=0\n")
     check("requires repeated or missing", File.read(program).scan(/^require "(.*)"$/).flatten == %w[digest stringio])
   end
-  check("a core spec got a require", extract(dir, "core/demo").none? { |f| File.read(f).match?(/^require /) })
+  # (under a folder named library too, as a checkout may be)
+  %w[core/demo library/checkout/core/demo].each do |suite|
+    check("a spec of #{suite} got a require", extract(dir, suite).none? { |f| File.read(f).match?(/^require /) })
+  end
 end
 puts "rubyspec-extract-test: pass"
