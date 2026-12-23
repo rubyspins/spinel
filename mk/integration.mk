@@ -101,6 +101,13 @@ rubyspec-gate: $(SPINEL) $(RUBYSPEC_DIR)/.pinned | $(SPINEL_TIMEOUT) $(if $(filt
 	  fi; \
 	done; [ $$ok -eq 1 ]
 
+# extract.rb on small spec trees, each program run by CRuby alone.
+.PHONY: rubyspec-extract-test
+rubyspec-extract-test:
+	@r=$$(sh tools/gate-ruby) || { echo "rubyspec-extract-test: skipped (no Ruby 4.0 or later; set GATE_RUBY)"; exit 0; }; \
+	"$$r" tools/rubyspec/extract_test.rb
+gate-props: rubyspec-extract-test
+
 # ---- Optcarrot integration test ----
 # Forcing the small leaf methods inline is the default now; keep the knob so a
 # before-and-after can measure the plain build, which is what an inference
