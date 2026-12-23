@@ -36664,8 +36664,10 @@ static const char *cr_count_name(Compiler *c, const NodeTable *nt, int id, const
 /* See compiler.h. */
 int cr_recv_unknown(Compiler *c, int id) {
   int r = nt_ref(c->nt, id, "receiver");
-  return r >= 0 && nt_kind(c->nt, r) != NK_SelfNode && !nt_is_const_ref_kind(nt_kind(c->nt, r)) &&
-         cls_fact_idx(c, r) >= 0 && cls_fact_unbounded(c, r);
+  if (r < 0 || nt_kind(c->nt, r) == NK_SelfNode || nt_is_const_ref_kind(nt_kind(c->nt, r))) return 0;
+  if (ty_is_object(comp_ntype(c, r))) return 1;
+  for (int src, d = 0; d < 8 && cls_fact_idx(c, r) < 0 && (src = nt_clone_source(c->nt, r)) >= 0; d++) r = src;
+  return cls_fact_idx(c, r) >= 0 && cls_fact_unbounded(c, r);
 }
 /* See compiler.h. */
 int cr_recv_holds_no_answering_class(Compiler *c, int id, const char *nm) {
