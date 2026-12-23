@@ -447,11 +447,30 @@ sp_Enumerator *sp_poly_string_line_enum(sp_RbVal receiver, sp_RbVal separator,
 sp_RbVal sp_cext_object_class(sp_RbVal object) {
   return sp_box_class(sp_poly_class_val(object));
 }
+int sp_cext_frozen(sp_RbVal v) { return sp_poly_frozen(v); }
 sp_RbVal sp_cext_plain_object_new(void) {
   return sp_box_obj(sp_Object_new(),SP_BUILTIN_OBJECT);
 }
 sp_RbVal sp_cext_hash_new(void) {
   return sp_box_obj(sp_PolyPolyHash_new(), SP_BUILTIN_POLY_POLY_HASH);
+}
+static void sp_cext_hash_check(sp_RbVal hash) {
+  if (hash.tag != SP_TAG_OBJ || !sp_poly_is_hash_kind(hash.cls_id)) sp_raise_cls("TypeError", "expected a Hash");
+}
+sp_int sp_cext_hash_len(sp_RbVal hash) { sp_cext_hash_check(hash); return sp_poly_length(hash); }
+void sp_cext_hash_entry(sp_RbVal hash, sp_int i, sp_RbVal *key, sp_RbVal *value) { sp_poly_hash_pair(hash, i, key, value); }
+/* whether the key is there, its value in *value: the default is not asked */
+int sp_cext_hash_find(sp_RbVal hash, sp_RbVal key, sp_RbVal *value) {
+  sp_cext_hash_check(hash);
+  if (!sp_poly_has_key(hash, key)) return 0;
+  *value = sp_poly_index_poly(hash, key);
+  return 1;
+}
+sp_RbVal sp_cext_hash_copy(sp_RbVal hash) { sp_cext_hash_check(hash); return sp_poly_dup(hash, 0); }
+void sp_cext_hash_empty(sp_RbVal hash) {
+  if (hash.tag != SP_TAG_OBJ || hash.cls_id != SP_BUILTIN_POLY_POLY_HASH) sp_raise_cls("TypeError", "expected a widened Hash");
+  if (sp_gc_is_frozen(hash.v.p)) sp_raise_frozen_hash_at(hash.v.p, SP_BUILTIN_POLY_POLY_HASH);
+  sp_PolyPolyHash_clear(hash.v.p);
 }
 /* an object of the program as an Integer: its to_int, else CRuby's TypeError */
 sp_int sp_cext_object_to_int(sp_RbVal object) {
@@ -3668,18 +3687,10 @@ static int sp_process_redirect_slot(sp_RbVal key) {
   return strcmp(name, "in") == 0 ? 0 : strcmp(name, "out") == 0 ? 1 :
          strcmp(name, "err") == 0 ? 2 : -1;
 }
-/* A descriptor number is a C int: one past it raises CRuby's RangeError
-   before the number is narrowed (`3 => 0x100000001` would name 1). A
-   Bignum is past it wherever sp_int ends (on a 32-bit machine 0x100000001
-   is one already), and raises the same, with its own digits. */
-void sp_process_fd_range_box(sp_RbVal v) {
-  if (v.tag != SP_TAG_BIGINT) return;
-  const char *d = sp_bigint_to_s((sp_Bigint *)v.v.p);
-  sp_raise_cls("RangeError", sp_sprintf("integer %s too %s to convert to 'int'", d, d[0] == '-' ? "small" : "big"));
-}
-/* An Integer past a C int as a redirect value: CRuby's RangeError within its Fixnum range (-2**62 to 2**62 - 1) and
-   ArgumentError beyond it, after the copies this spawn made for its earlier slots are released. */
-void sp_process_fd_value_check(sp_RbVal v, int *owned) {
+/* An Integer past a C int as a descriptor: CRuby's RangeError within its Fixnum range (-2**62 to 2**62 - 1) and
+   ArgumentError with the message of its position beyond it. The copies this spawn made for its earlier slots are
+   released first when owned is given. */
+void sp_process_fd_past_check(sp_RbVal v, int *owned, const char *beyond) {
   const char *d = NULL;
   if (v.tag == SP_TAG_BIGINT) d = sp_bigint_to_s((sp_Bigint *)v.v.p);
   else if (v.tag == SP_TAG_INT && (v.v.i > 0x7fffffff || v.v.i < -0x7fffffff - 1)) d = sp_sprintf("%lld", (long long)v.v.i);
@@ -3687,9 +3698,37 @@ void sp_process_fd_value_check(sp_RbVal v, int *owned) {
   int neg = d[0] == '-';
   const char *digits = d + neg;
   size_t n = strlen(digits);
-  if (n > 19 || (n == 19 && strcmp(digits, neg ? "4611686018427387904" : "4611686018427387903") > 0))
-    sp_process_spawn_fail(owned, "ArgumentError", "wrong exec redirect action");
-  sp_process_spawn_fail(owned, "RangeError", sp_sprintf("integer %s too %s to convert to 'int'", d, neg ? "small" : "big"));
+  const char *cls = "RangeError", *msg = NULL;
+  if (n > 19 || (n == 19 && strcmp(digits, neg ? "4611686018427387904" : "4611686018427387903") > 0)) { cls = "ArgumentError"; msg = beyond; }
+  else msg = sp_sprintf("integer %s too %s to convert to 'int'", d, neg ? "small" : "big");
+  if (owned) sp_process_spawn_fail(owned, cls, msg);
+  sp_raise_cls(cls, msg);
+}
+void sp_process_fd_value_check(sp_RbVal v, int *owned) { sp_process_fd_past_check(v, owned, "wrong exec redirect action"); }
+static int sp_process_past_std_fd(sp_RbVal key);
+/* [:child, n] as the value of standard slot `slot` names a descriptor the options redirect, as CRuby checks before it
+   starts a child: ArgumentError "child fd n is not redirected" when no key redirects n (or the key's value is :close),
+   and "cyclic child fd redirection from n" when the slot names itself. */
+void sp_process_child_fd_check(sp_RbVal opts, int n, int slot, int *owned) {
+  SP_GC_ROOT_RBVAL(opts);
+  if (n == slot) {
+    sp_process_spawn_fail(owned, "ArgumentError", sp_sprintf("cyclic child fd redirection from %d", n));
+  }
+  int made = 0;
+  sp_RbVal close_sym = sp_box_sym(sp_sym_intern("close"));
+  for (sp_int j = 0, len = sp_poly_length(opts); j < len && !made; j++) {
+    sp_RbVal key, value;
+    sp_poly_hash_pair(opts, j, &key, &value);
+    if (value.tag == close_sym.tag && value.v.i == close_sym.v.i) continue;
+    if (sp_rbval_is_array(key)) {
+      for (sp_int m = 0, mn = sp_poly_length(key); m < mn && !made; m++) {
+        sp_RbVal mk = sp_poly_arr_get(key, m);
+        made = n <= 2 ? sp_process_redirect_slot(mk) == n : sp_process_past_std_fd(mk) == n;
+      }
+    }
+    else made = n <= 2 ? sp_process_redirect_slot(key) == n : sp_process_past_std_fd(key) == n;
+  }
+  if (!made) sp_process_spawn_fail(owned, "ArgumentError", sp_sprintf("child fd %d is not redirected", n));
 }
 /* The descriptor of an IO given as a redirect: a closed IO releases the copies the spawn made for its earlier
    slots before the raise. */
@@ -3697,18 +3736,11 @@ int sp_process_io_fileno(void *f, int *owned) {
   if (sp_File_closed_p((sp_File *)f)) sp_process_spawn_fail(owned, "IOError", "closed stream");
   return (int)sp_File_fileno((sp_File *)f);
 }
-static void sp_process_fd_range(sp_int n) {
-  if (n > 0x7fffffff)
-    sp_raise_cls("RangeError", sp_sprintf("integer %lld too big to convert to 'int'", (long long)n));
-  if (n < -0x7fffffff - 1)
-    sp_raise_cls("RangeError", sp_sprintf("integer %lld too small to convert to 'int'", (long long)n));
-}
 /* The descriptor a key of the options names, when it is past the standard
    streams: an Integer, or an IO by its fileno; else -1. */
 static int sp_process_past_std_fd(sp_RbVal key) {
-  sp_process_fd_range_box(key);
+  sp_process_fd_past_check(key, NULL, "wrong exec option");
   if (key.tag == SP_TAG_INT) {
-    sp_process_fd_range(key.v.i);
     if (key.v.i < 0) sp_raise_cls("ArgumentError", "negative file descriptor");
     /* (no descriptor is that high, and the child counts one past the highest) */
     if (key.v.i == 0x7fffffff) sp_raise_cls("Errno::EBADF", "Bad file descriptor");
@@ -3805,7 +3837,14 @@ int sp_process_open_redirect_array(sp_RbVal v, int slot, int *owned) {
   if (n > 3 || flags < 0 || perm.tag != SP_TAG_INT) sp_process_spawn_fail(owned, "ArgumentError", "wrong exec redirect action");
   return sp_process_open_redirect_flags(sp_rbval_string_bytes(path), flags, (int)perm.v.i, slot, owned);
 }
+static void sp_process_name_fd(sp_int fd) {
+  if (fd > 2 && fd < 0x7fffffff && sp_process_nnamed < 64) sp_process_named[sp_process_nnamed++] = (int)fd;
+}
 static void sp_process_past_std_push(sp_PolyArray *a, int dst, int kind, sp_int src, sp_RbVal path, int flags, int perm) {
+  sp_process_name_fd(dst);
+  if (kind == 0) sp_process_name_fd(src);
+  if (dst >= sp_process_dup_floor) sp_process_dup_floor = dst + 1;
+  if (kind == 0 && src >= sp_process_dup_floor && src < 0x7fffffff) sp_process_dup_floor = (int)src + 1;
   sp_PolyArray_push(a, sp_box_int(dst));
   sp_PolyArray_push(a, sp_box_int(kind));
   sp_PolyArray_push(a, sp_box_int(src));
@@ -3827,6 +3866,8 @@ static void sp_process_past_std_push(sp_PolyArray *a, int dst, int kind, sp_int 
    no such key. */
 sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
   SP_GC_ROOT_RBVAL(opts);
+  sp_process_dup_floor = 3;
+  sp_process_nnamed = 0;
   if (sp_json_kind(opts) != 2) return sp_box_nil();
   sp_PolyArray *a = NULL;
   SP_GC_ROOT(a);
@@ -3837,6 +3878,20 @@ sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
     SP_GC_ROOT_RBVAL(value);
     int group = sp_rbval_is_array(key);
     sp_int members = group ? sp_poly_length(key) : 1;
+    /* CRuby's errors for a key that names nothing and for a redirect with no action */
+    if (key.tag == SP_TAG_NIL || key.tag == SP_TAG_FLT || sp_rbval_is_string(key))
+      sp_raise_cls("ArgumentError", "wrong exec option");
+    if (value.tag == SP_TAG_NIL && (group || key.tag != SP_TAG_SYM || sp_process_redirect_slot(key) >= 0))
+      sp_raise_cls("ArgumentError", "wrong exec redirect action");
+    /* (CRuby converts a redirect's key and value as it reads the options, ahead of opening or copying a descriptor) */
+    if (group || key.tag == SP_TAG_INT || key.tag == SP_TAG_BIGINT || sp_process_redirect_slot(key) >= 0 ||
+        (key.tag == SP_TAG_OBJ && key.cls_id == SP_BUILTIN_IO)) {
+      for (sp_int i = 0; i < members; i++) (void)sp_process_past_std_fd(group ? sp_poly_arr_get(key, i) : key);
+      sp_process_fd_past_check(value, NULL, "wrong exec redirect action");
+      if (sp_rbval_is_array(value) && sp_poly_length(value) == 2 && sp_poly_arr_get(value, 0).tag == SP_TAG_SYM &&
+          sp_poly_arr_get(value, 0).v.i == sp_sym_intern("child"))
+        sp_process_fd_past_check(sp_poly_arr_get(value, 1), NULL, "wrong exec redirect");
+    }
     int first = -1;   /* the descriptor of the child the later members dup */
     if (group)
       for (sp_int i = 0; i < members && first < 0; i++) first = sp_process_redirect_slot(sp_poly_arr_get(key, i));
@@ -3845,14 +3900,12 @@ sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
       if (dst < 0) continue;
       if (!a) a = sp_PolyArray_new();
       /* (asked for each member, a later one of a group too, which takes no value of its own) */
-      sp_process_fd_range_box(value);
-      if (value.tag == SP_TAG_INT) sp_process_fd_range(value.v.i);
+      sp_process_fd_past_check(value, NULL, "wrong exec redirect action");
       /* (each member of a group that is closed is closed: there is no file to share) */
       int closes = value.tag == SP_TAG_SYM && value.v.i == sp_sym_intern("close");
       if (first >= 0 && !closes) { sp_process_past_std_push(a, dst, 2, first, sp_box_nil(), 0, 0); continue; }
       first = dst;
       if (value.tag == SP_TAG_INT) {
-        sp_process_fd_range(value.v.i);
         sp_process_past_std_push(a, dst, 0, value.v.i, sp_box_nil(), 0, 0);
       }
       else if (value.tag == SP_TAG_OBJ && value.cls_id == SP_BUILTIN_IO && value.v.p)
@@ -3865,7 +3918,7 @@ sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
         sp_RbVal v0 = vn > 0 ? sp_poly_arr_get(value, 0) : sp_box_nil();
         sp_RbVal v1 = vn > 1 ? sp_poly_arr_get(value, 1) : sp_box_nil();
         if (vn == 2 && v0.tag == SP_TAG_SYM && v0.v.i == sp_sym_intern("child")) {
-          sp_process_fd_range_box(v1);
+          sp_process_fd_past_check(v1, NULL, "wrong exec redirect");
           int c = sp_process_redirect_slot(v1);
           if (c < 0) c = sp_process_past_std_fd(v1);
           if (c < 0) sp_raise_cls("ArgumentError", "wrong exec redirect action");
@@ -3881,6 +3934,16 @@ sp_RbVal sp_process_redirect_past_std(sp_RbVal opts) {
       }
       else sp_raise_cls("ArgumentError", "wrong exec redirect action");
     }
+  }
+  /* (a number past 2 for a standard slot, `err: 3`, is a descriptor of this process that is open, and a copy must not
+     take it) */
+  for (sp_int j = 0, n = sp_poly_length(opts); j < n; j++) {
+    sp_RbVal key, value;
+    sp_poly_hash_pair(opts, j, &key, &value);
+    if (value.tag != SP_TAG_INT || value.v.i <= 2 || value.v.i >= 0x7fffffff) continue;
+    if (fcntl((int)value.v.i, F_GETFD) < 0) sp_raise_cls("Errno::EBADF", "Bad file descriptor");
+    sp_process_name_fd(value.v.i);
+    if (value.v.i >= sp_process_dup_floor) sp_process_dup_floor = (int)value.v.i + 1;
   }
 #if defined(_WIN32)
   /* CreateProcess hands a child the three standard handles only. Said
@@ -12626,6 +12689,8 @@ sp_RbVal sp_poly_hash_shift(sp_RbVal v) {
 sp_RbVal sp_poly_hash_replace(sp_RbVal recv, sp_RbVal src, int keep_default) {
   SP_GC_ROOT_RBVAL(recv); SP_GC_ROOT_RBVAL(src);
   if (sp_gc_is_frozen(recv.v.p)) sp_raise_frozen_hash_at(recv.v.p, recv.cls_id);
+  /* (any other source converts through its #to_hash, after the frozen check, as CRuby's to_hash does) */
+  if (src.tag != SP_TAG_NIL && (src.tag != SP_TAG_OBJ || !sp_poly_is_hash_kind(src.cls_id))) src = sp_kw_splat_conv(src, 0);
   if (src.tag != SP_TAG_OBJ || !sp_poly_is_hash_kind(src.cls_id))
     sp_raise_cls("TypeError", sp_sprintf("no implicit conversion of %s into Hash", sp_convert_src_name(src)));
   if (recv.v.p == src.v.p) return recv;
@@ -14108,6 +14173,8 @@ sp_float sp_num_to_f(sp_RbVal v) {
   if (v.tag == SP_TAG_BIGINT) return sp_bigint_to_double((sp_Bigint *)v.v.p);
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_RATIONAL && v.v.p)
     return sp_rational_to_f(*(sp_Rational *)v.v.p);
+  if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_COMPLEX && v.v.p)
+    return sp_complex_to_f(*(sp_Complex *)v.v.p);   /* (RangeError where it has an imaginary part) */
   /* a Numeric of the program's own converts through its #to_f */
   { sp_float f; if (sp_poly_numeric_obj_f(v, &f)) return f; }
   const char *w = v.tag == SP_TAG_NIL ? "nil"
@@ -14115,6 +14182,40 @@ sp_float sp_num_to_f(sp_RbVal v) {
                 : sp_poly_class_name(v);
   sp_raise_cls("TypeError", sp_sprintf("can't convert %s into Float", w));
   return 0.0;
+}
+
+/* A Bignum past a Float's range as a double in range and the power of two
+   taken out of it, as CRuby's get_double_rshift; its logarithm is finite
+   where the Bignum read as a Float is Infinity. */
+static sp_float sp_math_log_split(sp_RbVal v, sp_int *shift) {
+  *shift = 0;
+  if (v.tag == SP_TAG_BIGINT && v.v.p && sp_bigint_sign((sp_Bigint *)v.v.p) > 0) {
+    sp_int bits = sp_bigint_bit_length((sp_Bigint *)v.v.p);
+    if (bits > 1023) {
+      *shift = bits - 53;
+      return sp_bigint_to_double(sp_bigint_shr((sp_Bigint *)v.v.p, *shift));
+    }
+  }
+  return sp_num_to_f(v);
+}
+sp_float sp_poly_math_log(sp_RbVal v) {
+  sp_int n; sp_float d = sp_math_log(sp_math_log_split(v, &n));
+  return n ? fma((sp_float)n, 0.693147180559945309417232121458176568, d) : d;
+}
+sp_float sp_poly_math_log2(sp_RbVal v) {
+  sp_int n; sp_float d = sp_math_log2(sp_math_log_split(v, &n));
+  return n ? d + (sp_float)n : d;
+}
+sp_float sp_poly_math_log10(sp_RbVal v) {
+  sp_int n; sp_float d = sp_math_log10(sp_math_log_split(v, &n));
+  return n ? fma((sp_float)n, 0.301029995663981195213738894724493027, d) : d;
+}
+sp_float sp_poly_math_log_base(sp_RbVal v, sp_RbVal base) {
+  sp_int n, nb; sp_float x = sp_math_log_split(v, &n), b = sp_math_log_split(base, &nb);
+  if ((!n && !nb) || x <= 0.0 || b <= 0.0) return sp_math_log_base(x, b);
+  sp_float lb = log2(b);
+  if (!nb) return log2(x) / lb + (sp_float)n / lb;
+  return (log2(x) + (sp_float)n) / (lb + (sp_float)nb);
 }
 
 sp_RbVal sp_poly_to_i_meth_v(sp_RbVal v) { v = sp_arr_res(v);
@@ -15888,9 +15989,25 @@ sp_bool sp_orange_cover(const sp_ObjRange *r, sp_RbVal v) {
     if (r->last.tag != SP_TAG_NIL && o->last.tag == SP_TAG_NIL) return FALSE;
     if (o->first.tag != SP_TAG_NIL && o->last.tag != SP_TAG_NIL && !sp_orange_le(o->first, o->last, (int)o->excl)) return FALSE;
     if (o->first.tag != SP_TAG_NIL && !sp_orange_cover(r, o->first)) return FALSE;
-    if (r->last.tag == SP_TAG_NIL) return TRUE;
-    if (r->excl == o->excl || !r->excl) return sp_orange_le(o->last, r->last, 0);
-    return sp_orange_le(o->last, r->last, 1);
+    /* two open ends are equal: an excluded one covers only an excluded one */
+    if (r->last.tag == SP_TAG_NIL) return !(o->last.tag == SP_TAG_NIL && r->excl && !o->excl);
+    sp_bool ok = FALSE;
+    sp_int c = sp_orange_cmp(r->last, o->last, &ok);
+    if (!ok) return FALSE;
+    if (r->excl && !o->excl) return c > 0;
+    if (c >= 0) return TRUE;
+    if (r->excl || !o->excl) return FALSE;
+    /* o excludes an end past r's: its greatest member decides, and one that
+       cannot be walked (CRuby's rescued TypeError) has none */
+    if (o->first.tag != SP_TAG_NIL) {
+      ok = FALSE;
+      if (sp_obj_succ_hook && o->first.tag == SP_TAG_OBJ && o->first.cls_id >= 0) sp_obj_succ_hook(o->first, 1, &ok);
+      if (!ok) return FALSE;
+    }
+    sp_RbVal m = sp_orange_max(o); SP_GC_ROOT_RBVAL(m);
+    if (m.tag == SP_TAG_NIL) return FALSE;
+    c = sp_orange_cmp(r->last, m, &ok);
+    return ok && c >= 0;
   }
   if (r->first.tag != SP_TAG_NIL && !sp_orange_le(r->first, v, 0)) return FALSE;
   if (r->last.tag == SP_TAG_NIL) return TRUE;
@@ -21540,8 +21657,12 @@ const char *sp_poly_pat_gsub(sp_RbVal pat, const char *s, const char *rep, int o
     const char *ps = sp_poly_recv_s(pat, once ? "sub" : "gsub");
     return once ? sp_str_sub(s, ps, rep) : sp_str_gsub(s, ps, rep);
   }
-  sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected Regexp)", sp_poly_class_name(pat)));
+  sp_scan_bad_pattern(pat);
   return s;
+}
+/* A replacement's conversion alone, ahead of a bad pattern's TypeError: a Hash is taken as it is */
+void sp_repl_check(sp_RbVal r) {
+  if (!(r.tag == SP_TAG_OBJ && r.v.p && sp_poly_is_hash_kind(r.cls_id))) (void)sp_poly_arg_str_chk(r);
 }
 const char *sp_poly_pat_gsub_v(sp_RbVal pat, const char *s, sp_RbVal r, int once) {
   SP_GC_ROOT_STR(s); SP_GC_ROOT_RBVAL(r); SP_GC_ROOT_RBVAL(pat);
@@ -21552,7 +21673,10 @@ const char *sp_poly_pat_gsub_v(sp_RbVal pat, const char *s, sp_RbVal r, int once
     const char *es = sp_re_escape(sp_poly_recv_s(pat, once ? "sub" : "gsub"));
     re = re_compile(es, (int64_t)sp_str_byte_len(es), 0);
   }
-  else sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected Regexp)", sp_poly_class_name(pat)));
+  else {
+    sp_repl_check(r);
+    sp_scan_bad_pattern(pat);
+  }
   return once ? sp_re_sub_v(re, s, r) : sp_re_gsub_v(re, s, r);
 }
 int64_t sp_time_unit_nsec(sp_RbVal u) {
@@ -24002,7 +24126,7 @@ sp_Complex sp_real_pow_complex(sp_float base, sp_Complex e) {
 sp_bool sp_poly_lacks_builtin_method(sp_RbVal v, const char *m) {
   static const char *const known[] = {
     "NilClass", "TrueClass", "FalseClass", "String", "Array", "Hash",
-    "Integer", "Float", NULL };
+    "Integer", "Float", "Range", NULL };
   /* a boxed exception lacks a class-gated accessor (KeyError#key, LoadError#path)
      that its class does not define */
   if (m && v.tag == SP_TAG_OBJ && v.v.p && v.cls_id == SP_BUILTIN_EXCEPTION && sp_exc_acc_gated_name(m))

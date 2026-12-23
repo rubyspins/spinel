@@ -662,6 +662,14 @@ void emit_obj_container_conv(Compiler *c, int node, int def, const char *conv, B
 static TyKind emit_product_operand(Compiler *c, int node, TyKind at, Buf *b) {
   int def = -1;
   TyKind k = obj_container_conv(c, node, at, "to_ary", &def);
+  /* (a to_ary a run-time condition made: converted at run time, through the hook that tests the flag) */
+  if (k != TY_UNKNOWN && def >= 0) {
+    int cmi = call_target(c, -1, def, "to_ary", CT_METHODS, NULL);
+    if (cmi >= 0 && c->scopes[cmi].def_node >= 0 && nt_int(c->nt, c->scopes[cmi].def_node, "cond_conv_read", -1) >= 0) {
+      buf_puts(b, "sp_poly_set_operand("); emit_boxed(c, node, b); buf_puts(b, ")");
+      return TY_POLY_ARRAY;
+    }
+  }
   if (k != TY_UNKNOWN) { emit_obj_container_conv(c, node, def, "to_ary", b); return k; }
   /* a boxed operand is an Array only at run time: taken as one, or the
      implicit-conversion TypeError CRuby raises for anything else (a String,
@@ -796,15 +804,15 @@ static int emit_array_block_index(Compiler *c, int id, int recv, TyKind rt, cons
     emit_indent(g_pre, g_indent); emit_ctype(c, rt, g_pre);
     buf_printf(g_pre, " _t%d = %s; ", trecv, rfi.p ? rfi.p : "NULL"); free(rfi.p);
     /* rooted, as the poly-array find_index above already roots its own
-       hoist. rindex takes its bound once and then counts down, so a
-       collection mid-walk shows up in the elements rather than in the
-       turn count. */
+       hoist. a collection mid-walk
+       shows up in the elements rather than in the turn count. */
     emit_gc_root_tmp(c, rt, trecv, g_pre); buf_puts(g_pre, "\n");
     emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_oint _t%d = sp_oint_nil();\n", tres);
     emit_indent(g_pre, g_indent);
     if (sp_streq(name, "rindex"))
-      buf_printf(g_pre, "for (sp_int _t%d = sp_%sArray_length(_t%d) - 1; _t%d >= 0; _t%d--) {\n",
-                 ti, k, trecv, ti, ti);
+      /* (stepping from the length the block leaves, as CRuby's does) */
+      buf_printf(g_pre, "for (sp_int _t%d = sp_%sArray_length(_t%d) - 1; _t%d >= 0; _t%d = (_t%d < sp_%sArray_length(_t%d) ? _t%d : sp_%sArray_length(_t%d)) - 1) {\n",
+                 ti, k, trecv, ti, ti, ti, k, trecv, ti, k, trecv);
     else
       buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < sp_%sArray_length(_t%d); _t%d++) {\n",
                  ti, ti, k, trecv, ti);
@@ -6324,7 +6332,7 @@ static int emit_array_call_arms(Compiler *c, int id, Buf *b) {
       TyKind mpt = mlv ? mlv->type : TY_UNKNOWN;
       if (!splat && bp && !ty_is_untyped(mpt)) {
         emit_indent(g_pre, g_indent + 1);
-        emit_block_param_from_boxed(c, bp, mpt, es, g_pre);
+        emit_block_param_from_boxed(c, bp, mpt, es, mlv, g_pre);
       }
       else if (!splat && bp) { emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_RbVal lv_%s = %s;\n", bp, es); }
       IterStep st; emit_iter_step_open(c, mblock, 1, g_indent + 1, &st);
@@ -9124,31 +9132,58 @@ static int str_arms_case_search(Compiler *c, Buf *b, const NodeTable *nt, const 
    Regexp value or a poly pattern, split by a regexp, and scan
    (emit_scalar_recv_arms's String chain; answers 1 when a branch was taken) */
 static int str_arms_pattern(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int argc, const int *argv, const char *r) {
-  /* a nil / true / false PATTERN in the regexp-expected family is CRuby's
-     TypeError ("wrong argument type nil (expected Regexp)") -- it used to
-     fall past every pattern-typed arm into NoMethodError, or silently
-     skip the substitution */
-  if ((sp_streq(name, "sub") || sp_streq(name, "sub!") ||
-            sp_streq(name, "gsub") || sp_streq(name, "gsub!") ||
-            sp_streq(name, "match") || sp_streq(name, "match?") ||
-            sp_streq(name, "scan")) && argc >= 1 &&
-           (repr_as_ty(c, argv[0]) == TY_NIL || repr_as_ty(c, argv[0]) == TY_BOOL)) {
+  /* a PATTERN of a class the regexp-expected family does not take (nil,
+     true, an Integer, a Symbol ...) is CRuby's TypeError ("wrong argument
+     type nil (expected Regexp)") -- it used to fall past every
+     pattern-typed arm into NoMethodError, or silently skip the
+     substitution. A substitution with the pattern alone and no block is
+     another call: sub's arity error, gsub's Enumerator. */
+  int pat_nil = argc >= 1 && repr_as_ty(c, argv[0]) == TY_NIL;
+  int pat_bool = argc >= 1 && repr_as_ty(c, argv[0]) == TY_BOOL;
+  const char *pat_cls = argc >= 1 && !pat_nil && !pat_bool && str_pattern_always_wrong(c, argv[0])
+                        && !(is_substitution(name) && argc == 1 && nt_ref(nt, id, "block") < 0)
+                        ? conv_wrong_cls_name(repr_as_ty(c, argv[0])) : NULL;
+  if ((is_substitution(name) || sp_streq(name, "match") || sp_streq(name, "match?") ||
+       sp_streq(name, "scan") || is_partition_family(name)) &&
+      (pat_nil || pat_bool || pat_cls)) {
+    /* a pattern that may be nil is named by what it holds at run time */
+    int pat_run = pat_cls && node_may_be_nil(c, argv[0]);
     TyKind prty = repr_as_ty(c, id);
     int prb = ++g_tmp;
     buf_printf(b, "({ (void)(%s); ", r);
     /* every argument evaluates in order before the raise, as a real
        dispatch would */
-    if (repr_as_ty(c, argv[0]) == TY_NIL) {
+    if (pat_run) {
+      buf_printf(b, "sp_RbVal _t%d = ", prb); emit_boxed(c, argv[0], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", prb);
+    }
+    else if (!pat_bool) {
       buf_puts(b, "(void)("); emit_expr_for_effect(c, argv[0], b); buf_puts(b, "); ");
     }
     else {
       buf_printf(b, "int _t%d = (", prb); emit_expr(c, argv[0], b); buf_puts(b, "); ");
     }
-    for (int pa = 1; pa < argc; pa++) {
+    int rrep = is_substitution(name) && argc == 2 ? ++g_tmp : 0;
+    if (rrep) {
+      buf_printf(b, "sp_RbVal _t%d = ", rrep); emit_boxed(c, argv[1], b);
+      buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); ", rrep);
+    }
+    else for (int pa = 1; pa < argc; pa++) {
       buf_puts(b, "(void)("); emit_expr_for_effect(c, argv[pa], b); buf_puts(b, "); ");
     }
-    if (repr_as_ty(c, argv[0]) == TY_NIL)
-      buf_puts(b, "sp_raise_cls(\"TypeError\", \"wrong argument type nil (expected Regexp)\");");
+    /* a `&expr` the call did not turn into a literal block runs ahead of the check too */
+    int blk = nt_ref(nt, id, "block");
+    int bex = blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode ? nt_ref(nt, blk, "expression") : -1;
+    if (bex >= 0 && subtree_has_side_effect(c, bex)) {
+      buf_puts(b, "(void)("); emit_expr_for_effect(c, bex, b); buf_puts(b, "); ");
+    }
+    /* (a substitution converts its replacement, unless a Hash, before it looks at the pattern) */
+    if (rrep) buf_printf(b, "sp_repl_check(_t%d); ", rrep);
+    if (pat_run)
+      buf_printf(b, "sp_scan_bad_pattern(_t%d);", prb);
+    else if (!pat_bool)
+      buf_printf(b, "sp_raise_cls(\"TypeError\", \"wrong argument type %s (expected Regexp)\");",
+                 pat_nil ? "nil" : pat_cls);
     else
       buf_printf(b, "sp_raise_cls(\"TypeError\", _t%d"
                     " ? \"wrong argument type true (expected Regexp)\""
@@ -9332,11 +9367,16 @@ static int str_arms_pattern(Compiler *c, int id, Buf *b, const NodeTable *nt, co
          target: the subject is kept once here, not copied per match) */
       emit_indent(g_pre, g_indent); buf_printf(g_pre, "_t%d = sp_str_keep(_t%d);\n", tr, tr);
     }
+    int sc_keep = !live && block_may_set_match(c, blk) ? ++g_tmp : 0;
     if (!live) {
-      char sc_step[512];
+      char sc_step[512], sc_end[64] = "";
       emit_scan_rtcheck_open(c, id, nt_ref(nt, id, "receiver"), g_pre, g_indent, sc_step, sizeof sc_step);
       emit_indent(g_pre, g_indent);
-      buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++%s) {\n", ti, ti, tm, ti, sc_step);
+      if (sc_keep) {
+        emit_scan_kept_match(sc_keep, g_pre, sc_end, sizeof sc_end);
+        buf_puts(g_pre, "\n"); emit_indent(g_pre, g_indent);
+      }
+      buf_printf(g_pre, "for (sp_int _t%d = 0; _t%d < _t%d->len%s; _t%d++%s) {\n", ti, ti, tm, sc_end, ti, sc_step);
     }
     /* the turn's row of groups, and its match without groups */
     char sc_row[64], sc_m[64];
@@ -18931,6 +18971,57 @@ static void emit_poly_ivar_set_computed(Compiler *c, int id, int recv, TyKind rt
   emit_ivar_reflect_answer(c, id, ivn, b);
 }
 
+/* sp_ivar_remove_named(obj, name): each class removes by the name over its
+   own ivars; the other receivers answer as emit_poly_ivar_remove's do.
+   Written once, for the boxed sites of a computed name: a switch at each
+   site grew with sites times classes. */
+static void emit_ivar_remove_named_fn(Compiler *c, int id) {
+  Buf f; memset(&f, 0, sizeof f);
+  int tv = ++g_tmp;
+  char syv[24], out[24];
+  snprintf(syv, sizeof syv, "_sy%d", tv); snprintf(out, sizeof out, "_ivr%d", tv);
+  buf_printf(&f, "static sp_RbVal sp_ivar_remove_named(sp_RbVal _t%d, sp_sym %s) {\n", tv, syv);
+  buf_printf(&f, "sp_RbVal %s = sp_box_nil(); int _ivf%d = 0; if (_t%d.tag == SP_TAG_OBJ) switch (", out, tv, tv);
+  emit_ivar_switch_key(c, tv, &f);
+  buf_puts(&f, ") {");
+  for (int k = 0; k < c->nclasses; k++) {
+    ClassInfo *ck = &c->classes[k];
+    if (!ck->instantiated || ck->is_native_class || is_builtin_reopen(ck->name)) continue;
+    char held[200];
+    snprintf(held, sizeof held, comp_ty_value_obj(c, ty_object(k)) ? "(*(sp_%s *)_t%d.v.p)" : "((sp_%s *)_t%d.v.p)", ck->c_name, tv);
+    buf_printf(&f, "\n case %d: { _ivf%d = 1; ", k, tv);
+    emit_ivar_remove_by_name(c, id, k, held, syv, out, &f);
+    buf_puts(&f, "} break;");
+  }
+  buf_printf(&f, "\n case SP_BUILTIN_OBJECT: _ivf%d = 1; %s = sp_Object_ivar_remove((sp_Object *)_t%d.v.p, %s); break;", tv, out, tv, syv);
+  if (c->bivar_table) buf_printf(&f, " default: if (_t%d.cls_id < 0) { _ivf%d = 1; %s = sp_bivar_remove(_t%d, %s); } break;", tv, tv, out, tv, syv);
+  buf_printf(&f, " } else if (_t%d.tag == SP_TAG_CLASS) sp_raise_nomethod(sp_nomethod_msg_args(\"remove_instance_variable\", _t%d, 1, (sp_RbVal[]){sp_box_sym(%s)}));\n", tv, tv, syv);
+  if (c->bivar_table) buf_printf(&f, "else { _ivf%d = 1; %s = sp_bivar_remove(_t%d, %s); }\n", tv, out, tv, syv);
+  buf_printf(&f, "if (!_ivf%d) sp_bivar_frozen_check(_t%d);\n", tv, tv);
+  buf_printf(&f, "if (!_ivf%d) sp_raise_cls(\"NameError\", sp_sprintf(\"instance variable %%s not defined\", sp_sym_to_s(%s)));\n", tv, syv);
+  buf_printf(&f, "return %s;\n}\n", out);
+  buf_puts(&g_pbuf.pd_protos, "static sp_RbVal sp_ivar_remove_named(sp_RbVal, sp_sym);\n");
+  buf_puts(&g_pbuf.pd_defs, f.p);
+  free(f.p);
+  c->ivar_remove_named_made = 1;
+}
+
+/* remove_instance_variable(name) on a boxed receiver, the name read at run
+   time */
+static void emit_poly_ivar_remove_computed(Compiler *c, int id, int recv, TyKind rt, int arg, Buf *b) {
+  if (!c->ivar_remove_named_made) emit_ivar_remove_named_fn(c, id);
+  int tv = ++g_tmp;
+  char out[24];
+  snprintf(out, sizeof out, "_ivr%d", tv);
+  buf_printf(b, "({ sp_RbVal _t%d = ", tv);
+  if (rt == TY_EXCEPTION) emit_boxed(c, recv, b); else emit_expr(c, recv, b);
+  buf_printf(b, "; SP_GC_ROOT_RBVAL(_t%d); sp_sym _sy%d = ", tv, tv); emit_ivar_name_sym(c, arg, b); buf_puts(b, "; ");
+  char syv[24]; snprintf(syv, sizeof syv, "_sy%d", tv);
+  emit_ivar_name_check(syv, b);
+  buf_printf(b, "sp_RbVal %s = sp_ivar_remove_named(_t%d, %s); ", out, tv, syv);
+  emit_ivar_reflect_answer(c, id, out, b);
+}
+
 static int emit_poly_ivar_call(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt, int *out) {
   /* an exception class of the program's that defines the method answers it */
   if (rt == TY_EXCEPTION && exc_class_defines(c, id, name)) return 0;
@@ -19087,6 +19178,14 @@ static int emit_poly_ivar_call(Compiler *c, int id, Buf *b, const NodeTable *nt,
       *out = 1; return 1;
     }
     if (sym) { emit_poly_ivar_remove(c, id, recv, rt, sym, b); *out = 1; return 1; }
+  }
+  if (recv >= 0 && (rt == TY_POLY || rt == TY_EXCEPTION) && is_ivar_remove_name(name) && argc == 1 &&
+      nt_ref(nt, id, "block") < 0 && nt_kind(nt, argv[0]) != NK_SymbolNode && nt_kind(nt, argv[0]) != NK_StringNode &&
+      nt_kind(nt, argv[0]) != NK_SplatNode &&
+      /* (where no method of the program's has the name, no class is asked: each ask walks them) */
+      (!an_user_defines_method(c, name) || (!poly_class_defines(c, name) && poly_ivar_builtin_arm(c, id, name)))) {
+    emit_poly_ivar_remove_computed(c, id, recv, rt, argv[0], b);
+    *out = 1; return 1;
   }
   /* instance_variable_set(:@x, v) on a POLY receiver with a literal name: the
      write twin of the dispatch below. The value is evaluated once, then
@@ -19652,6 +19751,7 @@ static int emit_poly_scan_block(Compiler *c, int id, Buf *b, const NodeTable *nt
        own turn's match, as the typed-String arm does (#3601) */
     int tw = !live && (re_i >= 0 || pat_t == TY_STRING) && subtree_reads_match_globals(c, sbody) ? ++g_tmp : -1;
     int tp = tw >= 0 && re_i < 0 ? ++g_tmp : -1;
+    int tk = !live && block_may_set_match(c, sblk) ? ++g_tmp : 0;
     int th_ret = ++g_tmp;
     buf_printf(b, "({ sp_String *_t%d = sp_poly_recv_strbuf(", th_ret); emit_expr(c, recv, b);
     buf_printf(b, ", \"%s\"); SP_GC_ROOT(_t%d); const char *_t%d = %s(_t%d); SP_GC_ROOT_STR(_t%d);",
@@ -19683,7 +19783,9 @@ static int emit_poly_scan_block(Compiler *c, int id, Buf *b, const NodeTable *nt
       buf_puts(b, ")");
     }
     buf_printf(b, "; SP_GC_ROOT(_t%d);", tm);
-    buf_printf(b, " for (sp_int _t%d = 0; _t%d < sp_StrArray_length(_t%d); _t%d++) {", ti, ti, tm, ti);
+    char sc_end[64] = "";
+    if (tk) { buf_puts(b, " "); emit_scan_kept_match(tk, b, sc_end, sizeof sc_end); }
+    buf_printf(b, " for (sp_int _t%d = 0; _t%d < sp_StrArray_length(_t%d)%s; _t%d++) {", ti, ti, tm, sc_end, ti);
     }
     if (tp >= 0) buf_printf(b, " _t%d = sp_str_scan_at(_t%d, _t%d, _t%d);", tw, ts, tp, tw);
     else if (tw >= 0)
@@ -21202,6 +21304,19 @@ static int emit_poly_tail_call(Compiler *c, int id, const NodeTable *nt, const c
      arm below is: the plan is that switch, and a slot reading the call as
      the switch's String (repr_native_call_handle) took this arm's bytes;
      the dispatch's String arm comes back here. */
+  /* a boxed receiver's sub / gsub with a pattern of a class it does not
+     take: the String receiver's arm raises, on the receiver's bytes */
+  if (is_substitution(name) && (argc == 2 || (argc == 1 && nt_ref(nt, id, "block") >= 0)) &&
+      !user_defines_or_reads(c, name) &&
+      (repr_as_ty(c, argv[0]) == TY_NIL || str_pattern_always_wrong(c, argv[0]))) {
+    Buf rb; memset(&rb, 0, sizeof rb);
+    buf_puts(&rb, "sp_poly_recv_s(");
+    emit_expr(c, recv, &rb);
+    buf_printf(&rb, ", \"%s\")", name);
+    str_arms_pattern(c, id, b, nt, name, argc, argv, rb.p);
+    free(rb.p);
+    return 1;
+  }
   if ((is_substitution(name)) && argc == 2 && !user_defines_or_reads(c, name)) {
     if (re_lit_index(c, argv[0]) >= 0) {
       /* the replacement as the TY_STRING receiver's arm takes it: a boxed one

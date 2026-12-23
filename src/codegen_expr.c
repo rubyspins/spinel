@@ -2546,6 +2546,10 @@ static void emit_ivar_write_result(Compiler *c, int id, int value, TyKind slot,
   /* the slot's oint where the write answers one (node_is_oint): the field
      beside its nil bit, or the oint static as it is */
   if (oint_kind(wt) && repr_opt_producer(c, id)) {
+    if (slot == TY_POLY) {
+      buf_printf(b, "%s(%s); })", oint_unbox(wt), ref);
+      return;
+    }
     int wcid, wiv, wk = ivar_node_slot(c, id, &wcid, &wiv);
     if (wk == 1) {
       char pfx[128], bt[160];
@@ -2805,6 +2809,11 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
        poly-keyed reads typed */
     else if (lv && nt_kind(nt, v) == NK_HashNode && (nt_arr(nt, v, "elements", &ven), ven == 0) &&
              ty_is_hash(lv->type) && emit_empty_literal_as(c, v, lv->type, b)) { }
+    /* ...and a `Hash.new(capacity: e)` whose e runs, at the slot's variant with e evaluated, as the statement
+       form builds it (`u = (h = Hash.new(5, capacity: (p 2; 3)))`) */
+    else if (lv && ty_hash_cname(lv->type) && nt_kind(nt, nt_paren_single(nt, v)) == NK_CallNode &&
+             nt_ref(nt, nt_paren_single(nt, v), "hash_capacity") >= 0 &&
+             emit_empty_container_for_slot(c, nt_paren_single(nt, v), lv->type, b)) { }
     else if (lv && lv->type == TY_POLY_ARRAY && ty_is_array(vr.as_ty) &&
              vr.elem != TY_POLY) {
       /* a typed array into a poly-array slot: convert, as emit_assign does
@@ -2938,6 +2947,22 @@ static int emit_local_ivar_write_expr(Compiler *c, int id, Buf *b, const NodeTab
         v_empty_hash2 = (nt_arr(nt, v, "elements", &hen2), hen2 == 0);
     }
     buf_puts(b, "({ ");
+    /* A top-level assignment can have a narrower result than its slot.
+       Widen only for the store and return the operand evaluated once. */
+    if (ivt2 == TY_BIGINT && repr_as_ty(c, id) == TY_INT && repr_as_ty(c, v) == TY_INT) {
+      int t = ++g_tmp, opt = repr_opt_producer(c, id);
+      char tmp[32]; snprintf(tmp, sizeof tmp, "_t%d", t);
+      buf_printf(b, "%s %s = ", opt ? "sp_oint" : "sp_int", tmp);
+      if (opt) emit_oint_expr(c, v, TY_INT, b);
+      else emit_int_expr(c, v, b);
+      buf_puts(b, "; ");
+      buf_printf(b, "%s = ", ref2e);
+      int mark = view_bind_temp_form(v, t, opt);
+      emit_bigint_operand_ext(c, v, b);
+      view_unbind(mark);
+      emit_ivar_write_result(c, id, v, TY_INT, tmp, b);
+      return 1;
+    }
     if (!cls_slot && emit_static_slot_store(c, repr_rendered(c, ivt2, ivt2_h), ref2e, v, b)) {
       emit_ivar_write_result(c, id, v, ivt2, ref2e, b);
       return 1;
@@ -3893,6 +3918,25 @@ static int value_may_hold_builtin_const(Compiler *c, int par, const char *nm) {
   return 0;
 }
 
+/* The NameError of a read in the body of `self::X`'s reader
+   (desugar_self_const_get), in a class method that takes the class the call
+   runs on: CRuby's message names that class, which the builtin display
+   prints (a program's own inspect is not called). MN is the name the
+   message would give, whose last segment is the constant's. 0 where the
+   read is not in such a reader. */
+static int emit_scg_receiver_raise(Compiler *c, int id, const char *mn, Buf *b) {
+  Scope *rs = comp_scope_of(c, id);
+  const char *leaf = mn ? strrchr(mn, ':') : NULL;
+  if (!(rs && rs->is_cmethod && rs->name && !strncmp(rs->name, "__spinel_cg", 11) && leaf && leaf > mn &&
+        (rs->yields || cmethod_takes_self_cls(c, rs)))) return 0;
+  const_raise_open(b);
+  buf_puts(b, "sp_sprintf(\"uninitialized constant %s::");
+  emit_c_escaped(b, leaf + 1);
+  buf_printf(b, "\", %s(%s))", comp_class_base_display_fn(c), cmethod_self_cls(c, rs));
+  const_raise_close(b);
+  return 1;
+}
+
 /* A constant read: ConstantReadNode and ConstantPathNode (A::B) (emit_expr_node's arms, in their order).
    `checks` holds the parents' presence checks of a path: the raise of an
    undefined path takes them and empties the buffer, any other form leaves
@@ -3944,22 +3988,8 @@ static int emit_constant_value(Compiler *c, int id, Buf *b, Buf *checks, const N
           if (!const_ref_is_rescued(c, id) && !const_ref_is_guarded(c, id))
             warn_undefined_constant(c, id, nm);
           char mname[512];
-          /* the body of `self::X`'s reader (desugar_self_const_get) in a class
-             method that takes the class the call runs on: CRuby's message
-             names that class, which the builtin display prints (a program's
-             own inspect is not called) */
-          Scope *rs = comp_scope_of(c, id);
           const char *mn = const_missing_name(c, id, nm, mname, sizeof mname);
-          const char *leaf = strrchr(mn, ':');
-          if (rs && rs->is_cmethod && rs->name && !strncmp(rs->name, "__spinel_cg", 11) && leaf && leaf > mn &&
-              (rs->yields || cmethod_takes_self_cls(c, rs))) {
-            const_raise_open(b);
-            buf_puts(b, "sp_sprintf(\"uninitialized constant %s::");
-            emit_c_escaped(b, leaf + 1);
-            buf_printf(b, "\", %s(%s))", comp_class_base_display_fn(c), cmethod_self_cls(c, rs));
-            const_raise_close(b);
-          }
-          else emit_const_undefined_raise(b, NULL, mn);
+          if (!emit_scg_receiver_raise(c, id, mn, b)) emit_const_undefined_raise(b, NULL, mn);
         }
       }
       emit_const_read_close(c, id, NULL, b);
@@ -4455,7 +4485,10 @@ static int emit_constant_value(Compiler *c, int id, Buf *b, Buf *checks, const N
           const char *ln = nt_str(nt, id, "written_name") ? nt_str(nt, id, "written_name") : nt_str(nt, id, "name");
           if (rn && ln && !is_object_root(rn)) snprintf(fullname, sizeof fullname, "%s::%s", rn, ln);
         } }
-      emit_const_undefined_raise(b, checks->p, fullname);
+      /* (`self::X`'s reader of a name only the top level binds reads it by the class's own path, which misses:
+         the message names the class the call runs on, desugar_self_const_get) */
+      if (!(!(checks->p && checks->p[0]) && const_node_class_index(c, par_idc) >= 0 && emit_scg_receiver_raise(c, id, fullname, b)))
+        emit_const_undefined_raise(b, checks->p, fullname);
       checks->len = 0;
     }
     return 1;
@@ -5001,7 +5034,7 @@ static int emit_defined_value_core(Compiler *c, int id, Buf *b, const NodeTable 
       if (boxed) { buf_printf(b, "_dr%d = ", t); emit_boxed(c, root, b); buf_printf(b, "; _dk%d = _dr%d.tag == SP_TAG_CLASS; ", t, t); }
       else { buf_puts(b, "(void)("); emit_expr_for_effect(c, root, b); buf_printf(b, "); _dk%d = 1; ", t); }
       if (pk >= 0) { buf_printf(b, "if (_dk%d) { (void)(", t); emit_expr_for_effect(c, root, b); buf_puts(b, "); } "); }
-      buf_printf(b, "sp_exc_top--; } else { sp_exc_top--; sp_gc_nroots = sp_exc_rootmark[sp_exc_top]; sp_rescue_sp = sp_rescue_mark[sp_exc_top]; if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume(); _dk%d = 0; } ", t);
+      buf_printf(b, "SP_EXC_POP(1); } else { sp_exc_top--; sp_gc_nroots = sp_exc_rootmark[sp_exc_top]; sp_rescue_sp = sp_rescue_mark[sp_exc_top]; if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume(); _dk%d = 0; } ", t);
       /* (the name is there when its flag or pointer is set, or its class opened: as the value path tests it) */
       buf_printf(b, "if (_dk%d", t);
       if (ci2 >= 0 && const_has_flag(&c->consts[ci2])) buf_printf(b, " && cst_%s__set", c->consts[ci2].name);
@@ -5113,6 +5146,9 @@ static int emit_defined_value_core(Compiler *c, int id, Buf *b, const NodeTable 
              vk == NK_InterpolatedRegularExpressionNode ||
              vk == NK_SourceFileNode || vk == NK_SourceLineNode ||
              vk == NK_SourceEncodingNode || vk == NK_ForNode ||
+             /* a jump is not taken: `defined?(break)`, `defined?(return x)` */
+             vk == NK_BreakNode || vk == NK_NextNode || vk == NK_RedoNode ||
+             vk == NK_RetryNode || vk == NK_ReturnNode ||
              nt_is_while_or_until_kind(vk))
       res = "expression";
   }
@@ -6750,7 +6786,7 @@ static int emit_and_or_begin_expr(Compiler *c, int id, Buf *b, const NodeTable *
     /* restore the handled-exception depth too: a body that exits by raising
        out of its own rescue leaves its push behind, and `$!` would keep
        reading it long after the handler is gone (#3726) */
-    buf_puts(b, " sp_exc_top--;\n}\nelse {\n  sp_exc_top--;\n  sp_gc_nroots = sp_exc_rootmark[sp_exc_top];\n  "
+    buf_puts(b, " SP_EXC_POP(1);\n}\nelse {\n  sp_exc_top--;\n  sp_gc_nroots = sp_exc_rootmark[sp_exc_top];\n  "
                 "sp_rescue_sp = sp_rescue_mark[sp_exc_top];\n  "
                 "if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();\n  "
                 /* a bare rescue catches StandardError and its descendants only:
@@ -7515,6 +7551,14 @@ static void emit_call_value(Compiler *c, int id, Buf *b) {
     if (id != g_cg.loop.brk_skip_id && call_breaks(c, id)) { emit_brk_wrapped_call(c, id, b); return; }
     emit_spliced_block_value(c, id, b);
     return;
+  }
+  /* A call of a program's method that runs its proc form (a reopened
+     builtin's yielding method, `"a".m { break 1 }`) takes the break
+     wrapper too: the lifted block's break throws to the scope the wrapper
+     opens, where it was a bare C `break` in a function with no loop. */
+  if (id != g_cg.loop.brk_skip_id && call_breaks(c, id)) {
+    CallPlan bp = cplan_user(c, id);
+    if (bp.mi >= 0 && scope_proc_form_of(c, bp.mi) >= 0) { emit_brk_wrapped_call(c, id, b); return; }
   }
   /* `blk.nil?` / `!blk` on an inlined method's own block parameter: the
      block is spliced, not a value, so the answer is whether this site has

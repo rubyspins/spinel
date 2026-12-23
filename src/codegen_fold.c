@@ -2130,7 +2130,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
     buf_printf(g_pre, "const char *_t%d = _t%d || !sp_rbval_is_string(_t%d) ? NULL : sp_strface_bc_bytes(sp_poly_recv_s(_t%d, \"%s\"));\n",
                tnd, tre, tp, tp, name);
     emit_indent(g_pre, g_indent);
-    buf_printf(g_pre, "if (!_t%d && !_t%d) sp_raise_cls(\"TypeError\", sp_sprintf(\"wrong argument type %%s (expected Regexp)\", sp_poly_class_name(_t%d)));\n",
+    buf_printf(g_pre, "if (!_t%d && !_t%d) sp_scan_bad_pattern(_t%d);\n",
                tre, tnd, tp);
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "SP_GC_ROOT_STR(_t%d);\n", tnd);
@@ -2150,6 +2150,11 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "const char *_t%d = sp_strface_bc_bytes(%s);\n", tnd, ab.p ? ab.p : "sp_str_empty");
     free(ab.p);
+    /* (a nil in a String slot is no pattern) */
+    if (nt_kind(nt, argv[0]) != NK_StringNode) {
+      emit_indent(g_pre, g_indent);
+      buf_printf(g_pre, "if (!_t%d) sp_raise_cls(\"TypeError\", \"wrong argument type nil (expected Regexp)\");\n", tnd);
+    }
     /* the needle is read by every strstr below, for the same reason */
     emit_indent(g_pre, g_indent);
     buf_printf(g_pre, "SP_GC_ROOT_STR(_t%d);\n", tnd);
@@ -2204,6 +2209,9 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
      (sp_re_match_next). Only a program that reads them pays for it. */
   const char *re_next = g_cgp.reads_match_regs ? "sp_re_match_next" : "sp_re_match_at";
   if (g_cgp.reads_match_regs) { emit_indent(g_pre, g_indent); buf_puts(g_pre, "sp_re_clear_last_match();\n"); }
+  /* (a gsub's: a sub leaves what its block matched) */
+  int tkm = !once && block_may_set_match(c, block) ? ++g_tmp : 0;
+  if (tkm) { emit_indent(g_pre, g_indent); emit_kept_match(tkm, g_pre); buf_puts(g_pre, "\n"); }
   if (tsm) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "int _t%d = 0;\n", tsm); }
   emit_indent(g_pre, g_indent); buf_printf(g_pre, "while (_t%d <= _t%d) {\n", tpos, tslen);
   if (polypat) {
@@ -2251,6 +2259,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
     emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_int _t%d = sp_re_caps[0] - _t%d;\n", tms, tpos);
     emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_int _t%d = sp_re_caps[1] - _t%d;\n", tme, tpos);
   }
+  if (tkm) { emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_re_keep_match(&_t%d);\n", tkm); }
   emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "sp_String_append_bin(_t%d, sp_str_substr(_t%d, _t%d, _t%d));\n", tout, ts, tpos, tms);
   if (p0) {
     Scope *ps = comp_scope_of(c, block);
@@ -2316,6 +2325,7 @@ int emit_gsub_block_expr(Compiler *c, int id, Buf *b) {
     emit_indent(g_pre, g_indent + 1); buf_printf(g_pre, "else { _t%d += _t%d; }\n", tpos, tme);
   }
   emit_indent(g_pre, g_indent); buf_puts(g_pre, "}\n");
+  if (tkm) { emit_indent(g_pre, g_indent); buf_printf(g_pre, "sp_re_put_back_match(&_t%d);\n", tkm); }
   /* the result of a binary subject is binary, as CRuby's gsub and the
      non-block form's (sp_re_gsub) */
   emit_indent(g_pre, g_indent);
@@ -5388,7 +5398,7 @@ int emit_sortby_expr(Compiler *c, int id, Buf *b) {
     Buf src; memset(&src, 0, sizeof src);
     bp_elem_read(c, block, p0_orig, k, trv, ti, &src);
     emit_indent(g_pre, g_indent + 1);
-    if (rr.elem == TY_POLY && !ty_is_untyped(pt)) emit_block_param_from_boxed(c, p0, pt, src.p, g_pre);
+    if (rr.elem == TY_POLY && !ty_is_untyped(pt)) emit_block_param_from_boxed(c, p0, pt, src.p, plv, g_pre);
     /* an object of the narrowed array into a parameter the block's own
        writes left boxed (`i = nil if ...`) is boxed as its class */
     else if (ty_is_obj_array(rt) && pt == TY_POLY) {
@@ -7590,7 +7600,7 @@ int emit_enum_find_expr(Compiler *c, int id, Buf *b) {
   emit_indent(g_pre, g_indent + 1);
   buf_puts(g_pre, "}\n");
   emit_indent(g_pre, g_indent + 1);
-  buf_puts(g_pre, "sp_exc_top--;\n");
+  buf_puts(g_pre, "SP_EXC_POP(1);\n");
   emit_indent(g_pre, g_indent);
   buf_puts(g_pre, "}\n");
   emit_indent(g_pre, g_indent);
@@ -7602,7 +7612,7 @@ int emit_enum_find_expr(Compiler *c, int id, Buf *b) {
   emit_indent(g_pre, g_indent + 1);
   buf_puts(g_pre, "if (sp_unwind_kind != SP_UNWIND_NONE) sp_unwind_resume();\n");
   emit_indent(g_pre, g_indent + 1);
-  buf_puts(g_pre, "if (!sp_exc_cls_matches((const char *)sp_last_exc_cls, \"StopIteration\")) { sp_pending_exc_obj = sp_exc_obj[sp_exc_top]; sp_raise_cls(sp_exc_cls[sp_exc_top], sp_exc_msg[sp_exc_top]); }\n");
+  buf_puts(g_pre, "if (!sp_exc_cls_matches((const char *)sp_last_exc_cls, \"StopIteration\")) { sp_pending_exc_obj = sp_exc_obj[sp_exc_top]; sp_bt_keep = 1; sp_raise_cls(sp_exc_cls[sp_exc_top], sp_exc_msg[sp_exc_top]); }\n");
   emit_indent(g_pre, g_indent);
   buf_puts(g_pre, "}\n");
   if (f_ifnone) {
@@ -7838,7 +7848,7 @@ int emit_find_index_poly_expr(Compiler *c, int id, Buf *b) {
     TyKind pt = plv ? plv->type : TY_POLY;
     char src[64]; snprintf(src, sizeof src, "sp_poly_each_elem(_t%d, _t%d)", trecv, ti);
     emit_indent(g_pre, bi);
-    emit_block_param_from_boxed(c, p0, pt, src, g_pre);
+    emit_block_param_from_boxed(c, p0, pt, src, plv, g_pre);
   }
   emit_iter_step_lead(c, body, bn - 1, g_pre, bi);
   int sv = g_indent; g_indent = bi;
@@ -7992,7 +8002,7 @@ int emit_predicate_expr(Compiler *c, int id, Buf *b) {
            undeclared name and the C build failed (#3967). */
         if (plv) {
           emit_indent(g_pre, bodyIndentP);
-          emit_block_param_from_boxed(c, p0, plv->type, src, g_pre);
+          emit_block_param_from_boxed(c, p0, plv->type, src, NULL, g_pre);
         }
       }
     }
@@ -15212,7 +15222,12 @@ static int emit_arm_args_text_r(Compiler *c, int mi, const char *armself, const 
   }
   int pd_uid = call_defaults_ordered(c, m, &L) ? ++g_tmp : 0, pd_base = g_ren.n;
   CgPre sv_pre = cg_pre_enter(pre, 0);
-  ArmDflt sv_arm = arm_dflt_enter(armself, m);
+  /* a default that reads an instance variable spells it as a field of armself, a cast
+     (`(sp_P *)v.v.p`) or a value object (`*(sp_P *)v.v.p`, `.`) */
+  Buf dself = {0};
+  if (armself) buf_printf(&dself, "(%s)", armself);
+  const char *deref = repr_scope_abi(c, mi).self_deref;
+  ArmDflt sv_arm = arm_dflt_enter_with_deref(dself.p, deref ? deref : "->", m);
   /* the arguments a rest takes are boxed in rooted temps, which
      emit_ctor_arm_param packs into the rest's Array */
   int *atmp = sp_xcalloc(argc > 0 ? argc : 1, sizeof *atmp);
@@ -15246,6 +15261,7 @@ static int emit_arm_args_text_r(Compiler *c, int mi, const char *armself, const 
   g_ren.n = pd_base;
   cg_pre_leave(sv_pre);
   arm_dflt_leave(sv_arm);
+  free(dself.p);
   free(atmp);
   arg_layout_free(&L);
   if (builds) *builds = built || (pre->p && pre->p[0]);

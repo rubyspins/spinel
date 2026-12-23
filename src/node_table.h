@@ -183,6 +183,10 @@ typedef struct {
      appends of non-constant/non-class nodes (e.g. desugar splits) leave it
      unchanged. */
   unsigned const_ver;
+  /* Bumped whenever a SymbolNode or StringNode is created, cloned, retyped
+     to/from, reset, string-edited, swapped, or truncated, or on an unnoted
+     version bump. Pure appends/edits of other node kinds leave it unchanged. */
+  unsigned lit_str_ver;
   /* Bumped whenever parent/child edges, node kinds, or node slots below
      cref_mark change (truncation, reparenting, array splice, reset, swap,
      or retype). Pure appends of new nodes >= cref_mark leave it unchanged. */
@@ -291,11 +295,12 @@ typedef struct {
   /* the name written for each slot a pass named (nt_slot_name, nt_set_local_name) */
   struct NtSlots *slots;
   /* arena-backed interned symbol table (node_table.c), owned by and freed
-     with the table. sym_cstr[sid] / sym_len[sid] / sym_traits[sid] are mirrored
-     directly here for O(1) inline lookup from SpSymId (0 = none, 1..sym_count). */
+     with the table. sym_cstr[sid] / sym_len[sid] / sym_hash[sid] / sym_traits[sid]
+     are mirrored directly here for O(1) inline lookup from SpSymId (0 = none, 1..sym_count). */
   struct NtSymTable *syms;
   const char *const *sym_cstr;
   const size_t *sym_len;
+  const unsigned *sym_hash;
   const BnTraits *sym_traits;
   int sym_count;
   /* transient per-file Prism constant-id -> SpSymId cache during parse */
@@ -711,6 +716,9 @@ static inline const char *nt_name_hold(NodeTable *nt, const char *s) {
 }
 static inline size_t nt_sym_len(const NodeTable *nt, SpSymId sym) {
   return (sym && sym <= (SpSymId)nt->sym_count) ? nt->sym_len[sym] : 0;
+}
+static inline unsigned nt_sym_hash(const NodeTable *nt, SpSymId sym) {
+  return (sym && sym <= (SpSymId)nt->sym_count) ? nt->sym_hash[sym] : 0u;
 }
 static inline SpSymId nt_name_sym(const NodeTable *nt, int id) {
   NT_WORK();

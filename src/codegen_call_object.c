@@ -404,7 +404,14 @@ int emit_call_identity_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
       /* (a Comparable class with no `<=>` of its own asks Object's, its
          default or one the program writes on Object, at run time as well) */
       int obj_cmp_b = mi_b < 0 && !between_undef && !between_sub && class_is_comparable(c, cid_b);
-      if ((mi_b >= 0 && (user_cmp_needs_check(c, id, recv, cid_b) || c->classes[cid_b].ary_str)) || obj_cmp_b) {
+      /* (a `<=>` that takes more than the other operand, `def <=>(o, k = 0)`, is
+         called by the checked comparison's hook, which fills what it omits; the
+         direct call below passes the operand alone) */
+      /* (and so is a bound a boxed slot holds, `Box.new(o).v`, which the direct call's typed operand cannot take) */
+      int boxed_bound = repr_of(c, argv[0]).kind == RK_BOXED || repr_of(c, argv[0]).untyped ||
+                        repr_of(c, argv[1]).kind == RK_BOXED || repr_of(c, argv[1]).untyped;
+      if ((mi_b >= 0 && (user_cmp_needs_check(c, id, recv, cid_b) || c->classes[cid_b].ary_str ||
+                         c->scopes[mi_b].nparams != 1 || boxed_bound)) || obj_cmp_b) {
         /* nil-capable `<=>`: checked comparisons (incomparable raises) */
         int ts = hoist_boxed_rooted(c, recv);
         int tlo = hoist_boxed_rooted(c, argv[0]), thi = hoist_boxed_rooted(c, argv[1]);
@@ -895,10 +902,13 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       /* The block's ivars are the receiver's, and this one has none spinel
          lays out: they read nil, as on a fresh object (emit_ie_poly's
          non-object arm), where the caller's own were read and written. A
-         write has nowhere to go, and is refused. */
-      { int w = ie_body_ivar_write(nt, nbody);
+         write has nowhere to go, and is refused. A class method's own self
+         keeps its ivars: they are the ones the method reads. */
+      int own_self = nrt == TY_CLASS && nt_kind(nt, recv) == NK_SelfNode &&
+                     !g_cg.self.ie_nil_ivars && g_cg.self.ie_class_id < 0;
+      { int w = own_self ? -1 : ie_body_ivar_write(nt, nbody);
         /* an omitted optional parameter's default runs under the receiver too */
-        if (w < 0) w = ie_body_ivar_write(nt, nt_ref(nt, nblk, "parameters"));
+        if (w < 0 && !own_self) w = ie_body_ivar_write(nt, nt_ref(nt, nblk, "parameters"));
         if (w >= 0)
           unsupported_feature(c, w, "an instance variable written in a block that instance_exec or instance_eval runs "
                                     "on a value with no instance variable layout (nil, a builtin value, Object.new): "
@@ -937,7 +947,7 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
       CgSelfState ie_outer = g_cg.self;   /* (the self a lazy chain built outside the block reads: ie_self_outside) */
       int sv_nil_ie = g_cg.self.ie_nil_ivars; g_cg.self.ie_nil_ivars = 0;
       if (nexec) emit_args_off_self(c, niav, niac, g_pre);
-      g_cg.self.ie_nil_ivars = id + 1;
+      g_cg.self.ie_nil_ivars = own_self ? 0 : id + 1;
       BiRen nbi = { .cs_nren = g_ren.n, .ie_exec = nexec };
       nbi.bi_nren = nblk_fwd && g_cg.yield.block_nren < nbi.cs_nren ? g_cg.yield.block_nren : nbi.cs_nren;
       nbi.cnt = nbi.cs_nren - nbi.bi_nren;

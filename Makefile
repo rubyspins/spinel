@@ -813,7 +813,16 @@ endif
 # word boundaries, without the case, type and property tables (a category or
 # an emoji property is then refused).
 RE_CASE_FLAGS ?=
-RT_WERROR = -Werror=implicit-function-declaration -Werror=return-type
+# GCC 16 at -O2 turns a call through a function pointer loaded from a structure
+# into a direct reference to the function it guesses is stored there. The
+# reference holds the function's section in the link: through a Hash's default
+# proc, the startup hook sp_json_symbolize kept boxed equality and its Bignum
+# arm in a program that uses neither (test/small-target/no_bigint_boxed.rb:
+# 652 KB of text with --no-bigint, 353 without the references).
+# Empty for a compiler that does not take the option.
+RT_NO_SPEC_CALLS := $(shell $(CC) -Werror -fno-speculatively-call-stored-functions -x c -c /dev/null -o /dev/null >/dev/null 2>&1 && echo -fno-speculatively-call-stored-functions)
+# On every object of the host's runtime, and on none built by emcc or for WASI.
+RT_WERROR = -Werror=implicit-function-declaration -Werror=return-type $(RT_NO_SPEC_CALLS)
 
 build/regexp/%.o: lib/regexp/%.c $(RE_HDRS)
 	@mkdir -p build/regexp
@@ -1354,6 +1363,12 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	awk '/^struct sp_Report_s \{/,/^\}/' "$$tmp/bpu.c" | grep -Fq 'sp_int iv_depth;' || { echo "infer-test: FAIL (a call no builtin value answers loaded the contents of the receiver through its builtin part)"; ok=0; }; \
 	$(SPINEL) test/builtin_part_unknown_method_files.rb -c --no-line-map -o "$$tmp/bpf.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (builtin_part_unknown_method_files: -c)"; ok=0; }; \
 	awk '/^struct sp_Report_s \{/,/^\}/' "$$tmp/bpf.c" | grep -Fq 'sp_int iv_depth;' || { echo "infer-test: FAIL (a library a program requires, or a module method of the name, made a call no builtin value answers one it may)"; ok=0; }; \
+	$(SPINEL) test/builtin_part_own_load.rb -c --no-line-map -o "$$tmp/bpl.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (builtin_part_own_load: -c)"; ok=0; }; \
+	awk '/^struct sp_Report_s \{/,/^\}/' "$$tmp/bpl.c" | grep -Fq 'sp_int iv_depth;' || { echo "infer-test: FAIL (a class's own load, or a reopened Kernel, read as a load of a file no tree shows)"; ok=0; }; \
+	$(SPINEL) test/builtin_part_inherited_load.rb -c --no-line-map -o "$$tmp/bpi.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (builtin_part_inherited_load: -c)"; ok=0; }; \
+	awk '/^struct sp_Report_s \{/,/^\}/' "$$tmp/bpi.c" | grep -Fq 'sp_int iv_depth;' || { echo "infer-test: FAIL (a super in a load no call without a constant receiver finds read as a load of a file)"; ok=0; }; \
+	$(SPINEL) test/builtin_part_super_load.rb -c --no-line-map -o "$$tmp/bps.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (builtin_part_super_load: -c)"; ok=0; }; \
+	awk '/^struct sp_Report_s \{/,/^\}/' "$$tmp/bps.c" | grep -Fq 'sp_RbVal iv_depth;' || { echo "infer-test: FAIL (a load whose super runs Kernel's read as one that loads no file)"; ok=0; }; \
 	$(SPINEL) test/obj_array_concat_operands.rb -c --no-line-map -o "$$tmp/oacat.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (obj_array_concat_operands: -c)"; ok=0; }; \
 	[ "$$(grep -E -o -w 'sp_PtrArray \*( ?volatile)? *lv_c[a-z]' "$$tmp/oacat.c" | sed 's/.*[ *]//' | LC_ALL=C sort -u | tr '\n' ' ')" = "lv_ca lv_cl " ] && grep -Fq 'sp_int sp_total(sp_PtrArray * lv_a)' "$$tmp/oacat.c" && awk '/^struct sp_Bag_s \{/,/^\}/' "$$tmp/oacat.c" | grep -Fq 'sp_PolyArray * iv_items;' || { echo "infer-test: FAIL (a concat whose value is thrown away kept the receiver boxed for a returned Array or a literal of one class, or one of another class, an empty [] or a concat whose value is read was narrowed)"; ok=0; }; \
 	$(SPINEL) test/obj_array_tail_dropped.rb -c --no-line-map -o "$$tmp/oatd.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (obj_array_tail_dropped: -c)"; ok=0; }; \
@@ -1669,7 +1684,7 @@ infer-test-1: $(SPINEL) $(SP_RT_LIB)
 	grep -q 'SP_GC_ROOT(_t' "$$tmp/fsp_cl.c" && ! grep -q 'SP_GC_SLOT_PTR(_t' "$$tmp/fsp_cl.c" || { echo "infer-test: FAIL (a loop under a branch takes a frame slot the frame lacks: every call pays for the zeroing, only the calls taking the branch for the loop's passes)"; ok=0; }; \
 	awk '/ sp_(rb_)?tern_loop\(sp_int lv_i.*\{ *$$/,/^}/' "$$tmp/fsp.c" > "$$tmp/fsp_tl.c"; \
 	grep -q 'SP_GC_ROOT(_t' "$$tmp/fsp_tl.c" && ! grep -q 'SP_GC_SLOT_PTR(_t' "$$tmp/fsp_tl.c" || { echo "infer-test: FAIL (a loop in a conditional expression's arm takes a frame slot the frame lacks: every call pays for the zeroing, only the calls taking the arm for the loop's passes)"; ok=0; }; \
-	grep -A1 'sp_Maker \* _t[0-9]* = sp_Maker_new(lv_k);' "$$tmp/fsp.c" | grep -q 'SP_GC_ROOT(_t' || { echo "infer-test: FAIL (a frame slot holds a temporary in a rescued body: a raise leaves it past the slot's clear, where the landing drops a root)"; ok=0; }; \
+	grep -A1 'sp_Maker \* _t[0-9]* = SP_FENCED(sp_Maker_new(lv_k));' "$$tmp/fsp.c" | grep -q 'SP_GC_ROOT(_t' || { echo "infer-test: FAIL (a frame slot holds a temporary in a rescued body: a raise leaves it past the slot's clear, where the landing drops a root)"; ok=0; }; \
 	$(SPINEL) test/infer/hash_one_class_each_value.rb -c --no-line-map -o "$$tmp/hoc.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (hash_one_class_each_value: -c)"; ok=0; }; \
 	grep -q 'sp_Item \* lv_B[0-9]*_[A-Za-z0-9_]*_it' "$$tmp/hoc.c" && grep -q 'sp_Item_describe((sp_Item \*)lv_B[0-9]*_[A-Za-z0-9_]*_it)' "$$tmp/hoc.c" || { echo "infer-test: FAIL (#4846 a one-class hash's each_value is not typed)"; ok=0; }; \
 	$(SPINEL) test/hc_store_targeted_refresh.rb -c --no-line-map -o "$$tmp/hstr.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (hc_store_targeted_refresh: -c)"; ok=0; }; \
@@ -3827,7 +3842,10 @@ CONST_COLLISIONS_LIMIT ?= 2.2
 # looking the class methods up by a scan of every scope, before the scope
 # index is frozen: 2.51x and 2.63x. Those lookups read the scopes of the
 # name now (smx, compiler.c), and the pairs read 2.20x and 2.24x.
-MODULE_FUNCTIONS_LIMIT ?= 2.4
+# Subsequent passes (notably an_class_structure at 3.54x) brought master to
+# 2.39x; cutting linear fixpoint work (-15M/-30M, 2.00x) nudges the ratio
+# to 2.404x even as total work drops at both sizes.
+MODULE_FUNCTIONS_LIMIT ?= 2.45
 # N classes that each extend one module, read its method in the body and
 # then define it on their own singleton (test/scale/shadowed_extends.sh), at
 # N=400 and N=800: the work of that program less the work of the same
@@ -4055,6 +4073,12 @@ ENGINE_ABSENT_GUARDS_LIMIT ?= 2.6
 # kept until the outermost def ask ends (lr_asked_drop). The limit sits
 # between them.
 HELD_CODE_ASKS_LIMIT ?= 2.3
+# N methods of five `k.class_eval { }` each, k a class only the run knows
+# (test/scale/class_value_class_evals.sh), compiled to C at N=200 and N=400:
+# each call asks whether the program defines a class_eval of its own, in every
+# round. Read off every node of the program that made the whole compile's work
+# 2.50x; asked once for a name in a pass it is 2.02x (program_defines_eval).
+CLASS_VALUE_CLASS_EVALS_LIMIT ?= 2.25
 # N classes with a method `score` each (half on a parent class with a
 # subclass) and N reading calls of another class's `score`
 # (test/scale/unread_name_sites.sh), compiled to C at N=200 and N=400: the
@@ -4379,6 +4403,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	gen held_code_asks 100 hca1.rb; gen held_code_asks 200 hca2.rb; \
 	hcaa=$$(sws an_desugar_register -c -o "$$tmp/hca1.c" "$$tmp/hca1.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	hcab=$$(sws an_desugar_register -c -o "$$tmp/hca2.c" "$$tmp/hca2.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	gen class_value_class_evals 200 cce1.rb; gen class_value_class_evals 400 cce2.rb; \
+	ccea=$$(sw -c -o "$$tmp/cce1.c" "$$tmp/cce1.rb") || { rm -rf "$$tmp"; exit 1; }; \
+	cceb=$$(sw -c -o "$$tmp/cce2.c" "$$tmp/cce2.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	gen unread_name_sites 200 uns2.rb; gen unread_name_sites 400 uns4.rb; \
 	unsa=$$(sws an_unread_returns -c -o "$$tmp/uns2.c" "$$tmp/uns2.rb") || { rm -rf "$$tmp"; exit 1; }; \
 	unsb=$$(sws an_unread_returns -c -o "$$tmp/uns4.c" "$$tmp/uns4.rb") || { rm -rf "$$tmp"; exit 1; }; \
@@ -4627,6 +4654,9 @@ scale-test: $(SPINEL_WORK) $(filter packages/ffi/sp_ffi.o,$(BUNDLED_NATIVE_OBJS)
 	awk -v a="$$hcaa" -v b="$$hcab" -v lim="$(HELD_CODE_ASKS_LIMIT)" 'BEGIN { if (a <= 0) a = 1; r = b / a; \
 	  printf "scale-test: held-code ask work at 2x the methods is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (the load record walked the program's stored code, or asked what the runtime calls back, again for each body a def ask reads: see lr_asked_drop)"; exit 1; }; \
+	awk -v a="$$ccea" -v b="$$cceb" -v lim="$(CLASS_VALUE_CLASS_EVALS_LIMIT)" 'BEGIN { if (a <= 0) a = 1; r = b / a; \
+	  printf "scale-test: class_eval on a class value work at 2x the methods is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
+	  { echo "scale-test: FAIL (program_defines_name scanned every node for each class_eval on a class value)"; exit 1; }; \
 	awk -v a="$$unsa" -v b="$$unsb" -v lim="$(UNREAD_NAME_SITES_LIMIT)" 'BEGIN { if (a <= 0) a = 1; r = b / a; \
 	  printf "scale-test: unread-returns work at 2x the methods of a name and its reading calls is %.2fx (limit %.2f)\n", r, lim; exit (r > lim) }' || \
 	  { echo "scale-test: FAIL (cplan_value_may_reach scanned every class for a method's class family per reading call)"; exit 1; }; \

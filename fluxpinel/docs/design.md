@@ -1663,6 +1663,28 @@ spinel refuses. spinel compiles the rest of the program. With no
     of each.
   - The rule leaves a `define_method` with no block of its own, such as
     one with `&blk`. Such a body can be a block of the compiled part.
+- **The rule of `singleton_class`.** spinel refuses a singleton class
+  as an object. Its `docs/limitations.md` has the limit in the
+  fundamental ones.
+  - The rule is `select/rules/singleton_class.rb`. It takes a
+    `singleton_class` with no receiver or with `self`.
+  - The rule gives the whole call on the singleton class to the
+    interpreter with `eval_with.rb`, for example
+    `singleton_class.class_eval do ... end`. The limits of
+    `eval_with.rb` apply.
+  - A method that the interpreter defines there is one of the
+    interpreter alone. The code that the interpreter runs finds it, and
+    the compiled part does not.
+  - The rule leaves a `singleton_class` that is a value, such as
+    `s = singleton_class` or an argument. The compiled part does not
+    call the methods of a value of the interpreter.
+  - Open problem: spinel compiles
+    `singleton_class.define_method(name) { ... }` with a name of the
+    run, when no code of the program names a method that the call can
+    define. spinel refuses nothing there, so the rule does not start,
+    and the compiled part defines a method that the interpreter does
+    not see. A file that the program loads then gets `NoMethodError`
+    for it.
 - **The rule of `autoload`.** spinel compiles an `autoload` whose path
   the program makes when it runs. The binary of spinel then fails at a
   read of the constant: native code runs no Ruby file. spinel refuses
@@ -2236,6 +2258,12 @@ by name. `make host` passes `KERNEL_EXT_CLASS`, which is `all` by default.
   takes the keywords as one Hash. The kernel binds them, and raises
   `ArgumentError` for a missing or an unknown keyword. The Makefile sets
   `FX_EXT_KW` when spinel has that function.
+- **A `Struct` and a `Data`.** Their own methods (`to_h`, `[]`, `==`,
+  `members`, `with`, ...) have no row. `sp_ext_record_of` gives the
+  members of such a class, and the walker answers the methods from them,
+  as it does for a record of a script (`src/struct.c`). `with` of a `Data`
+  whose `initialize` the program defines raises `NotImplementedError`. The
+  Makefile sets `FX_EXT_RECORD` when spinel has that function.
 - **`new`.** `new` of a class of the kernel is a singleton method of the
   table, so a script makes an object of the kernel. `Method#arity` of it
   is -1, as `Class#new` has in CRuby. A class with no row of `new`
