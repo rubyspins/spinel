@@ -7594,12 +7594,13 @@ sp_RbVal sp_aseq_step(sp_Enumerator *e) { return sp_aseq_of(e, "step")->step; }
 sp_bool sp_aseq_exclude_end(sp_Enumerator *e) { return sp_aseq_of(e, "exclude_end?")->excl; }
 
 /* CRuby's arith_seq_first without a count: the begin as written, or nil
-   where an inclusive end lies behind it */
+   where the end, inclusive or exclusive, lies behind it */
 sp_RbVal sp_aseq_first(sp_Enumerator *e) {
   sp_ArithSeq *q = sp_aseq_of(e, "first");
-  if (!q->excl && q->end.tag != SP_TAG_NIL && q->beg.tag != SP_TAG_NIL) {
-    int at = sp_aseq_cmp(q->beg, q->end);
-    if (sp_aseq_cmp(q->step, sp_box_int(0)) < 0 ? at < 0 : at > 0) return sp_box_nil();
+  SP_GC_ROOT(q);
+  if (q->end.tag != SP_TAG_NIL && q->beg.tag != SP_TAG_NIL) {
+    int at = sp_aseq_r_less(q->beg, q->end);
+    if (at == (sp_aseq_cmp(q->step, sp_box_int(0)) < 0 ? -1 : 1)) return sp_box_nil();
   }
   return q->beg;
 }
@@ -13595,10 +13596,10 @@ typedef struct {
   sp_copy_write_fn write_sio;
 } sp_CopyRange;
 
-static sp_File *sp_copy_endpoint(sp_RbVal v, int sio, int input) {
+static sp_File *sp_copy_endpoint(sp_RbVal v, const sp_CopyRange *c, int input) {
   if (sp_rbval_is_string(v)) return sp_File_open(sp_poly_unbox_s(v), input ? "rb" : "wb");
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_IO) return (sp_File *)v.v.p;
-  if (sio >= 0 && v.tag == SP_TAG_OBJ && v.cls_id == sio) return NULL;
+  if (c->read_sio && v.tag == SP_TAG_OBJ && v.cls_id == c->sio) return NULL;
   sp_raise_nomethod(sp_nomethod_msg(input ? "read" : "write", v));
   return NULL;
 }
@@ -13612,9 +13613,9 @@ static void sp_copy_range_end(void *ctx) {
 static void sp_copy_range_run(void *ctx) {
   sp_CopyRange *c = ctx;
   /* the source is checked first: opening a path destination empties it */
-  c->in = sp_copy_endpoint(c->src, c->sio, 1);
+  c->in = sp_copy_endpoint(c->src, c, 1);
   if (c->in) sp_io_check_readable(c->in);
-  c->out = sp_copy_endpoint(c->dst, c->sio, 0);
+  c->out = sp_copy_endpoint(c->dst, c, 0);
   if (c->out) sp_io_check_writable(c->out);
   if (c->in && c->offset < 0) {
     c->held = sp_io_copy_seek(c->in, SP_SEEK_BEFORE_READ, 0);
@@ -22545,6 +22546,17 @@ const char *sp_warning_cat_name(sp_RbVal v) {
 }
 void sp_warning_str_cat(void) {
   sp_raise_cls("TypeError", SPL("wrong argument type String (expected Symbol)"));
+}
+/* See spinel_rt.h. */
+int sp_errno_const_class(const char *n, sp_Class *out) {
+  for (int i = 0; n && sp_errno_const_name(i); i++) {
+    if (strcmp(sp_errno_const_name(i), n)) continue;
+    char q[96];
+    snprintf(q, sizeof q, "Errno::%s", n);
+    *out = (sp_Class){-1, sp_errno_class_name((int)sp_errno_num(q))};
+    return 1;
+  }
+  return 0;
 }
 sp_PolyArray *sp_errno_constants(void) {
   sp_PolyArray *r = sp_PolyArray_new(); SP_GC_ROOT(r);

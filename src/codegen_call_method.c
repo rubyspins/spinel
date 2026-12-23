@@ -3232,37 +3232,27 @@ int emit_call_callable_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
        answered `m.call(3)`), so invoke it once per value, materializing the
        full (fixed + splatted) argument list for a runtime count. */
     if (adapter_push && (any_splat_arg || argc != 1)) {
-      if (any_splat_arg) {
-        int tflat = emit_bm_flat_args(c, argv, argc, b);
-        int ti = ++g_tmp;
-        buf_printf(b, "for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) { sp_RbVal _e = _t%d->data[_t%d]; ",
-                   ti, ti, tflat, ti, tflat, ti);
-        if (poly_abi)
-          buf_printf(b, "((sp_RbVal (*)(void *, sp_RbVal))(uintptr_t)_t%d->fn)((void *)_t%d->self, _e); ", tr, tr);
-        else {
-          char _ak = adapter_arg_kind(adapter_ty, 1, 0, 0);
-          buf_printf(b, "((sp_int (*)(void *, sp_int))(uintptr_t)_t%d->fn)((void *)_t%d->self, ", tr, tr);
-          emit_adapter_arg_boxed("_e", _ak, b);
-          buf_puts(b, "); ");
-        }
-        buf_puts(b, "} ");
-      }
+      /* Every value is evaluated first, into one rooted array, as CRuby
+         evaluates the arguments before push looks at its receiver: a frozen
+         Array refuses only then, with no value too (the adapter, which
+         checks, is called once per value) */
+      int tflat = emit_bm_flat_args(c, argv, argc, b);
+      const char *fk = array_kind(adapter_ty);
+      if (fk)
+        buf_printf(b, "{ sp_%sArray *_f = (sp_%sArray *)_t%d->self; if (_f && _f->frozen) sp_raise_frozen_array_at(_f, %s); } ",
+                   fk, fk, tr, adapter_ty == TY_STR_ARRAY ? "SP_BUILTIN_STR_ARRAY" : "SP_BUILTIN_INT_ARRAY");
+      int ti = ++g_tmp;
+      buf_printf(b, "for (sp_int _t%d = 0; _t%d < _t%d->len; _t%d++) { sp_RbVal _e = _t%d->data[_t%d]; ",
+                 ti, ti, tflat, ti, tflat, ti);
+      if (poly_abi)
+        buf_printf(b, "((sp_RbVal (*)(void *, sp_RbVal))(uintptr_t)_t%d->fn)((void *)_t%d->self, _e); ", tr, tr);
       else {
-        for (int k = 0; k < argc; k++) {
-          int tv = ++g_tmp;
-          if (poly_abi) { buf_printf(b, "sp_RbVal _t%d = ", tv); emit_boxed(c, argv[k], b); }
-          else {
-            char _ak = adapter_arg_kind(adapter_ty, 1, 0, k);
-            buf_printf(b, "sp_int _t%d = ", tv);
-            emit_adapter_arg_static(c, argv[k], _ak, b);
-          }
-          buf_puts(b, "; ");
-          if (poly_abi)
-            buf_printf(b, "((sp_RbVal (*)(void *, sp_RbVal))(uintptr_t)_t%d->fn)((void *)_t%d->self, _t%d); ", tr, tr, tv);
-          else
-            buf_printf(b, "((sp_int (*)(void *, sp_int))(uintptr_t)_t%d->fn)((void *)_t%d->self, _t%d); ", tr, tr, tv);
-        }
+        char _ak = adapter_arg_kind(adapter_ty, 1, 0, 0);
+        buf_printf(b, "((sp_int (*)(void *, sp_int))(uintptr_t)_t%d->fn)((void *)_t%d->self, ", tr, tr);
+        emit_adapter_arg_boxed("_e", _ak, b);
+        buf_puts(b, "); ");
       }
+      buf_puts(b, "} ");
       /* push answers the receiver array itself. An adapter call has no
          target scope, so the analyzer types `.call` poly and the caller may
          dispatch on the result; box it here like the generic Method-call
@@ -4074,6 +4064,7 @@ static void emit_adapter_thunk(const char *bk, int ki, int oi) {
   const char *hs = typed_elem_store_sfx(array_kind_ty(bk));
   const char *unbox = ki == 0 ? "sp_poly_elem_i" : hs[0] ? "sp_poly_elem_e" : "sp_poly_elem_s";
   const char *boxarr = ki == 0 ? "sp_box_int_array" : "sp_box_str_array";
+  if (ki == 2) unbox = "", boxarr = "sp_box_poly_array";
   if (!g_cgp.needs_proc_poly_argslot) {
     g_cgp.needs_proc_poly_argslot = 1;
     buf_puts(&g_pbuf.proc_protos, "extern SP_TLS sp_RbVal _sp_proc_poly_args[SP_PROC_ARG_SLOTS];\n");
@@ -4085,6 +4076,11 @@ static void emit_adapter_thunk(const char *bk, int ki, int oi) {
                "  _sp_proc_kwpos = 0; _sp_proc_blk = NULL;\n");
   buf_printf(pb, "  sp_%sArray *_a = (sp_%sArray *)_m->self;\n", bk, bk);
   buf_puts(pb, "  sp_RbVal _r = sp_box_nil();\n");
+  /* (push with no value still refuses a frozen Array, as CRuby's does: the
+     store, which checks, is not reached then) */
+  if (oi == 2)
+    buf_printf(pb, "  if (_a && _a->frozen) sp_raise_frozen_array_at(_a, %s);\n",
+               ki == 2 ? "SP_BUILTIN_POLY_ARRAY" : ki == 0 ? "SP_BUILTIN_INT_ARRAY" : "SP_BUILTIN_STR_ARRAY");
   if (oi == 0) {
     buf_printf(pb, "  if (argc == 1) _r = sp_poly_index_poly(%s(_a), sp_proc_arg(0));\n", boxarr);
     buf_printf(pb, "  else if (argc == 2) _r = sp_poly_slice(%s(_a), sp_poly_arg_int_chk(sp_proc_arg(0)),"
@@ -4104,6 +4100,10 @@ static void emit_adapter_thunk(const char *bk, int ki, int oi) {
                    " sp_poly_arg_int_chk(sp_proc_arg(1)), _r);\n  }\n", boxarr);
     buf_puts(pb, "  else sp_raise_arity(argc, 2, 3, NULL);\n");
     free(en.p);
+  }
+  else if (ki == 2) {
+    buf_puts(pb, "  for (sp_int _i = 0; _i < argc; _i++) sp_PolyArray_push(_a, sp_proc_arg(_i));\n");
+    buf_puts(pb, "  _r = sp_box_nullable_obj(_a, SP_BUILTIN_POLY_ARRAY);\n");
   }
   else {
     Buf en = {0}; emit_elem_entry(&en, 0, array_kind_ty(bk), bk, ki == 0 ? "push_o" : "push", "");
@@ -4690,6 +4690,10 @@ static int emit_method_obj_target(Compiler *c, int id, Buf *b, const NodeTable *
     Repr br = repr_of(c, recv);
     const char *bk = ty_is_array(br.as_ty) ? array_kind(br.as_ty) : NULL;
     const char *bop = mi < 0 && bk && (br.elem == TY_INT || br.elem == TY_STRING) ? typed_array_adapter_op(sym) : NULL;
+    /* (under --int-overflow=promote an Integer Array the analysis typed may
+       be boxed by the end: the wrapper maker left its push to the adapter,
+       which takes the boxed Array as it is) */
+    if (!bop && mi < 0 && g_promote_mode && br.as_ty == TY_POLY_ARRAY && sp_streq(sym, "push")) { bop = "push"; bk = "Poly"; }
     /* (an adapter stands for Array's op, which CRuby writes in C) */
     int in_c = 1;
     if (bop) builtin_method_params("Array", sym, &in_c);
@@ -4796,8 +4800,8 @@ static int emit_method_obj_target(Compiler *c, int id, Buf *b, const NodeTable *
           mi_pfixed = bop_argc;
         }
         /* memoized per (kind, op): emit the adapter once */
-        static char bam_done[2][3];
-        int ki = br.elem == TY_INT ? 0 : 1;
+        static char bam_done[3][3];
+        int ki = sp_streq(bk, "Poly") ? 2 : br.elem == TY_INT ? 0 : 1;
         int oi = bop[0] == 'g' ? 0 : bop[0] == 's' ? 1 : 2;
         /* The non-promote adapter's Ruby return comes from the shared helper
            (which also drives the analyzer's inferred type): an IntArray
@@ -4822,11 +4826,19 @@ static int emit_method_obj_target(Compiler *c, int id, Buf *b, const NodeTable *
         for (int _q = 0; _q < bop_argc; _q++) abi_sig_token(TY_INT, bop_sig + 8 * _q);
         if (ki == 1 && oi == 1) abi_sig_token(TY_STRING, bop_sig + 8);
         else if (ki == 1 && oi == 2) abi_sig_token(TY_STRING, bop_sig);
+        else if (ki == 2) abi_sig_token(TY_POLY, bop_sig);
         bop_sig[8 * bop_argc] = 0;
         if (!bam_done[ki][oi]) {
           bam_done[ki][oi] = 1;
           const char *uncast = (ki == 0) ? "" : "(const char *)(uintptr_t)";
-          if (g_promote_mode) {
+          if (ki == 2) {
+            /* a boxed Array's push (promote only): the value goes in as it is */
+            buf_printf(&g_pbuf.proc_protos, "static sp_RbVal _bam_PolyArray_push(void *a, sp_RbVal v);\n");
+            buf_puts(&g_pbuf.procs, "static sp_RbVal _bam_PolyArray_push(void *a, sp_RbVal v) {\n"
+                                    "  sp_PolyArray_push((sp_PolyArray *)a, v);\n"
+                                    "  return sp_box_nullable_obj(a, SP_BUILTIN_POLY_ARRAY);\n}\n");
+          }
+          else if (g_promote_mode) {
             /* promote: bound methods are invoked through the poly ABI, so the
                adapter takes/returns sp_RbVal (boxing the int/string element). */
             /* an Integer element read that misses is nil: the oget's oint, boxed */
@@ -4902,7 +4914,7 @@ static int emit_method_obj_target(Compiler *c, int id, Buf *b, const NodeTable *
            cannot take being its ArgumentError, where it declined with
            NoMethodError. The element store keeps the adapter's refusal of
            a value the typed array cannot hold. */
-        static char bmt_done[2][3];
+        static char bmt_done[3][3];
         if (!bmt_done[ki][oi]) {
           bmt_done[ki][oi] = 1;
           emit_adapter_thunk(bk, ki, oi);
