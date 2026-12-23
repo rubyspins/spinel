@@ -24,6 +24,13 @@ $(RUBYSPEC_DIR)/.pinned:
 # Module.new/def_method patterns the extractor can't project -- 53 of 54
 # extract as HARNESS-SKEW, leaving nothing to defend.)
 RUBYSPEC_SUITES := language core/array core/string core/hash core/integer core/range core/symbol core/float core/matchdata core/set core/math core/rational core/nil core/true core/false core/time core/proc core/regexp core/exception core/struct core/complex core/random
+# The standard library suites, for the packages Spinel bundles: measured and
+# gated by targets of their own, outside `make gate`. RUBYSPEC_LIBRARY_SUITES
+# names fewer: make rubyspec-library-gate RUBYSPEC_LIBRARY_SUITES=library/uri
+RUBYSPEC_LIBRARY_SUITES := library/digest library/net-http library/openssl library/securerandom library/uri
+.PHONY: rubyspec-library rubyspec-library-gate
+rubyspec-library rubyspec-library-gate:
+	+@$(MAKE) --no-print-directory $(subst -library,,$@) RUBYSPEC_SUITES="$(RUBYSPEC_LIBRARY_SUITES)"
 
 # The driver's default PCH is for -O2, and --debug's -O0 includes -g.
 # Precompile once for the level run.sh will pass, after .written has
