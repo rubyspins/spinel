@@ -921,6 +921,9 @@ int strh_op(const char *n, int argc, int block);
 /* the receiver kind a block-taking iterator name belongs to */
 enum { BITER_NONE, BITER_ARRAY, BITER_INTEGER, BITER_STRING };
 
+/* the k-th encoding name or alias spelled as Encoding's constant, upcased (up) or as written, into out: 1, 0 where
+   that spelling is no constant name, -1 past the last */
+int encoding_const_spelling_at(int k, int up, char *out, size_t n);
 const char *encoding_const_name(const char *nm);  /* Encoding::NM's encoding name, or NULL */
 const char *builtin_operator_delegate(const char *name);
 /* what CRuby answers before it calls the delegate `gone` of operator `name` (BCUT_*) */
@@ -982,7 +985,8 @@ enum {
   LR_STR_CHAIN,        /* each_char's Enumerator handed on to an early answer (desugar_str_chain_call) */
   LR_TO_SET,           /* to_set -> Set.new(recv.to_a) */
   LR_BT_LOCATIONS,     /* desugar_backtrace_locations */
-  LR_GETIFADDRS        /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
+  LR_GETIFADDRS,       /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
+  LR_SOCKET_OPEN       /* desugar_socket_open, for the block form */
 };
 /* the receiver: no condition, none, one, the constant recv_name, or a call
    named recv_name (on the constant recv_const when that is not NULL) */

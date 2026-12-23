@@ -5128,6 +5128,93 @@ static int cg_builtin_name_written(Compiler *c, int n0, const char *wn) {
   return 0;
 }
 
+/* A constant a Class value's lookup does not find, `v::NAME` or
+   `v.const_get(name)`, goes to const_missing, as in CRuby: where the program
+   gives classes a const_missing of their own (`def self.const_missing`), the
+   call on each, `K.const_missing(:NAME)`, is an arm under "cm_arms", which
+   codegen takes where the value is K or a class below it, the nearest first.
+   A value no such class covers raises NameError, which is what the builtin
+   Module#const_missing does; that method is not one a program can call by
+   itself here (`Integer.const_missing(:X)` is NoMethodError). */
+int desugar_value_const_missing(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int ks[16], dp[16], nk = 0;
+  for (int s = 0; s < c->nscopes && nk < 16; s++) {
+    const Scope *sc = &c->scopes[s];
+    if (!sc->is_cmethod || sc->class_id < 0 || sc->class_id >= c->nclasses || !sc->name || !sp_streq(sc->name, "const_missing") ||
+        !class_ruby_name(c, sc->class_id))
+      continue;
+    int dup = 0;
+    for (int j = 0; j < nk; j++) dup |= ks[j] == sc->class_id;
+    if (dup) continue;
+    int d = 0;
+    for (int p = c->classes[sc->class_id].parent; p >= 0 && p < c->nclasses && d < 64; p = c->classes[p].parent) d++;
+    /* (deepest first) */
+    int at = nk++;
+    while (at > 0 && dp[at - 1] < d) { ks[at] = ks[at - 1]; dp[at] = dp[at - 1]; at--; }
+    ks[at] = sc->class_id; dp[at] = d;
+  }
+  if (nk == 0) return 0;
+  int n0 = nt->count, changed = 0;
+  for (int id = 0; id < n0; id++) {
+    NodeKind k = nt_kind(nt, id);
+    const char *nm = NULL;
+    int arg = -1;
+    if (k == NK_ConstantPathNode) {
+      int par = nt_ref(nt, id, "parent");
+      NodeKind pk = par >= 0 ? nt_kind(nt, par) : NK_SelfNode;
+      if (nt_is_const_ref_kind(pk) || pk == NK_SelfNode) continue;
+      nm = nt_str(nt, id, "name");
+    }
+    else if (k == NK_CallNode && sp_streq(nt_str(nt, id, "name"), "const_get")) {
+      int dn = 0, ac = 0;
+      nt_arr(nt, id, "dyn_cget_arms", &dn);
+      const int *av = nt_call_args(nt, id, &ac);
+      /* (a name a local holds, which the arm reads again; one computed by another
+         expression would run twice, and its miss raises NameError, not the hook) */
+      if ((dn <= 0 && !nt_int(nt, id, "dyn_cbt", 0)) || ac != 1 || !av || nt_kind(nt, av[0]) != NK_LocalVariableReadNode) continue;
+      arg = av[0];
+    }
+    if (!nm && arg < 0) continue;
+    { int dn = 0; nt_arr(nt, id, "cm_arms", &dn); if (dn > 0) continue; }
+    int arms[16], na = 0;
+    for (int j = 0; j < nk; j++) {
+      int on = -1;
+      for (const char *sg = class_ruby_name(c, ks[j]); ; ) {
+        const char *e = strstr(sg, "::");
+        char seg[256];
+        snprintf(seg, sizeof seg, "%.*s", (int)(e ? (size_t)(e - sg) : strlen(sg)), sg);
+        int cp = nt_new_node(nt, "ConstantPathNode");
+        nt_node_set_str(nt, cp, "name", seg);
+        nt_node_set_ref(nt, cp, "parent", on);
+        on = cp;
+        if (!e) break;
+        sg = e + 2;
+      }
+      int a0 = -1;
+      if (nm) { a0 = nt_new_node(nt, "SymbolNode"); nt_node_set_str(nt, a0, "value", nm); }
+      else {
+        a0 = nt_new_node(nt, "CallNode");
+        nt_node_set_str(nt, a0, "name", "to_sym");
+        nt_node_set_ref(nt, a0, "receiver", arg);
+        nt_node_set_ref(nt, a0, "arguments", -1);
+        nt_node_set_ref(nt, a0, "block", -1);
+      }
+      int as = nt_new_node(nt, "ArgumentsNode");
+      nt_node_set_arr(nt, as, "arguments", &a0, 1);
+      int call = nt_new_node(nt, "CallNode");
+      nt_node_set_str(nt, call, "name", "const_missing");
+      nt_node_set_ref(nt, call, "receiver", on);
+      nt_node_set_ref(nt, call, "arguments", as);
+      nt_node_set_ref(nt, call, "block", -1);
+      arms[na++] = call;
+    }
+    nt_node_set_arr(nt, id, "cm_arms", arms, na);
+    changed = 1;
+  }
+  return changed;
+}
+
 int desugar_dynamic_const_get_arms(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n0 = nt->count;
@@ -5193,9 +5280,27 @@ int desugar_dynamic_const_get_arms(Compiler *c) {
       if (dn > 0) { if (shareable) cg_share_add(&sh, &key, da, dn); continue; } }
     NodeKind k0 = nt_kind(nt, argv[0]);
     if (nt_is_str_or_sym_kind(k0)) continue;
+    /* A call no constant of the program can answer, only a builtin's own
+       (`v.const_get(name, false)` where v may be Float, a builtin constant
+       or a value), has no arms: codegen asks the table of the builtins'
+       constants (builtin_const_table_fn) and misses as an arm-less call */
+    NodeKind rvk0 = nt_kind(nt, recv);
+    int own_only = argc == 2 && (nt_kind(nt, argv[1]) == NK_FalseNode || nt_kind(nt, argv[1]) == NK_NilNode);
+    int rk1 = const_get_recv_class(c, id, recv);
+    int cbt = (argc == 1 || own_only) && rvk0 != NK_SelfNode && (rk1 < 0 || (rk1 < c->nclasses && c->classes[rk1].is_builtin_const)) &&
+              (!nt_is_const_ref_kind(rvk0) || (rvk0 == NK_ConstantReadNode && builtin_owner_named(nt_str(nt, recv, "name"))));
     /* a const_defined? arm that does not build is dropped, which would answer
        false: only the one-argument form, whose arms all build, is taken */
-    if (sp_streq(nm, "const_defined?") && argc != 1) continue;
+    if (sp_streq(nm, "const_defined?") && argc != 1) {
+      if (cbt && own_only && !nt_int(nt, id, "dyn_cbt", 0)) {
+        free(cand); free(bstart); free(bk); free(atrk); bstart = bk = NULL; atrk = NULL;
+        if (cg_cands_for_recv(c, &cs, const_get_recv_class(c, id, recv), 0, &cand, &bstart, &bk, &atrk) == 0) {
+          nt_node_set_int(nt, id, "dyn_cbt", 1);
+          changed = 1;
+        }
+      }
+      continue;
+    }
     if (nrest > 8) continue;
     CgShared *got = shareable ? cg_share_find(&sh, &key) : NULL;
     if (got) {
@@ -5281,7 +5386,10 @@ int desugar_dynamic_const_get_arms(Compiler *c) {
         if (!dup) cand[ncand++] = (char *)wn;
       }
     }
-    if (ncand == 0) continue;
+    if (ncand == 0) {
+      if (cbt && !nt_int(nt, id, "dyn_cbt", 0)) { nt_node_set_int(nt, id, "dyn_cbt", 1); changed = 1; }
+      continue;
+    }
     int base = nt->count;
     int nextra = bstart ? bstart[nbase] : 0;
     int *arms = sp_xmalloc(sizeof(int) * (size_t)(ncand + nextra));
@@ -7198,10 +7306,9 @@ static int chain_mk_concat(Compiler *c, int a, int b) {
 static int cvb_scan(const NodeTable *nt, int n, int *word) {
   if (n < 0) return 1;
   switch (nt_kind(nt, n)) {
+    /* (a local the literal writes is its own, as it is the block's: `proc { begin; private; ensure; x = f; end }`) */
     case NK_ReturnNode: case NK_NextNode: case NK_BreakNode: case NK_RedoNode: case NK_RetryNode: case NK_YieldNode:
-    case NK_SuperNode: case NK_ForwardingSuperNode: case NK_LocalVariableWriteNode: case NK_LocalVariableOperatorWriteNode:
-    case NK_LocalVariableOrWriteNode: case NK_LocalVariableAndWriteNode: case NK_LocalVariableTargetNode:
-    case NK_MultiWriteNode: case NK_DefNode: case NK_LambdaNode: case NK_BlockNode: case NK_ClassNode: case NK_ModuleNode:
+    case NK_SuperNode: case NK_ForwardingSuperNode: case NK_DefNode: case NK_LambdaNode: case NK_BlockNode: case NK_ClassNode: case NK_ModuleNode:
     case NK_SingletonClassNode:
       return 0;
     case NK_CallNode: {
@@ -7951,6 +8058,13 @@ int desugar_called_class_lambda(Compiler *c) {
     for (int i = 0; i < bn; i++) {
       int st = bb[i];
       if (dk != NK_ProgramNode && i == bn - 1) break;
+      /* (`-> { class Options ... end }.call.tap { }`: a tap whose block takes no parameter reads nothing of the
+         called literal's value, so the literal is rewritten as the statement's would be) */
+      if (nt_kind(nt, st) == NK_CallNode && is_tap_name(nt_str(nt, st, "name")) && nt_ref(nt, st, "arguments") < 0) {
+        int tb = nt_ref(nt, st, "block");
+        if (tb >= 0 && nt_kind(nt, tb) == NK_BlockNode && nt_ref(nt, tb, "parameters") < 0 && nt_ref(nt, st, "receiver") >= 0)
+          st = nt_ref(nt, st, "receiver");
+      }
       if (nt_kind(nt, st) != NK_CallNode || nt_ref(nt, st, "block") >= 0 || nt_ref(nt, st, "arguments") >= 0) continue;
       const char *cn = nt_str(nt, st, "name");
       int r = nt_ref(nt, st, "receiver"), lam = -1, blk = -1;
@@ -16439,7 +16553,14 @@ static int desugar_dynamic_method_inner(Compiler *c) {
     int recv = nt_ref(nt, id, "receiver"), args = nt_ref(nt, id, "arguments"), argc = 0, dn = 0;
     if (args >= 0) nt_arr(nt, args, "arguments", &argc);
     nt_arr(nt, id, "dyn_send_arms", &dn);
-    if (argc != 1 || dn > 0 || method_sym_arg(c, id)) continue;
+    if (argc != 1 || method_sym_arg(c, id)) continue;
+    /* (arms made while the receiver was of one type, which the inference has since widened, lack the methods of the
+       others: made again) */
+    if (dn > 0) {
+      TyKind was = (TyKind)nt_int(nt, id, "dyn_method_recv", TY_POLY), now = was != TY_POLY && recv >= 0 ? infer_type(c, recv) : was;
+      if (now == was || (now != TY_POLY && !(ty_is_object(was) && ty_is_object(now) &&
+                                             is_descendant(c, ty_object_class(was), ty_object_class(now))))) continue;
+    }
     if (recv < 0) {
       /* A receiverless `method(name)` in a method is `self.method(name)`, as
          a receiverless send is (desugar_dynamic_send): hashie's
@@ -16527,6 +16648,7 @@ static int desugar_dynamic_method_inner(Compiler *c) {
       free(own[k]);
     }
     nt_node_set_arr(nt, id, "dyn_send_arms", arms, nown);
+    nt_node_set_int(nt, id, "dyn_method_recv", (int)rt);
     free(arms); free(own);
     comp_stamp_nodes_from(c, base, id);
     changed = 1;
@@ -31601,6 +31723,61 @@ int desugar_feature_hook_removes(Compiler *c) {
   return done;
 }
 
+/* The def a statement `c && (def m ...)` (`c and def m`) or `c || (def m ...)` of a class or module body makes when
+   its condition lets it run, -1 for another statement */
+static int and_or_def(const NodeTable *nt, int s) {
+  NodeKind k = nt_kind(nt, s);
+  if (k != NK_AndNode && k != NK_OrNode) return -1;
+  int r = nt_ref(nt, s, "right");
+  if (r >= 0 && nt_kind(nt, r) == NK_ParenthesesNode) {
+    int pb = nt_ref(nt, r, "body"), pn = 0;
+    const int *ps = pb >= 0 && nt_kind(nt, pb) == NK_StatementsNode ? nt_arr(nt, pb, "body", &pn) : NULL;
+    r = pn == 1 ? ps[0] : -1;
+  }
+  if (r < 0 || nt_kind(nt, r) != NK_DefNode) return -1;
+  int rv = nt_ref(nt, r, "receiver");
+  return rv < 0 || nt_kind(nt, rv) == NK_SelfNode ? r : -1;
+}
+/* `c && (def m ...)` as a statement of a class or module body whose value nothing reads (not the body's last) ->
+   `if c; def m ...; end` (`||`: `unless c`), the branch the conditional defs below choose an arm from, as they do the
+   if's: left as it was, the def was a version the run may make beside the arms of the others, and a module_function
+   over them asked for an arm the module did not have. */
+int desugar_and_or_defs(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int n0 = nt->count, changed = 0;
+  const int *par = NULL;
+  for (int m = 0; m < n0; m++) {
+    if (!nt_is_class_or_mod_kind(nt_kind(nt, m))) continue;
+    int body = class_def_body(nt, m), bn = 0;
+    const int *b = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
+    if (!b) continue;
+    /* (the body's last statement too where the class's own value is dropped: a statement of the program, or one
+       ahead of another) */
+    par = nt_parents(nt);   /* (asked again after an edit: the map follows the tree) */
+    int ps = par[m], pn = 0, last = bn - 1;
+    const int *pb = ps >= 0 && nt_kind(nt, ps) == NK_StatementsNode ? nt_arr(nt, ps, "body", &pn) : NULL;
+    if (pb && (pb[pn - 1] != m || (par[ps] >= 0 && nt_kind(nt, par[ps]) == NK_ProgramNode))) last = bn;
+    for (int i = 0; i < last; i++) {
+      int s = b[i], d = and_or_def(nt, s);
+      if (d < 0) continue;
+      int or = nt_kind(nt, s) == NK_OrNode, pred = nt_ref(nt, s, "left");
+      int ifn = fwd_new_node_like(nt, s, or ? "UnlessNode" : "IfNode");
+      nt_node_set_ref(nt, ifn, "predicate", pred);
+      int st = ast_stmts(nt, &d, 1);
+      nt_copy_loc(nt, st, d);
+      nt_node_set_ref(nt, ifn, "statements", st);
+      int *nb = sp_xmalloc(sizeof(int) * (size_t)bn);
+      memcpy(nb, b, sizeof(int) * (size_t)bn);
+      nb[i] = ifn;
+      nt_node_set_arr(nt, body, "body", nb, bn);
+      free(nb);
+      b = nt_arr(nt, body, "body", &bn);
+      changed = 1;
+    }
+  }
+  if (changed) comp_grow_node_arrays(c);
+  return changed;
+}
 int desugar_conditional_defs(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   struct CondGroups *cg = c->cond_groups;
@@ -38488,6 +38665,7 @@ static struct {
 
 static int nil_split_prog_name(Compiler *c, int id, const char *nm);
 static int nil_split_may_nil(Compiler *c, int n, int depth);
+static int nil_split_onum_name(const char *nm);
 int desugar_builtin_scalar_calls(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int any_names = 0;
@@ -38596,9 +38774,9 @@ int desugar_builtin_scalar_calls(Compiler *c) {
        which loses the safe navigation, so a nil `v` reached the method;
        the call keeps its `&.` and its typed emitter */
     if (nt_safe_nav(nt, id)) continue;
-    /* (a Bignum that may be nil, whose NilClass method the program defines: the nil split comes first, which
-       keeps this call for its non-nil arm, desugar_nilable_object_nil_methods) */
-    if (rt == TY_BIGINT && !nt_int(nt, id, "nil_split_kept", 0) && name && nil_split_prog_name(c, id, name) &&
+    /* (a Bignum, an Integer or a Float that may be nil, whose NilClass method the program defines: the nil split
+       comes first, which keeps this call for its non-nil arm, desugar_nilable_object_nil_methods) */
+    if ((rt == TY_BIGINT || ((rt == TY_INT || rt == TY_FLOAT) && nil_split_onum_name(name))) && !nt_int(nt, id, "nil_split_kept", 0) && name && nil_split_prog_name(c, id, name) &&
         nil_split_may_nil(c, recv, 0)) continue;
     int cargc = 0; nt_call_args(nt, id, &cargc);
     int ok = bx_recv_concrete(bx, rt) && !bx_bigint_direct(nt, bx, rt, name, cargc, copy);
@@ -41903,6 +42081,9 @@ static void sca_list(Compiler *c, int list, int is_class, int is_struct, int n0,
     int op = sp_streq(od, "[]");
     if (!(is_class && sp_streq(od, "new")) && !(is_struct && op)) continue;
     if (oma_named_elsewhere(nt, od, s, n0, 0, NULL)) continue;
+    /* (a name the class answers anyway, `name`, answers the builtin's where
+       the alias is not made: left to the alias's presence flag) */
+    if (core_class_value_answers("Class#", nw) || (is_struct && core_class_value_answers("Struct", nw))) continue;
     { int dup = 0; for (int id = 0; id < n0 && !dup; id++) dup = nt_kind(nt, id) == NK_DefNode && sp_streq(nt_str(nt, id, "name"), nw); if (dup) continue; }
     const char *nwc = nt_name_hold(nt, nw);
     /* (a Struct class's `[]` is its `new`) */
@@ -44715,6 +44896,127 @@ int desugar_inline_struct_blocks(Compiler *c) {
   return changed;
 }
 
+/* ---- the caller's block at a bare super in a record's to_h ----
+ *
+ * Struct#to_h and Data#to_h run the block they are given, and a bare super
+ * hands on its caller's. The conversion a super is lowered to reads the
+ * members alone (BSUP_STRUCT_CONV), so a `super` or `super()` in the to_h of a
+ * record class becomes
+ *
+ *     (block_given? ? super.to_h { |k, v| yield(k, v) } : super)
+ *
+ * whose supers are marked record_conv: the member Hash, whatever block the
+ * method was given. Made only where the program may give a to_h a block, by
+ * its name, by a name the run decides or along `...`. A record with a mixin
+ * keeps its super, which may reach the module's to_h; so does a super in a
+ * block or a nested definition. */
+typedef struct { int ids[16]; int n; } RecordSupers;
+
+static NtWalkAction record_super_visit(const NodeTable *nt, int id, int depth, void *ud) {
+  RecordSupers *rs = ud;
+  NodeKind k = nt_kind(nt, id);
+  if (depth > 0 && (k == NK_DefNode || k == NK_BlockNode || k == NK_LambdaNode || k == NK_ClassNode ||
+                    k == NK_ModuleNode || k == NK_SingletonClassNode)) return NT_WALK_SKIP;
+  if (!nt_is_super_kind(k) || nt_ref(nt, id, "block") >= 0) return NT_WALK_CONTINUE;
+  int argc = 0, args = nt_ref(nt, id, "arguments");
+  if (args >= 0) nt_arr(nt, args, "arguments", &argc);
+  if (argc == 0 && rs->n < 16) rs->ids[rs->n++] = id;
+  return NT_WALK_CONTINUE;
+}
+
+static int to_h_may_get_block(const NodeTable *nt) {
+  for (int id = 0; id < nt->count; id++) {
+    NodeKind k = nt_kind(nt, id);
+    if (k == NK_ForwardingArgumentsNode) return 1;
+    if (k == NK_SymbolNode && sp_streq(nt_str(nt, id, "value"), "to_h")) return 1;
+    if (k == NK_StringNode && sp_streq(nt_str(nt, id, "content"), "to_h")) return 1;
+    if (k == NK_CallNode && nt_ref(nt, id, "block") >= 0) {
+      const char *nm = nt_str(nt, id, "name");
+      if (sp_streq(nm, "to_h") || sp_streq(nm, "send") || sp_streq(nm, "__send__") || sp_streq(nm, "public_send")) return 1;
+    }
+    if (nt_is_super_kind(k) && nt_ref(nt, id, "block") >= 0) return 1;
+  }
+  return 0;
+}
+
+static int record_conv_super(NodeTable *nt, int like) {
+  int s = fwd_new_node_like(nt, like, "SuperNode");
+  if (s >= 0) nt_node_set_int(nt, s, "record_conv", 1);
+  return s;
+}
+
+static int record_to_h_with_block(NodeTable *nt, int id) {
+  int with = record_conv_super(nt, id), without = record_conv_super(nt, id);
+  const char *names[2] = { "__record_k", "__record_v" };
+  int reqs[2], reads[2];
+  for (int i = 0; i < 2; i++) {
+    reqs[i] = fwd_new_node_like(nt, id, "RequiredParameterNode");
+    reads[i] = fwd_new_node_like(nt, id, "LocalVariableReadNode");
+    if (reqs[i] < 0 || reads[i] < 0) return 0;
+    nt_node_set_str(nt, reqs[i], "name", names[i]);
+    nt_node_set_str(nt, reads[i], "name", names[i]);
+    nt_node_set_int(nt, reads[i], "depth", 0);
+  }
+  int params = fwd_new_node_like(nt, id, "ParametersNode"), bparams = fwd_new_node_like(nt, id, "BlockParametersNode");
+  int yield = fwd_new_node_like(nt, id, "YieldNode"), blk = fwd_new_node_like(nt, id, "BlockNode");
+  int given = fwd_new_node_like(nt, id, "CallNode"), conv = fwd_new_node_like(nt, id, "CallNode");
+  int ifn = fwd_new_node_like(nt, id, "IfNode"), els = fwd_new_node_like(nt, id, "ElseNode");
+  if (with < 0 || without < 0 || params < 0 || bparams < 0 || yield < 0 || blk < 0 || given < 0 || conv < 0 ||
+      ifn < 0 || els < 0) return 0;
+  nt_node_set_arr(nt, params, "requireds", reqs, 2);
+  nt_node_set_ref(nt, bparams, "parameters", params);
+  nt_node_set_ref(nt, yield, "arguments", ast_args(nt, reads, 2));
+  nt_node_set_ref(nt, blk, "parameters", bparams);
+  nt_node_set_ref(nt, blk, "body", ast_stmts(nt, &yield, 1));
+  nt_node_set_str(nt, given, "name", "block_given?");
+  nt_node_set_str(nt, conv, "name", "to_h");
+  nt_node_set_ref(nt, conv, "receiver", with);
+  nt_node_set_ref(nt, conv, "block", blk);
+  nt_node_set_ref(nt, els, "statements", ast_stmts(nt, &without, 1));
+  nt_node_set_ref(nt, ifn, "predicate", given);
+  nt_node_set_ref(nt, ifn, "statements", ast_stmts(nt, &conv, 1));
+  nt_node_set_ref(nt, ifn, "subsequent", els);
+  int body = ast_stmts(nt, &ifn, 1);
+  nt_node_reset_keep_loc(nt, id, "ParenthesesNode");
+  nt_node_set_ref(nt, id, "body", body);
+  return 1;
+}
+
+int desugar_record_to_h_super(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int n0 = nt->count, changed = 0, may = -1;
+  for (int id = 0; id < n0; id++) {
+    int body = -1;
+    NodeKind k = nt_kind(nt, id);
+    if (k == NK_CallNode && class_def_is_record_call(nt, id)) {
+      int blk = nt_ref(nt, id, "block");
+      if (blk >= 0 && nt_kind(nt, blk) == NK_BlockNode) body = nt_ref(nt, blk, "body");
+    }
+    else if (k == NK_ClassNode && class_def_is_record_call(nt, nt_ref(nt, id, "superclass")) &&
+             nt_ref(nt, nt_ref(nt, id, "superclass"), "block") < 0)
+      body = nt_ref(nt, id, "body");
+    if (body < 0 || nt_kind(nt, body) != NK_StatementsNode) continue;
+    int bn = 0, def = -1, mixes = 0;
+    const int *bv = nt_arr(nt, body, "body", &bn);
+    for (int i = 0; i < bn && !mixes; i++) {
+      int prepend;
+      const int *av;
+      mixes = mixin_stmt_args(nt, bv[i], &prepend, &av) >= 0;
+      int d = fwd_body_def(nt, bv[i]);
+      if (d >= 0 && nt_ref(nt, d, "receiver") < 0 && nt_ref(nt, d, "parameters") < 0 &&
+          sp_streq(nt_str(nt, d, "name"), "to_h")) def = d;
+    }
+    if (def < 0 || mixes) continue;
+    if (may < 0) may = to_h_may_get_block(nt);
+    if (!may) return changed;
+    RecordSupers rs = { .n = 0 };
+    nt_walk_preorder(nt, def, record_super_visit, &rs);
+    for (int i = 0; i < rs.n; i++) changed |= record_to_h_with_block(nt, rs.ids[i]);
+  }
+  if (changed) comp_grow_node_arrays(c);
+  return changed;
+}
+
 /* ---- self in a `class << X` body ----
  *
  * Self in the body of `class << X` is X's singleton class, a class value of
@@ -45619,6 +45921,33 @@ static int cn_rt_site(const NodeTable *nt, const int *parent, const int *super_c
   int core = super_core[id];
   return cn_rt_site_candidate(nt, parent, id) && (core < 0 || core == CORE_OBJECT);
 }
+/* Is the Module.new call `id` a module that a method's `class << self` mixes
+   in where it is written, `prepend(Module.new do ... end)`, one module for
+   every run of the method? Nothing else holds the module, and where its block
+   is only defs and aliases and no method calls super, mixing in a second one
+   answers as the first does. (With a super each run adds a call to the
+   chain, so that one stays a module of its own.) */
+static int cn_sclass_mixin_module(const NodeTable *nt, const int *parent, int id) {
+  int blk = nt_ref(nt, id, "block");
+  if (nt_ref(nt, id, "arguments") >= 0 || blk < 0 || nt_kind(nt, blk) != NK_BlockNode ||
+      nt_ref(nt, blk, "parameters") >= 0) return 0;
+  int args = parent[id], mix = args >= 0 ? parent[args] : -1, st = mix >= 0 ? parent[mix] : -1;
+  int sc = st >= 0 ? parent[st] : -1;
+  if (sc < 0 || nt_kind(nt, args) != NK_ArgumentsNode || nt_kind(nt, mix) != NK_CallNode ||
+      nt_kind(nt, st) != NK_StatementsNode || nt_kind(nt, sc) != NK_SingletonClassNode) return 0;
+  const char *mn = nt_str(nt, mix, "name");
+  if (!(is_include_name(mn) || is_prepend_name(mn)) || nt_ref(nt, mix, "receiver") >= 0 ||
+      nt_ref(nt, mix, "arguments") != args || nt_kind(nt, nt_ref(nt, sc, "expression")) != NK_SelfNode) return 0;
+  int body = nt_ref(nt, blk, "body"), n = 0;
+  if (body < 0) return 1;
+  if (nt_kind(nt, body) != NK_StatementsNode) return 0;
+  const int *bv = nt_arr(nt, body, "body", &n);
+  for (int i = 0; i < n; i++) {
+    NodeKind k = nt_kind(nt, bv[i]);
+    if (k != NK_AliasMethodNode && !(k == NK_DefNode && nt_ref(nt, bv[i], "receiver") < 0)) return 0;
+  }
+  return !nt_subtree_has_kind(nt, body, NK_SuperNode) && !nt_subtree_has_kind(nt, body, NK_ForwardingSuperNode);
+}
 /* The core class (elab_class_ref_at) each Class.new(super) of the first n
    nodes that may be a run-time site (cn_rt_site_candidate) names as its
    superclass, by call node, -1 for none: asked before the pass edits the
@@ -46155,7 +46484,7 @@ int desugar_class_new_blocks(Compiler *c, HostStep *h) {
     }
     if (blk >= 0 && nt_kind(nt, blk) != NK_BlockNode) continue;
     int omitted = blk < 0;
-    int rt = cn_rt_site(nt, parent, super_core, id);
+    int rt = cn_rt_site(nt, parent, super_core, id) && !(is_module && cn_sclass_mixin_module(nt, parent, id));
     /* An omitted block has the same empty class body as `{}`. */
     if (blk < 0) {
       if (ac > (is_module ? 0 : 1)) continue;
@@ -49366,15 +49695,19 @@ static int mms_itself(Compiler *c, int cls) {
 }
 /* Object's hook can run on main, a class, an immediate or an ordinary
    instance. Only the runtime knows how to describe that receiver. */
+/* An object with a singleton class (def obj.method_missing) is named as
+   itself, `#<K:0x...>` (MMS_ITSELF). */
 typedef struct {
   const char *mid;
-  enum { MMS_INSTANCE, MMS_CLASS, MMS_DYNAMIC, MMS_IMMEDIATE } kind;
+  enum { MMS_INSTANCE, MMS_CLASS, MMS_DYNAMIC, MMS_IMMEDIATE, MMS_ITSELF } kind;
 } MmsReceiver;
 static MmsReceiver mms_receiver(Compiler *c, int cls, int sg, int called) {
   if (sg) {
     int mod = cls >= 0 && cls < c->nclasses && comp_class_is_module(c, &c->classes[cls]);
     return (MmsReceiver){ mod ? "' for module " : "' for class ", MMS_CLASS };
   }
+  if (cls >= 0 && cls < c->nclasses && c->classes[cls].is_singleton_of)
+    return (MmsReceiver){ called ? "' called for " : "' for ", MMS_ITSELF };
   if (cls >= 0 && cls == comp_core_class(c, CORE_OBJECT))
     return (MmsReceiver){ called ? "' called for " : "' for ", MMS_DYNAMIC };
   const char *const mid[2][4] = {
@@ -49423,8 +49756,9 @@ static int mms_message(NodeTable *nt, int like, int head, int name, MmsReceiver 
   }
   int e1 = fwd_new_node_like(nt, like, "EmbeddedStatementsNode"), e2 = fwd_new_node_like(nt, like, "EmbeddedStatementsNode");
   int self_txt;
-  if (recv.kind == MMS_DYNAMIC) {
-    self_txt = fwd_new_call(nt, -1, "__mm_recv_desc", fwd_new_node_like(nt, like, "SelfNode"));
+  if (recv.kind == MMS_DYNAMIC || recv.kind == MMS_ITSELF) {
+    self_txt = fwd_new_call(nt, -1, recv.kind == MMS_ITSELF ? "__mm_obj_desc" : "__mm_recv_desc",
+                            fwd_new_node_like(nt, like, "SelfNode"));
     nt_mark_builtin_call(nt, self_txt);
   } else if (recv.kind == MMS_CLASS) {
     self_txt = fwd_new_call(nt, fwd_new_node_like(nt, like, "SelfNode"), "to_s", -1);
@@ -49859,7 +50193,10 @@ int desugar_method_missing_super(Compiler *c) {
   for (int si = 0; si < c->nscopes; si++) {
     Scope *s = &c->scopes[si];
     int def = s->def_node;
-    if (def < 0 || def >= n0 || s->body < 0 || nt_int(nt, s->body, "mm_super_raise", 0) || (!s->is_cmethod && nt_ref(nt, def, "receiver") >= 0)) continue;
+    /* (a def with a receiver is an object's own, in its singleton class) */
+    int obj_sg = s->class_id >= 0 && s->class_id < c->nclasses && c->classes[s->class_id].is_singleton_of;
+    if (def < 0 || def >= n0 || s->body < 0 || nt_int(nt, s->body, "mm_super_raise", 0) ||
+        (!s->is_cmethod && nt_ref(nt, def, "receiver") >= 0 && !obj_sg)) continue;
     if (!is_method_missing_method(nt_str(nt, def, "name"))) continue;
     mms_refuse_basic_object_super(c, s);
     changed |= mms_rewrite(c, s, 0);
@@ -50964,6 +51301,10 @@ static int nil_split_in_list(const char *const *list, const char *nm) {
   for (int i = 0; list[i]; i++) if (sp_streq(nm, list[i])) return 1;
   return 0;
 }
+/* (a name neither list holds: a NilClass method of the program's of it splits an Integer or a Float that may be nil) */
+static int nil_split_onum_name(const char *nm) {
+  return nm && !nil_split_in_list(nil_split_always_names, nm) && !nil_split_in_list(nil_split_own_names, nm);
+}
 static int nil_split_non_object_lit(NodeKind k) {
   switch (k) {
   case NK_SelfNode: case NK_NilNode: case NK_TrueNode: case NK_FalseNode:
@@ -51310,9 +51651,13 @@ int desugar_nilable_object_nil_methods(Compiler *c) {
     /* (and a String's call of a method a reopening of String defines: its answer for a String, nil's for nil) */
     int sk = rt == TY_STRING ? comp_core_class(c, CORE_STRING) : -1;
     if (sk >= 0 && call_target(c, id, sk, nm, 0, NULL) < 0) continue;
-    /* (a Bignum is held by its pointer too, whose NULL is the nil: the call of Integer's method would take it) */
-    if (!ty_is_object(rt) && rt != TY_BIGINT && sk < 0) continue;
-    int k = sk >= 0 ? sk : rt == TY_BIGINT ? comp_core_class(c, CORE_INTEGER) : ty_object_class(rt);
+    /* (a Bignum is held by its pointer too, whose NULL is the nil: the call of Integer's method would take it;
+       an Integer or a Float that may be nil takes the split for a NilClass method of the program's, whose
+       answer need not fit the number's method's slot) */
+    int onum = (rt == TY_INT || rt == TY_FLOAT) && always == 2;
+    if (!ty_is_object(rt) && rt != TY_BIGINT && !onum && sk < 0) continue;
+    int k = sk >= 0 ? sk : rt == TY_BIGINT || rt == TY_INT ? comp_core_class(c, CORE_INTEGER)
+          : rt == TY_FLOAT ? comp_core_class(c, CORE_FLOAT) : ty_object_class(rt);
     if (k < 0 || k >= c->nclasses || class_is_exc_subclass(c, k)) continue;
     int argc = 0; const int *argv = nt_call_args(nt, id, &argc);
     int splat = 0;

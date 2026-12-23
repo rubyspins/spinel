@@ -37,6 +37,13 @@ static void fx_table_put(FxMethodTable *t, FxMethod *m) {
   static sp_sym const_added = -1;
   if (const_added < 0) const_added = sp_sym_intern("const_added");
   if (m->name == const_added) fx_const_added_seen = 1;
+  /* a raise looks for a set_backtrace of the program only once it has one */
+  static sp_sym set_backtrace = -1;
+  if (set_backtrace < 0) set_backtrace = sp_sym_intern("set_backtrace");
+  if (m->name == set_backtrace) fx_set_backtrace_seen = 1;
+  static sp_sym exception = -1;
+  if (exception < 0) exception = sp_sym_intern("exception");
+  if (m->name == exception) fx_exception_seen = 1;
   for (int i = 0; i < t->n; i++)
     if (t->items[i]->name == m->name) { t->items[i] = m; return; }
   if (t->n == t->cap) {
@@ -150,6 +157,7 @@ static void fx_define_method(FxClass *c, FxMethod *m, int singleton) {
 }
 
 static int fx_no_builtin_method(const FxClass *k, const char *name);
+static int fx_row_singleton(const char *cls, const char *name);
 static int fx_kernel_private(const char *name);
 static int fx_object_method_name(const char *name);
 
@@ -193,7 +201,8 @@ static void fx_alias(FxClass *k, int singleton, sp_sym to, sp_sym from) {
                                            k->is_module ? "module" : "class", k->name));
     c = fx_method_new(FX_M_BUILTIN, to, NULL, 0, k);
     c->builtin = from;
-    c->vis = fx_kernel_private(n) ? FX_VIS_PRIVATE : FX_VIS_PUBLIC;
+    /* (a module function of Kernel, on Kernel itself, is public) */
+    c->vis = fx_kernel_private(n) && !(singleton && k->cls_id < 0 && fx_row_singleton(k->name, n)) ? FX_VIS_PRIVATE : FX_VIS_PUBLIC;
     /* select of Enumerable, which the class includes, is before the
        private one of Kernel */
     for (const FxEntry *e = singleton ? NULL : k->chain; e && c->vis == FX_VIS_PRIVATE; e = fx_entry_up(e))
@@ -651,6 +660,7 @@ static const struct {
   { "NoMatchingPatternError", "StandardError", NULL, 0 },
   { "NoMatchingPatternKeyError", "NoMatchingPatternError", NULL, 0 },
   { "UncaughtThrowError", "ArgumentError", NULL, 0 },
+  { "Math::DomainError", "StandardError", NULL, 0 },
 };
 
 /* Core classes of CRuby that spinel's class table does not name. A class
@@ -1157,6 +1167,8 @@ static FxClass *fx_class_of(sp_RbVal v) {
   if (sub) return fx_class_by_id(sub->inst_id);
   const char *name = sp_poly_class_name(v);
   FxClass *c = fx_builtin(name);
+  /* Fluxpinel has no class of an arithmetic sequence: it is an Enumerator */
+  if (!c && !strcmp(name, "Enumerator::ArithmeticSequence")) c = fx_builtin("Enumerator");
   if (!c && v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_EXCEPTION) {
     FX_ANCESTRY_LOCK();
     /* (by the exception's own pointer to its class's name) */
@@ -2232,38 +2244,68 @@ static int fx_const_name_upper(const char *s) {
   return strcmp(sp_str_downcase(own), own) != 0;
 }
 
-static __attribute__((noreturn)) void fx_const_wrong_name(const char *s) {
-  sp_raise_cls("NameError", sp_sprintf("wrong constant name %s", s));
+/* A name that a constant can have: such a letter, then letters, digits and _. */
+static int fx_const_name_ok(const char *s) {
+  if (!fx_const_name_upper(s) || strlen(s) != sp_str_byte_len(s)) return 0;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+    if (*p < 0x80 && !isalnum(*p) && *p != '_') return 0;
+  return 1;
 }
 
-/* Module#const_get: each segment of a path is read in the module the
-   segment before it names. The first segment reads the ancestors of the
-   receiver and Object (inherit), the later ones the ancestors of their
-   module but not Object, as for A::B. */
-static sp_RbVal fx_const_get_path(const FxClass *scope, const char *path, int is_sym, int inherit) {
+static __attribute__((noreturn)) void fx_const_wrong_name(const FxClass *scope, const char *s) {
+  SP_GC_ROOT_STR(s);
+  const char *msg = sp_str_concat(SPL("wrong constant name "), s);
+  SP_GC_ROOT_STR(msg);
+  sp_exc_stage_recv(fx_class_box((FxClass *)scope));
+  sp_exc_stage_name(s);
+  sp_raise_cls("NameError", sp_exc_msg_given(msg));
+}
+
+/* The path of const_get, const_defined? and const_source_location: each
+   segment is read in the module that the segment before it gives. The first
+   segment reads the ancestors of the receiver and Object (inherit), the later
+   ones the ancestors of their module but not Object, as for A::B. Answers the
+   module of the last segment, and the name of that segment in *last; *first
+   tells whether the path has one segment. A segment before the last that has
+   no constant answers NULL with peek, and raises without. */
+static const FxClass *fx_const_walk(const FxClass *scope, const char *path, int is_sym, int inherit, int peek,
+                                    sp_sym *last, int *first) {
   SP_GC_ROOT_STR(path);
+  if (strlen(path) != sp_str_byte_len(path)) fx_const_wrong_name(scope, path);
   const char *p = path;
-  if (!is_sym && p[0] == ':' && p[1] == ':') { scope = L.object; p += 2; }
-  int first = 1;
+  if (!is_sym && p[0] == ':' && p[1] == ':' && p[2]) { scope = L.object; p += 2; }
+  *first = 1;
   for (;;) {
     const char *e = p;
     while (*e && !(e[0] == ':' && e[1] == ':')) e++;
     size_t len = (size_t)(e - p);
-    if (!len || (is_sym && *e)) fx_const_wrong_name(path);
+    if (!len || (*e && (is_sym || !e[2]))) fx_const_wrong_name(scope, path);
     const char *seg = sp_sprintf("%.*s", (int)len, p);
     SP_GC_ROOT_STR(seg);
-    if (!fx_const_name_upper(seg)) fx_const_wrong_name(seg);
+    if (!fx_const_name_ok(seg)) fx_const_wrong_name(scope, seg);
     sp_sym s = sp_sym_intern(seg);
+    if (!*e) { *last = s; return scope; }
     sp_RbVal v;
-    int ok = !inherit ? fx_const_own_read(scope, s, &v) : first ? fx_const_scoped(scope, s, &v) : fx_const_path(scope, s, &v);
+    int ok = !inherit ? fx_const_own_read(scope, s, &v) : *first ? fx_const_scoped(scope, s, &v) : fx_const_path(scope, s, &v);
+    if (!ok && peek) return NULL;
     if (!ok) fx_const_missing(scope, s);
-    if (!*e) return v;
     const FxClass *next = fx_class_value(v);
     if (!next) sp_raise_cls("TypeError", sp_sprintf("%s does not refer to class/module", path));
     scope = next;
     p = e + 2;
-    first = 0;
+    *first = 0;
   }
+}
+
+/* Module#const_get */
+static sp_RbVal fx_const_get_path(const FxClass *scope, const char *path, int is_sym, int inherit) {
+  sp_sym s;
+  int first;
+  scope = fx_const_walk(scope, path, is_sym, inherit, 0, &s, &first);
+  sp_RbVal v;
+  int ok = !inherit ? fx_const_own_read(scope, s, &v) : first ? fx_const_scoped(scope, s, &v) : fx_const_path(scope, s, &v);
+  if (!ok) fx_const_missing(scope, s);
+  return v;
 }
 
 /* A constant as a bare name reads it: the lexical scopes nest from the
@@ -3312,6 +3354,50 @@ static __attribute__((noreturn)) void fx_cmp_failed(sp_RbVal a, sp_RbVal b) {
                                            special ? sp_poly_inspect(b) : sp_poly_class_name(b)));
 }
 
+/* The TypeError of a clamp with one argument that is no Range */
+static __attribute__((noreturn)) void fx_range_expected(sp_RbVal g) {
+  sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected Range)",
+               g.tag == SP_TAG_NIL ? "nil" : g.tag == SP_TAG_BOOL ? (g.v.b ? "true" : "false") : sp_poly_class_name(g)));
+}
+
+/* a <=> b as CRuby reads it for an order (rb_cmpint): nil raises */
+static sp_int fx_clamp_cmp(sp_RbVal a, sp_RbVal b) {
+  SP_GC_ROOT_RBVAL(a);
+  SP_GC_ROOT_RBVAL(b);
+  sp_RbVal c = fx_class_cmp_int(fx_send(a, "<=>", 1, &b));
+  if (c.tag == SP_TAG_NIL) fx_cmp_failed(a, b);
+  return c.v.i;
+}
+
+/* Comparable#clamp(min, max) and clamp(range) on a Fluxpinel object. A nil
+   side is open, and an exclusive Range with an end cannot clamp. The values
+   of a Range are the ones it holds, whatever its begin and end methods do.
+   Each comparison is a <=>, in the order of CRuby. */
+static sp_RbVal fx_object_clamp(sp_RbVal r, int argc, sp_RbVal *argv) {
+  sp_RbVal lo = argv[0], hi = argc == 2 ? argv[1] : sp_box_nil();
+  SP_GC_ROOT_RBVAL(r);
+  SP_GC_ROOT_RBVAL(lo);
+  SP_GC_ROOT_RBVAL(hi);
+  if (argc == 1) {
+    sp_RbVal g = argv[0];
+    if (!fx_is_a(g, fx_builtin("Range"))) fx_range_expected(g);
+    g = fx_bsub_unview(g);
+    lo = sp_poly_range_begin_v(g);
+    hi = sp_poly_range_end_v(g);
+    if (hi.tag != SP_TAG_NIL && sp_poly_range_exclude_end_p(g))
+      sp_raise_cls("ArgumentError", "cannot clamp with an exclusive range");
+  }
+  if (lo.tag != SP_TAG_NIL && hi.tag != SP_TAG_NIL && fx_clamp_cmp(lo, hi) > 0)
+    sp_raise_cls("ArgumentError", "min argument must be less than or equal to max argument");
+  if (lo.tag != SP_TAG_NIL) {
+    sp_int c = fx_clamp_cmp(r, lo);
+    if (c == 0) return r;
+    if (c < 0) return lo;
+  }
+  if (hi.tag != SP_TAG_NIL && fx_clamp_cmp(r, hi) > 0) return hi;
+  return r;
+}
+
 /* Comparable on a Fluxpinel object: an operator that the class does not define
    answers from its <=>. Answers 0 when it does not apply: a class with a <=>
    that does not include Comparable has no such operator. */
@@ -3459,6 +3545,8 @@ static sp_RbVal fx_hook_coerce_u(const char *op, sp_RbVal num, sp_RbVal obj, sp_
   if (!m) return sp_box_nil();
   sp_RbVal pair = fx_invoke(m, obj, 1, &num);
   SP_GC_ROOT_RBVAL(pair);
+  /* a comparison goes on with a nil answer, as CRuby's does */
+  if (pair.tag == SP_TAG_NIL && sp_coerce_cmp_op_p(op)) return sp_box_nil();
   if (!(pair.tag == SP_TAG_OBJ && sp_poly_is_array_kind(pair.cls_id)) || sp_poly_length(pair) != 2)
     sp_raise_cls("TypeError", "coerce must return [x, y]");
   sp_RbVal x = sp_poly_arr_get(pair, 0), y = sp_poly_arr_get(pair, 1);
@@ -3475,6 +3563,16 @@ static sp_RbVal fx_hook_coerce(const char *op, sp_RbVal num, sp_RbVal obj, sp_bo
   if (!fx_is_fx_object(obj)) return sp_box_nil();
   sp_RbVal r;
   FX_HOOKED(r = fx_hook_coerce_u(op, num, obj, handled));
+  return r;
+}
+
+/* An infinite Float's <=> asks the object infinite? before coerce */
+static sp_RbVal fx_hook_infinite(sp_RbVal obj, sp_bool *ok) {
+  *ok = FALSE;
+  if (!fx_is_fx_object(obj) || !fx_find_method(fx_lookup_class(obj), sp_sym_intern("infinite?"))) return sp_box_nil();
+  *ok = TRUE;
+  sp_RbVal r;
+  FX_HOOKED(r = fx_send(obj, "infinite?", 0, NULL));
   return r;
 }
 
@@ -3552,8 +3650,10 @@ static void fx_object_init(void) {
      runtime's arithmetic reads (FX_HOOK_LIB, Makefile) */
 #ifdef FX_HOOK_LIB
   SP_INSTALL_HOOK(sp_user_coerce_hook, fx_hook_coerce);
+  SP_INSTALL_HOOK(sp_obj_infinite_hook, fx_hook_infinite);
 #else
   sp_user_coerce_hook = fx_hook_coerce;
+  sp_obj_infinite_hook = fx_hook_infinite;
 #endif
   L.main = fx_new_object(L.object);   /* a root of fx_body */
 }
@@ -3820,13 +3920,12 @@ static int fx_object_core(sp_RbVal r, const char *name, int argc, sp_RbVal *argv
   }
   /* Comparable#between? and #clamp from the operators, which answer from
      <=> (fx_comparable) */
-  if (argc == 2 && fx_is_fx_object(r) && (!strcmp(name, "between?") || !strcmp(name, "clamp")) &&
-      fx_is_a(r, fx_builtin("Comparable"))) {
-    sp_RbVal lo = argv[0], hi = argv[1];
-    int below = sp_poly_truthy(fx_send(r, "<", 1, &lo));
-    int above = sp_poly_truthy(fx_send(r, ">", 1, &hi));
-    if (name[0] == 'b') *out = sp_box_bool(!below && !above);
-    else *out = below ? lo : above ? hi : r;
+  if (argc == 2 && fx_is_fx_object(r) && !strcmp(name, "between?") && fx_is_a(r, fx_builtin("Comparable"))) {
+    *out = sp_box_bool(!sp_poly_truthy(fx_send(r, "<", 1, &argv[0])) && !sp_poly_truthy(fx_send(r, ">", 1, &argv[1])));
+    return 1;
+  }
+  if ((argc == 1 || argc == 2) && fx_is_fx_object(r) && !strcmp(name, "clamp") && fx_is_a(r, fx_builtin("Comparable"))) {
+    *out = fx_object_clamp(r, argc, argv);
     return 1;
   }
   if (argc == 2 && !strcmp(name, "instance_variable_set")) {
@@ -4127,7 +4226,7 @@ static sp_RbVal fx_define_from_method(FxClass *k, int singleton, int vis, sp_sym
     int smeth = owner->singleton || fx_table_get(&owner->smethods, m->name) == m;
     int ok;
     if (owner->is_module) ok = 1;   /* a method of a module binds to any class, as in CRuby */
-    else if (smeth) ok = singleton && fx_class_inherits(k, owner);   /* onto the singleton side of its class or a subclass */
+    else if (smeth) ok = (singleton || k->singleton) && fx_class_inherits(k, owner);   /* onto the singleton side of its class or a subclass */
     else ok = singleton ? owner == L.object : fx_class_inherits(k, owner);
     if (!ok) {
       if (smeth) sp_raise_cls("TypeError", "can't bind singleton method to a different class");
@@ -4515,7 +4614,7 @@ static int fx_singleton_core(sp_RbVal r, const char *name, int argc, sp_RbVal *a
 
 /* The builtin classes whose singleton methods (try_convert, sqrt, exist?) answer the same for a subclass */
 static int fx_inherit_singleton_ok(const char *cls) {
-  static const char *const ok[] = { "Array", "Hash", "IO", "File", "Dir", "Integer", "Random", "Regexp", NULL };
+  static const char *const ok[] = { "Array", "Hash", "IO", "File", "Dir", "Integer", "Random", "Regexp", "Fiber", NULL };
   for (int i = 0; ok[i]; i++)
     if (!strcmp(cls, ok[i])) return 1;
   return 0;
@@ -4569,10 +4668,11 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
       return 1;
     }
     /* the entries of the singleton class, then those of Class or Module */
-    if (argc == 0 && !strcmp(name, "ancestors")) {
+    if (argc == 0 && (!strcmp(name, "ancestors") || !strcmp(name, "included_modules"))) {
       sp_PolyArray *a = sp_PolyArray_new();
       SP_GC_ROOT(a);
-      for (const FxEntry *e = fx_anc_first(k); e; e = fx_anc_next(e)) sp_PolyArray_push(a, fx_class_box(e->mod));
+      for (const FxEntry *e = fx_anc_first(k); e; e = fx_anc_next(e))
+        if (name[0] == 'a' || (e->mod->is_module && e->mod != k)) sp_PolyArray_push(a, fx_class_box(e->mod));
       *out = sp_box_poly_array(a);
       return 1;
     }
@@ -4618,12 +4718,12 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
   }
   /* The module functions of Kernel that take the block of the call, on
      Kernel as the receiver: Kernel.proc { }, Kernel.lambda { },
-     Kernel.loop { }, Kernel.catch { } and Kernel.at_exit { }. None of
-     them reads the frame of the call. Kernel.proc and Kernel.lambda with
+     Kernel.loop { }, Kernel.catch { }, Kernel.at_exit { } and
+     Kernel.open { }. None of them reads the frame of the call. Kernel.proc and Kernel.lambda with
      no block go there too, for their ArgumentError. */
   if (k->cls_id < 0 && k->is_module && !strcmp(k->name, "Kernel") &&
       (!strcmp(name, "proc") || !strcmp(name, "lambda") ||
-       (blk && (!strcmp(name, "loop") || !strcmp(name, "catch") || !strcmp(name, "at_exit")))) &&
+       (blk && (!strcmp(name, "loop") || !strcmp(name, "catch") || !strcmp(name, "at_exit") || !strcmp(name, "open")))) &&
       fx_kernel_block(f, name, argc, argv, blk, out))
     return 1;
   /* ffi_func and its kin in a module body */
@@ -4751,7 +4851,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
        builtin part */
     int lazy = 0;
     for (const FxClass *s = k; s && !lazy; s = s->super) lazy = !strcmp(s->name, "Enumerator::Lazy") || !strcmp(s->name, "Enumerator::Chain");
-    /* a subclass of Thread::Queue holds a Queue of the runtime (fiber.c) */
+    /* a subclass of Thread::Queue or Fiber holds one of the runtime (fiber.c) */
     int qsub = fx_queue_kind(k) != 1;
     lazy |= qsub;
     /* Numeric keeps no state in its instance: an object of the program
@@ -4764,7 +4864,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
     if (name[0] == 'n') {
       FxMethod *init = fx_find_method(k, sp_sym_intern("initialize"));
       if (init) fx_invoke_b(init, obj, argc, argv, blk);
-      else if (qsub) fx_queue_init(obj, argc, argv);
+      else if (qsub) fx_queue_init(obj, argc, argv, blk);
       else if (argc > 0)
         sp_raise_cls("ArgumentError", sp_sprintf("wrong number of arguments (given %d, expected 0)", argc));
     }
@@ -4801,10 +4901,11 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
     *out = sp_box_poly_array(a);
     return 1;
   }
-  if (argc == 0 && !strcmp(name, "ancestors")) {
+  if (argc == 0 && (!strcmp(name, "ancestors") || !strcmp(name, "included_modules"))) {
     sp_PolyArray *a = sp_PolyArray_new();
     SP_GC_ROOT(a);
-    for (const FxEntry *e = fx_anc_first(k); e; e = fx_anc_next(e)) sp_PolyArray_push(a, fx_class_box(e->mod));
+    for (const FxEntry *e = fx_anc_first(k); e; e = fx_anc_next(e))
+      if (name[0] == 'a' || (e->mod->is_module && e->mod != k)) sp_PolyArray_push(a, fx_class_box(e->mod));
     *out = sp_box_poly_array(a);
     return 1;
   }
@@ -5122,13 +5223,7 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
   /* const_set(name, value): a constant name starts with a capital */
   if (argc == 2 && !strcmp(name, "const_set")) {
     const char *cn = fx_name_arg(argv[0]);
-    /* (a NUL byte: the name would end there) */
-    if (!isupper((unsigned char)cn[0]) || strlen(cn) != sp_str_byte_len(cn))
-    {
-      const char *msg = sp_str_concat(SPL("wrong constant name "), cn);
-      SP_GC_ROOT_STR(msg);
-      sp_raise_cls("NameError", sp_exc_msg_given(msg));
-    }
+    if (!fx_const_name_ok(cn)) fx_const_wrong_name(kc, cn);
     sp_sym sym = sp_sym_intern(cn);
     sp_RbVal val = argv[1];
     fx_const_set(kc, sym, val);
@@ -5139,25 +5234,27 @@ static int fx_class_core(FxFrame *f, sp_RbVal r, const char *name, int argc, sp_
   /* const_defined?(name, inherit = true): without inherit, the own
      constants of k; an autoload constant counts, and its file stays unread */
   if ((argc == 1 || argc == 2) && !strcmp(name, "const_defined?")) {
-    const char *cn = fx_name_arg(argv[0]);
-    if (!isupper((unsigned char)cn[0])) sp_raise_cls("NameError", sp_sprintf("wrong constant name %s", cn));
-    sp_sym s = sp_sym_intern(cn);
+    sp_sym s;
     sp_RbVal v;
-    int inherit = argc == 1 || sp_poly_truthy(argv[1]);
-    *out = sp_box_bool(inherit ? fx_const_scoped_peek(kc, s, &v) : fx_const_find(kc, s, 0) != NULL);
+    int first, inherit = argc == 1 || sp_poly_truthy(argv[1]);
+    const FxClass *in = fx_const_walk(kc, fx_name_arg(argv[0]), argv[0].tag == SP_TAG_SYM, inherit, 1, &s, &first);
+    *out = sp_box_bool(in && (inherit ? fx_const_in(in, s, &v, first || in == L.object, 0) : fx_const_find(in, s, 0) != NULL));
     return 1;
   }
   /* const_source_location(name, inherit = true): the file and the line
      where the program made the constant; an empty Array for a constant
      with no place in the program (a builtin class); nil for no constant */
   if ((argc == 1 || argc == 2) && !strcmp(name, "const_source_location")) {
-    sp_sym s = sp_sym_intern(fx_name_arg(argv[0]));
-    int inherit = argc == 1 || sp_poly_truthy(argv[1]);
-    const FxConst *found = inherit ? NULL : fx_const_find(kc, s, 0);
-    for (const FxEntry *e = inherit ? fx_anc_first(kc) : NULL; e && !found; e = fx_anc_next(e))
+    sp_sym s;
+    int first, inherit = argc == 1 || sp_poly_truthy(argv[1]);
+    const FxClass *in = fx_const_walk(kc, fx_name_arg(argv[0]), argv[0].tag == SP_TAG_SYM, inherit, 1, &s, &first);
+    if (!in) { *out = sp_box_nil(); return 1; }
+    const FxConst *found = inherit ? NULL : fx_const_find(in, s, 0);
+    int top = first || in == L.object;
+    for (const FxEntry *e = inherit ? fx_anc_first(in) : NULL; e && !found && (top || e->mod != L.object); e = fx_anc_next(e))
       found = fx_const_find(e->mod, s, 0);
     sp_RbVal v;
-    if (!found && !(inherit ? fx_const_scoped_peek(kc, s, &v) : 0)) { *out = sp_box_nil(); return 1; }
+    if (!found && !(inherit ? fx_const_in(in, s, &v, top, 0) : 0)) { *out = sp_box_nil(); return 1; }
     sp_PolyArray *a = sp_PolyArray_new();
     SP_GC_ROOT(a);
     if (found && found->at) {

@@ -636,6 +636,30 @@ static const char *cplan_builtin_name_of(Compiler *c, int cid) {
   return r ? r->name : "Object";
 }
 
+/* Has a socket class cls the class method m, its own or IO's? No core table has a library's. */
+static int cplan_socket_class_answers(const char *cls, const char *m) {
+  static const struct { const char *cls, *m; } own[] = {
+    {"BasicSocket", "for_fd"}, {"BasicSocket", "do_not_reverse_lookup"}, {"BasicSocket", "do_not_reverse_lookup="},
+    {"IPSocket", "getaddress"}, {"TCPSocket", "gethostbyname"}, {"UNIXSocket", "pair"}, {"UNIXSocket", "socketpair"},
+    {"Socket", "accept_loop"}, {"Socket", "getaddrinfo"}, {"Socket", "gethostbyaddr"}, {"Socket", "gethostbyname"},
+    {"Socket", "gethostname"}, {"Socket", "getifaddrs"}, {"Socket", "getnameinfo"}, {"Socket", "getservbyname"},
+    {"Socket", "getservbyport"}, {"Socket", "ip_address_list"}, {"Socket", "pack_sockaddr_in"},
+    {"Socket", "pack_sockaddr_un"}, {"Socket", "pair"}, {"Socket", "sockaddr_in"}, {"Socket", "sockaddr_un"},
+    {"Socket", "socketpair"}, {"Socket", "tcp"}, {"Socket", "tcp_fast_fallback"}, {"Socket", "tcp_fast_fallback="},
+    {"Socket", "tcp_server_loop"}, {"Socket", "tcp_server_sockets"}, {"Socket", "udp_server_loop"},
+    {"Socket", "udp_server_loop_on"}, {"Socket", "udp_server_recv"}, {"Socket", "udp_server_sockets"},
+    {"Socket", "unix"}, {"Socket", "unix_server_loop"}, {"Socket", "unix_server_socket"},
+    {"Socket", "unpack_sockaddr_in"}, {"Socket", "unpack_sockaddr_un"},
+  };
+  if (!io_super_name(cls) || sp_streq(cls, "File")) return 0;
+  for (const char *k = cls; k; k = io_super_name(k)) {
+    if (sp_streq(k, "IO")) return core_class_value_answers(k, m);
+    for (size_t i = 0; i < sizeof own / sizeof *own; i++)
+      if (sp_streq(own[i].cls, k) && sp_streq(own[i].m, m)) return 1;
+  }
+  return 0;
+}
+
 /* Does a class value (a call's receiver recv, typed Class) answer `name`
    with a method of CRuby's before Object's instance method: its class's
    singleton chain (File.basename), or Class's and Module's own? A constant
@@ -659,6 +683,7 @@ int cplan_class_value_answers(Compiler *c, int id, int recv, const char *name) {
      keyword_init?) ahead of Object's and Kernel's methods */
   int rci = recv >= 0 ? record_recv_class(c, recv) : -1;
   if (rci >= 0 && elab_record_cmethod(c, rci, name)) return 1;
+  if (!own && bn && cplan_socket_class_answers(bn, name)) return 1;
   if (own || !bn || !(is_builtin_class_name(bn) || is_builtin_module_const_name(bn)))
     return (!bn && !own && builtin_cmethod_known_any(name)) || core_class_value_answers("Class#", name) || core_class_value_answers("Module#", name);
   /* (a module of the table with no class id, Process or GC, has its singleton methods in the arity rows) */
@@ -2947,6 +2972,7 @@ static int cplan_struct_conv_super(Compiler *c, int id, const Scope *s, const ch
              (!is_data && (sp_streq(uname, "to_a") || sp_streq(uname, "values")));
   if (!conv || cplan_super_argc(c, id, s) != 0) return 0;
   if (!super_forwards_caller_block(c, id)) return 0;
+  if (nt_int(c->nt, id, "record_conv", 0)) return 1;   /* the caller's block runs beside it (desugar_record_to_h_super) */
   return !sp_streq(uname, "to_h") || struct_conv_to_h_taken(c, id, s->class_id);
 }
 
@@ -5707,10 +5733,12 @@ static int ct_pin_for(const Compiler *c, int id, const char *name) {
 /* ...the one of them for a receiver of class cls, where the call has a pin per class (a boxed receiver's Method
    wrapper, bam_pin_class_arms): the pin to a method of a class cls is at or below, none for a class no pin is of */
 static int ct_pin_for_cls(Compiler *c, int id, const char *name, int cls) {
-  if (id < 0 || !nt_int(c->nt, id, "bam_cls_pins", 0)) return ct_pin_for(c, id, name);
   const struct VerPin *p = ct_pin_find(c, id);
-  const char *own = p ? nt_str(c->nt, id, "name") : NULL;
-  if (!own || !sp_streq(own, name) || cls < 0) return -1;
+  if (!p) return -1;
+  const char *own = nt_str(c->nt, id, "name");
+  if (!own || !sp_streq(own, name)) return -1;
+  if (!nt_int(c->nt, id, "bam_cls_pins", 0)) return p->scope;
+  if (cls < 0) return -1;
   const struct VerPin *lo = p, *hi = p, *end = c->ver_pins + c->nver_pins;
   while (lo > c->ver_pins && lo[-1].node == id) lo--;
   while (hi + 1 < end && hi[1].node == id) hi++;
@@ -6112,6 +6140,44 @@ int cplan_builtin_reopen_def(Compiler *c, int site, const char *cls, const char 
   if (framed) elab_plan_leave(c);
   return r;
 }
+/* The same question for the handle kinds. CRuby's method tables hold some
+   of them under their full name (Thread::Mutex) where a program writes the
+   short one, so both are asked. A kind that stands for two classes (a Queue
+   or SizedQueue, an IO or File) must lack the name in both, and a class the
+   table does not hold proves nothing. A TY_IO value can also be a socket, so
+   there the name must be one no builtin class has. A name CRuby's class does
+   have is a gap of the compiler's and stays a refusal. */
+static int missing_on_handle(Compiler *c, int id, TyKind rt, const char *name) {
+  const char *cls = NULL, *full = NULL, *twin = NULL, *twin_full = NULL;
+  switch (rt) {
+    case TY_FIBER: cls = "Fiber"; break;
+    case TY_THREAD: cls = "Thread"; break;
+    case TY_QUEUE: cls = "Queue"; full = "Thread::Queue";
+                   twin = "SizedQueue"; twin_full = "Thread::SizedQueue"; break;
+    case TY_MUTEX: cls = "Mutex"; full = "Thread::Mutex"; break;
+    case TY_CONDVAR: cls = "ConditionVariable"; full = "Thread::ConditionVariable"; break;
+    case TY_PROC: case TY_CURRY: cls = "Proc"; break;
+    case TY_RANDOM: cls = "Random"; break;
+    case TY_IO: cls = "IO"; twin = "File"; break;
+    case TY_DIR: cls = "Dir"; break;
+    case TY_MATCHDATA: cls = "MatchData"; break;
+    case TY_BIGINT: cls = "Integer"; break;
+    case TY_TIME_RANGE: case TY_OBJ_RANGE: cls = "Range"; break;
+    default: return 0;
+  }
+  if (rt == TY_IO && builtin_method_known_any(name)) return 0;
+  if (cplan_root_method(c, id, "Object", name, NULL) >= 0 ||
+      cplan_root_method(c, id, "Object", METHOD_MISSING_NAME, NULL) >= 0) return 0;
+  const char *classes[][2] = { { cls, full ? full : cls }, { twin, twin_full ? twin_full : twin } };
+  for (int i = 0; i < 2 && classes[i][0]; i++) {
+    if (!builtin_method_table_has(classes[i][1]) || builtin_method_answers(classes[i][1], name, 0) ||
+        builtin_method_known(classes[i][0], name)) return 0;
+    for (int j = 0; j < 2; j++)
+      if (cplan_builtin_overridden(c, classes[i][j], name) ||
+          cplan_builtin_overridden(c, classes[i][j], METHOD_MISSING_NAME)) return 0;
+  }
+  return !builtin_object_method_known(name);
+}
 /* TY_METHOD carries both Method and UnboundMethod. Only a name
    missing from both surfaces can raise unconditionally. A reopening
    or a program method_missing may still answer it. */
@@ -6131,7 +6197,8 @@ int cplan_missing_value_method(Compiler *c, int id, TyKind rt, const char *name)
     return 1;
   }
   const char *cls = rt == TY_TIME ? "Time" : rt == TY_REGEX ? "Regexp" : rt == TY_EXCEPTION ? "Exception" : NULL;
-  return cls && !builtin_method_known(cls, name) && !builtin_object_method_known(name);
+  if (cls) return !builtin_method_known(cls, name) && !builtin_object_method_known(name);
+  return missing_on_handle(c, id, rt, name);
 }
 
 /* See call_plan.h. */
@@ -9330,10 +9397,16 @@ static void md_query_classes(Compiler *c, int id, int r, const char *rn, const c
 static void presence_asks(Compiler *c, int id, CtClassFn fn, void *arg) {
   const NodeTable *nt = c->nt;
   if (presence_word(nt, id)) {
+    int n = elab_word_elems(nt, id), any = 0;
+    for (int k = 0; k < n && !any; k++) {
+      const char *nm = elab_word_elem(nt, id, k, NULL);
+      if (nm && ct_version_named(c, nm)) any = 1;
+    }
+    if (!any) return;
     int *tgts = sp_xmalloc(sizeof(int) * (size_t)(c->nclasses + 2));
     int ntgt = word_targets_of(c, id, tgts, c->nclasses + 1);
     for (int t = 0; t < ntgt; t++)
-      for (int k = 0, n = elab_word_elems(nt, id); k < n; k++) {
+      for (int k = 0; k < n; k++) {
         const char *nm = elab_word_elem(nt, id, k, NULL);
         if (nm && ct_version_named(c, nm) && elab_word_elem_cell(c, id, tgts[t], k)) fn(c, id, nm, tgts[t], 0, arg);
       }
@@ -9471,6 +9544,10 @@ int cplan_record_alias_presence(Compiler *c, int id, int recv, int ci, const cha
   int an = cplan_record_index_alias_node(c, ci, name);
   /* (an alias under a condition: its flag is whether the run has made it, wherever the reader runs) */
   int may = an >= 0 && nt_int(c->nt, an, "record_alias_may", 0);
+  /* (...but a name a class answers anyway, `name`, answers where it is not made: the lookup's) */
+  if (may && (core_class_value_answers("Class#", name) || core_class_value_answers("Struct", name) ||
+              core_class_value_answers("Data", name)))
+    return -1;
   if (an < 0 || (!nt_int(c->nt, an, "record_alias_word", 0) && !may) || (!may && !elab_def_before_call(c, id, an)) ||
       cplan_record_index_alias_node(c, ci, RESPOND_TO_NAME) >= 0 ||
       cplan_respond_to_user_defined(c, id, recv) || (!table_only && respond_to_missing_cmethod_answers(c, id, ci))) return -1;
@@ -11651,7 +11728,7 @@ int call_target(Compiler *c, int id, int cls, const char *name, unsigned flags, 
     ml->kind = ML_BUILTIN;
     r = -1;
   }
-  else if (id >= 0 && nt_int(c->nt, id, "index_ctor", 0) && ct_pin_for(c, id, name) == CT_PIN_BUILTIN) {
+  else if (id >= 0 && ct_pin_for(c, id, name) == CT_PIN_BUILTIN && nt_int(c->nt, id, "index_ctor", 0)) {
     ml->kind = ML_NONE;
     r = -1;
   }
@@ -20719,7 +20796,7 @@ static const char *cplan_runtime_const_get_what(Compiler *c, int id) {
   if (an < 1 || !av) return NULL;
   NodeKind k = nt_kind(nt, av[0]);
   if (nt_is_str_or_sym_kind(k)) return NULL;
-  { int dn = 0; nt_arr(nt, id, "dyn_cget_arms", &dn); if (dn > 0) return NULL; }
+  { int dn = 0; nt_arr(nt, id, "dyn_cget_arms", &dn); if (dn > 0 || nt_int(nt, id, "dyn_cbt", 0) > 0) return NULL; }
   if (!cplan_written_out(c, id)) return NULL;
   if (cplan_user_names(c, "const_get")) return NULL;   /* user-defined: normal dispatch */
   return "const_get with a name known only at run time and no class or module "
@@ -31035,7 +31112,8 @@ static void ver_need_hooks(Compiler *c, VerNeeds *o) {
       if (comp_class_is_module(c, &c->classes[k])) continue;
       const char *kn = c->classes[k].name;
       int breopen = kn && is_builtin_reopen(kn);
-      if (breopen && !is_range_or_time_class(kn) && !sp_streq(kn, "MatchData") && !(is_string_class_name(kn) && sp_streq(op, "<<"))) continue;
+      if (breopen && !is_range_or_time_class(kn) && !sp_streq(kn, "MatchData") && !(is_string_class_name(kn) && sp_streq(op, "<<")) &&
+          !((sp_streq(kn, "Hash") || sp_streq(kn, "Array")) && sp_streq(op, "<=>"))) continue;
       int nv = hook_versions(c, k, op, vs, VER_MAX_ARMS);
       if (nv < 1) continue;
       int ns = elab_instance_span(c, k, op, ds, VER_MAX_ARMS);
@@ -32681,6 +32759,14 @@ const LocalVar *cplan_builtin_new_guard(Compiler *c, int id, int *cls) {
   if (*cls < 0 || !is_builtin_reopen(c->classes[*cls].name)) return NULL;
   CallPlan plan = { .vis_cell = c->ver_vis_call_cell[id] };
   return cplan_vis_cell_var(c, &plan);
+}
+/* See call_plan.h. */
+int cplan_object_mixin_answers(Compiler *c, const char *name) {
+  int oci = comp_core_class(c, CORE_OBJECT);
+  for (int k = 0; name && oci >= 0 && k < c->nclasses; k++)
+    if (comp_class_is_module(c, &c->classes[k]) && class_includes_module(c, oci, k) &&
+        call_target(c, -1, k, name, CT_OWN, NULL) >= 0) return 1;
+  return 0;
 }
 const LocalVar *cplan_top_def_live_cell_var(Compiler *c, int call, const char *name) {
   char cell[32];

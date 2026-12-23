@@ -27,6 +27,13 @@
 # one is otherwise a NameError. A fixture file is pruned per example:
 # spinel compiles every method a program defines, so one fixture class the
 # example never touches could make it a REJECT. See fixture_pruner.
+#
+# Libraries: a core spec needs no `require`, so the scan drops every one. A
+# spec under ruby/spec's library/ does need them: those of the spec file and
+# of the files it require_relative's go at the head of each of its examples.
+# Its helper files need not be under fixtures/ either (digest keeps its
+# constants in shared/constants.rb). See library_requires, fixture_path? and
+# library_fixture.
 
 # ruby/spec sources are UTF-8. Under an empty or C locale Ruby read them as
 # US-ASCII, and the first non-ASCII line raised mid-glob, leaving every later
@@ -37,6 +44,7 @@ SPEC_DIR = ARGV[0] or abort "usage: extract.rb SPEC_DIR OUT_DIR [glob]"
 OUT_DIR  = ARGV[1] or abort "usage: extract.rb SPEC_DIR OUT_DIR [glob]"
 GLOB     = ARGV[2] || "**/*_spec.rb"
 LITE     = File.read(File.join(__dir__, "mspec_lite.rb"))
+LIBRARY  = File.basename(File.dirname(File.expand_path(SPEC_DIR))) == "library"   # ruby/spec's library/<name>
 
 require "prism"
 
@@ -60,6 +68,47 @@ def version_guard_active?(kind, args)
   ok &&= (cmp.(lo) <=> v) <= 0 if lo
   ok &&= excl ? (v <=> cmp.(hi)) < 0 : (v <=> cmp.(hi)) <= 0 if hi
   kind == "ruby_version_is" ? ok : hi ? !ok : !lo || (v <=> cmp.(lo)) > 0
+end
+
+# Whether a spec loads the file at path for the code it defines: any file
+# under fixtures/, and for a library spec one with no shared describe too.
+def fixture_path?(path)
+  return true if path.include?("/fixtures/")
+  LIBRARY && File.basename(path) != "spec_helper.rb" && File.file?(path) &&
+    !File.binread(path).match?(/\bshared:\s*true\b/n)
+end
+
+# A library fixture's source, for a program that inlines it. Its `encoding:
+# binary` comment does not come along (and Spinel's literals are UTF-8 under
+# one), so each literal with a byte past ASCII says `.b`. platform_is(:windows)
+# asked as a value is mspec's helper, and no example runs on Windows.
+def library_fixture(src)
+  src = src.b
+  if src.lines.first(2).any? { |l| l.match?(/\A#.*coding[:=]\s*(?:binary|ascii-8bit)\b/in) }
+    ends = []
+    walk = lambda do |n|
+      ends << n.location.end_offset if n.is_a?(Prism::StringNode) && n.opening_loc && !n.unescaped.b.ascii_only?
+      n.compact_child_nodes.each { |c| walk.(c) } unless n.is_a?(Prism::InterpolatedStringNode)
+    end
+    walk.(Prism.parse(src).value)
+    ends.sort.reverse_each { |at| src.insert(at, ".b") }
+  end
+  src.gsub(/\bplatform_is\(:windows\)/n, "false").force_encoding(Encoding::UTF_8)
+end
+
+# The libraries the file at path requires, and those of the files it
+# require_relative's, each once, in load order.
+def library_requires(path, seen = {})
+  return [] if seen[path] || !File.file?(path) || File.basename(path) == "spec_helper.rb"
+  seen[path] = true
+  File.foreach(path, mode: "rb").flat_map do |l|
+    case l
+    when /\A\s*require\s+["']([^"']+)["']/n then [$1]
+    when /\A\s*require_relative\s+["']([^"']+)["']/n
+      library_requires(File.expand_path($1.delete_suffix(".rb") + ".rb", File.dirname(path)), seen)
+    else []
+    end
+  end.uniq
 end
 
 # fixture_files(path, seen): the fixture file at path, after the fixtures it
@@ -289,7 +338,7 @@ def shared_describes(path, seen = {})
   all = {}
   fixtures = []
   reqs.each do |r|
-    if r.include?("/fixtures/")
+    if fixture_path?(r)
       fixtures << r
     else
       f, x = shared_describes(r, seen)
@@ -335,6 +384,7 @@ Dir.glob(GLOB, base: SPEC_DIR).sort.each do |rel|
   orig = (1..lines.size).to_a   # the spec file's line each line stands for
   depth = [0] * lines.size      # how many expansions deep each line is
 
+  requires = LIBRARY ? library_requires(path).map { |lib| "require #{lib.dump}\n" }.join : ""
   prelude = []          # top-level lines outside any block
   stack = []            # open blocks: {kind:, desc:, befores:[], afters:[], skip:}
   example = nil         # {desc:, body:[], line:}
@@ -362,9 +412,9 @@ Dir.glob(GLOB, base: SPEC_DIR).sort.each do |rel|
     raw = lines[ln]
     line = raw.chomp
     s = line.strip.sub(/\A(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^"'])*?\bdo\K\s+#.*/, "")
-    if !example && stack.empty? && s =~ /\Arequire_relative\s+["']([^"']*fixtures\/[^"']+)["']/
+    if !example && stack.empty? && s =~ /\Arequire_relative\s+["']([^"']+)["']/
       fx = File.expand_path($1.delete_suffix(".rb") + ".rb", File.dirname(path))
-      fixtures.concat(fixture_files(fx, fx_seen))
+      fixtures.concat(fixture_files(fx, fx_seen)) if fixture_path?(fx)
     end
     next if s.start_with?("require_relative", "require ")
 
@@ -399,14 +449,14 @@ Dir.glob(GLOB, base: SPEC_DIR).sort.each do |rel|
             sh_fixtures ||= (fixtures + sh_fixture_paths.flat_map { |fx| fixture_files(fx, fx_seen.dup) }).uniq
             fxs = sh_fixtures
           end
-          out = +""
+          out = requires.dup
           out << LITE << "\n"
           out << "scratch_pad = nil\n"
           conds = stack.filter_map { |b| b[:cond] }
           unless fxs.empty?
             text = pre.join + conds.join("\n") + stack.map { |b| b[:befores].join + b[:afters].join }.join + example[:body].join
             fxs.each do |fx|
-              prune = fx_pruners[fx] ||= fixture_pruner(File.read(fx))
+              prune = fx_pruners[fx] ||= fixture_pruner(LIBRARY ? library_fixture(File.read(fx)) : File.read(fx))
               out << prune.(text) << "\n"
             end
           end
@@ -442,6 +492,10 @@ Dir.glob(GLOB, base: SPEC_DIR).sort.each do |rel|
                  template: s.match?(/\bshared:\s*true\b/) }
     when /^(ruby_version_is|ruby_bug)\b(.*?)do\s*$/
       stack << { kind: $1, desc: nil, befores: [], afters: [], skip: skip || !version_guard_active?($1, $2) }
+    when ->(l) { LIBRARY && l.match?(/^(quarantine!|version_is\b.*)\s+do\s*$/) }
+      # mspec runs no quarantined example. A version_is block is kept: CRuby
+      # says whether its examples hold.
+      stack << { kind: "guard", desc: nil, befores: [], afters: [], skip: skip || s.start_with?("quarantine!") }
     when GUARD_LINE
       # mspec runs a guarded block where the lambda answers true (guard) or
       # false (guard_not) in the Ruby under test: the condition goes around

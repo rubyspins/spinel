@@ -69,7 +69,7 @@ BYDESIGN_NAMES = File.readlines(File.join(__dir__, "bydesign_names.txt"), chomp:
                      .reject { |l| l.empty? || l.start_with?("#") }.to_h { |n| [n, true] }.freeze
 
 results = ARGV[0] or abort "usage: gen_manifest.rb RESULTS_TSV"
-suite = File.basename(results)[/(language|core-[a-z]+)/, 1]
+suite = File.basename(results)[/(language|core-[a-z]+|library-[a-z0-9-]+)/, 1]
 
 # read as bytes: an ERROR row carries the last line the example printed,
 # which need not be valid in the locale's encoding (or in any)

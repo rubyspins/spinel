@@ -24,6 +24,13 @@ $(RUBYSPEC_DIR)/.pinned:
 # Module.new/def_method patterns the extractor can't project -- 53 of 54
 # extract as HARNESS-SKEW, leaving nothing to defend.)
 RUBYSPEC_SUITES := language core/array core/string core/hash core/integer core/range core/symbol core/float core/matchdata core/set core/math core/rational core/nil core/true core/false core/time core/proc core/regexp core/exception core/struct core/complex core/random
+# The standard library suites, for the packages Spinel bundles: measured and
+# gated by targets of their own, outside `make gate`. RUBYSPEC_LIBRARY_SUITES
+# names fewer: make rubyspec-library-gate RUBYSPEC_LIBRARY_SUITES=library/uri
+RUBYSPEC_LIBRARY_SUITES := library/digest library/net-http library/openssl library/securerandom library/uri library/zlib
+.PHONY: rubyspec-library rubyspec-library-gate
+rubyspec-library rubyspec-library-gate:
+	+@$(MAKE) --no-print-directory $(subst -library,,$@) RUBYSPEC_SUITES="$(RUBYSPEC_LIBRARY_SUITES)"
 
 # The driver's default PCH is for -O2, and --debug's -O0 includes -g.
 # Precompile once for the level run.sh will pass, after .written has
@@ -100,6 +107,13 @@ rubyspec-gate: $(SPINEL) $(RUBYSPEC_DIR)/.pinned | $(SPINEL_TIMEOUT) $(if $(filt
 	    echo "rubyspec-gate[$$d]: all $$(wc -l < build/rubyspec-gate-$$nm.list) expected-PASS examples still pass"; \
 	  fi; \
 	done; [ $$ok -eq 1 ]
+
+# extract.rb on small spec trees, each program run by CRuby alone.
+.PHONY: rubyspec-extract-test
+rubyspec-extract-test:
+	@r=$$(sh tools/gate-ruby) || { echo "rubyspec-extract-test: skipped (no Ruby 4.0 or later; set GATE_RUBY)"; exit 0; }; \
+	"$$r" tools/rubyspec/extract_test.rb
+gate-props: rubyspec-extract-test
 
 # ---- Optcarrot integration test ----
 # Forcing the small leaf methods inline is the default now; keep the knob so a
