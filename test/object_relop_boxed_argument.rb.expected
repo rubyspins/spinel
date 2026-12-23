@@ -1,0 +1,11 @@
+a < "b"
+(a <= "b") OR (c >= "b")
+a < nil
+(a <= nil) OR (c >= nil)
+a < 3
+(a <= 3) OR (c >= 3)
+a < 1.5
+(a <= 1.5) OR (c >= 1.5)
+a > "b"
+true
+true
