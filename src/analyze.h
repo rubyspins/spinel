@@ -302,6 +302,7 @@ extern int g_dump_load_record;   /* --dump-load-record */
    before p is UNKNOWN. A p with no point (a method body) asks as of the
    end of the load phase. */
 enum { ELAB_NO, ELAB_YES, ELAB_UNKNOWN };
+int elab_const_may_fall_out(Compiler *c, int node, int *inner, int *outer, int *inner_w, int *outer_w);
 /* (an answer of the method lookups that read an undef: the lookup stops
    there, the name is undefined: elab_main_singleton_at) */
 enum { ELAB_STOP = 3 };
@@ -474,6 +475,9 @@ static inline int const_recv_is_value(Compiler *c, int recv) {
    the tree or the keys change. */
 int const_writes_head(Compiler *c, const char *key);
 int const_writes_next(Compiler *c, int node);
+/* The one write of the constant `name`, a plain `name = v` or a top-level
+   path write, where the program writes the name once; -1 otherwise. */
+int const_writes_single(Compiler *c, const char *name);
 void const_writes_free(Compiler *c);
 /* What main's own singleton answers for `name` at p, ahead of Object's
    table: ELAB_YES with *out a program's `def self.m` (or alias) there, or
@@ -1333,6 +1337,14 @@ int elab_stamp_same(ElabStamp a, ElabStamp b);
 /* can the program run code the record has not seen: a load whose target
    it could not resolve (a computed path, a load the parse left)? */
 int elab_runs_unseen(Compiler *c);
+/* Does node n, which names load, require, require_relative or autoload,
+   surely not reach Kernel's method of the name nor hand its name on? A call
+   without a receiver or on self that finds its class's own def (the load
+   record's lr_own_file_load), and the Symbol an `alias` in such a class
+   takes as its old name, or a `private` or `private_class_method`, which
+   only hides a method, whose value is dropped. 0 where the record cannot
+   tell. */
+int elab_not_kernel_load(Compiler *c, int n);
 /* does the program define a method by a name the record cannot read (a
    define_method, alias_method or attr_* of a computed name, an eval of a
    String, a send of one of those)? *sends (when given) is set where a send
@@ -1416,6 +1428,9 @@ enum { ELAB_MIXBLK_NONE, ELAB_MIXBLK_NOW, ELAB_MIXBLK_UNPROVED };
 int elab_mixin_block_run(Compiler *c, const LrMixin *m);
 int elab_conditional_mixin_list(Compiler *c, const LrMixin *m);   /* the list a conditional include or prepend runs in, inside its body; -1 */
 int elab_mix_on_singleton(int kind);   /* an extend, or a prepend of the singleton class */
+/* Does class k's ancestry hold the builtin module named mod already apart from k's own include of it (Kernel under
+   Object, String's Comparable), so that the include changes no lookup, as CRuby skips it? */
+int comp_include_held(Compiler *c, int k, const char *mod);
 /* does a body of cls define name with a def of its own on its instance
    side, wherever in the body (under a condition, in a block), placed or
    not? */
@@ -2215,6 +2230,10 @@ int an_range_lit_may_open(Compiler *c, int rn);   /* a Range literal with a side
 int an_program_makes_open_range(Compiler *c);   /* the program may build an endless or beginless Integer Range */
 int an_poly_size_may_be_inf(Compiler *c, int recv);   /* a boxed receiver's size or count may be Infinity */
 int an_zero_arg_builtin_shadowed(Compiler *c, const char *name, int argc);
+/* Does a def's parameter list (its ParametersNode pn, -1 for none) take no
+   argument it must be given: no required or post-splat positional, no
+   required keyword? */
+int def_params_all_optional(const NodeTable *nt, int pn);
 int an_user_recv_defines_method(Compiler *c, const char *name);
 /* `<boxed>.binding.receiver` keeps the ordinary dispatch where a class of the
    program has a `binding` of its own: the fused read answers a Proc's

@@ -858,6 +858,7 @@ void comp_free(Compiler *c) {
   c->def_asked = NULL; c->ndef_asked = c->cdef_asked = 0;
   c->pres.names = NULL; c->pres.flags = NULL; c->pres.n = c->pres.cap = 0;
   c->pres.dyn = NULL; c->pres.ndyn = c->pres.cdyn = 0;
+  c->pres.removes_any = c->pres.removes_unbounded = 0;
   free(c->nil_fact);
   free(c->nil_elem_fact);
   free(c->scope_may_raise);
@@ -1449,8 +1450,7 @@ static int range_float_end_leaf(const VpLeaf *leaf, void *ud) {
   int id = leaf->node;
   if (nt_kind(nt, id) == NK_LocalVariableReadNode) {
     Scope *s = comp_scope_of(c, id);
-    const char *name = nt_str(nt, id, "name");
-    LocalVar *lv = s && name ? scope_local(s, name) : NULL;
+    LocalVar *lv = scope_local_node(nt, s, id);
     if (!lv || lv->range_float_end) return 1;
     LocalVar *src = range_param_source(c, s, lv);
     return src && src->range_float_end;
@@ -1468,9 +1468,9 @@ int range_may_end_float(Compiler *c, int node) {
   return node < 0 || for_each_value_position(c->nt, node, VPS_ALL | VP_WRITES, range_float_end_leaf, c);
 }
 
-/* Check whether local or parameter `nm` in scope `s` may be a Range. */
-static int local_slot_range_held(Compiler *c, Scope *s, const char *nm) {
-  LocalVar *lv = s && nm ? scope_local(s, nm) : NULL;
+/* Check whether local or parameter `sym` in scope `s` may be a Range. */
+static int local_slot_range_held(Compiler *c, Scope *s, SpSymId sym) {
+  LocalVar *lv = s && sym ? scope_local_sym(c->nt, s, sym) : NULL;
   if (!lv) return 0;
   /* (the marks are their scopes' slots: noted for infer_type's memo) */
   if (imemo_dep_on) imemo_dep_scope(lv->owner);
@@ -1483,7 +1483,7 @@ static int local_slot_range_held(Compiler *c, Scope *s, const char *nm) {
 /* Is node a read of a local or parameter that a Range was written into? */
 static int local_range_held(Compiler *c, int node) {
   if (node < 0 || nt_kind(c->nt, node) != NK_LocalVariableReadNode) return 0;
-  return local_slot_range_held(c, comp_scope_of(c, node), nt_str(c->nt, node, "name"));
+  return local_slot_range_held(c, comp_scope_of(c, node), nt_name_sym(c->nt, node));
 }
 
 /* The InstanceVariableWriteNodes of one name, in the table's order: an index by name, built again whenever a
@@ -1554,11 +1554,12 @@ static int range_never_held(const NodeTable *nt, int lit) {
   }
   return 1;
 }
-/* the position of local `vn` among sc's positional parameters, -1 for a local that is none */
-static int range_src_param(Scope *sc, const char *vn) {
-  LocalVar *plv = scope_local(sc, vn);
+/* the position of local `sym`/`vn` among sc's positional parameters, -1 for a local that is none */
+static int range_src_param(const NodeTable *nt, Scope *sc, SpSymId sym, const char *vn) {
+  if (!sc->name || sc->def_node < 0 || !sc->nparams) return -1;
+  LocalVar *plv = scope_local_sym(nt, sc, sym);
   int pi = -1;
-  if (plv && plv->is_param && sc->name && sc->def_node >= 0)
+  if (plv && plv->is_param)
     for (int k = 0; k < sc->nparams; k++)
       if (sc->pnames[k] && sp_streq(sc->pnames[k], vn)) { pi = k; break; }
   if (pi >= 0 && ((sc->rest_idx >= 0 && pi >= sc->rest_idx) || (sc->kwrest_idx >= 0 && pi >= sc->kwrest_idx))) pi = -1;
@@ -1582,12 +1583,13 @@ static void range_srcs_walk(Compiler *c, int node, int rel, VoMemo *seen, RangeS
     return;
   }
   else if (k == NK_LocalVariableReadNode) {
-    const char *vn = nt_str(nt, node, "name");
+    SpSymId vsym = nt_name_sym(nt, node);
+    const char *vn = nt_sym_cstr(nt, vsym);
     Scope *sc = vn ? comp_scope_of(c, node) : NULL;
     if (!sc) return;
     if (comp_scope_rest_param_is(sc, vn)) src = 1;   /* (its range_held mark) */
     else {
-      int si = (int)(sc - c->scopes), pi = range_src_param(sc, vn);
+      int si = (int)(sc - c->scopes), pi = range_src_param(nt, sc, vsym, vn);
       if (pi >= 0) {
         if (vo_seen_2d(seen, vo_key_param(si, pi), 0, 0)) return;
         const char *cnames[2] = { sc->name, sp_streq(sc->name, "initialize") ? "new" : NULL };
@@ -1732,16 +1734,17 @@ static int array_src_holds_range(VoWalk *w, Compiler *c, int recv, int depth) {
     return vo_pred_leave(vo_walk_memo(w), &fr, r);
   }
   if (rk == NK_LocalVariableReadNode) {
-    const char *vn = nt_str(nt, recv, "name");
+    SpSymId vsym = nt_name_sym(nt, recv);
+    const char *vn = nt_sym_cstr(nt, vsym);
     Scope *sc = vn ? comp_scope_of(c, recv) : NULL;
     if (!vn || !sc) return 0;
     if (comp_scope_rest_param_is(sc, vn)) {
-      if (bam_is_wrapper(c, sc->idx) || local_slot_range_held(c, sc, vn)) return 1;
+      if (bam_is_wrapper(c, sc->idx) || local_slot_range_held(c, sc, vsym)) return 1;
     }
     int si = (int)(sc - c->scopes);
     /* (a positional parameter of a method: the arguments its calls pass,
        an initialize's those of `new`) */
-    int pi = range_src_param(sc, vn);
+    int pi = range_src_param(nt, sc, vsym, vn);
     if (pi >= 0) {
       VoFrame pfr;
       VoProbe pp = vo_pred_enter(vo_walk_memo(w), vo_key_param(si, pi), depth, &pfr);
@@ -2392,6 +2395,20 @@ void comp_class_set_def(Compiler *c, int k, int node) {
 int comp_core_class(const Compiler *c, int k) {
   return k < 0 ? -1 : c->core_cls[k];
 }
+/* See compiler.h */
+const char *comp_queue_wrapper(const Compiler *c, int ci) {
+  const char *b = ci >= 0 && ci < c->nclasses ? queue_base_builtin(c->classes[ci].name) : NULL;
+  int def = b ? c->classes[ci].def_node : -1;
+  return def >= 0 && nt_file_tier(c->nt, (int)nt_int(c->nt, def, "node_file", 0)) == SP_LIB_BUILTIN ? b : NULL;
+}
+/* See compiler.h */
+int comp_queue_base(const Compiler *c, const char *builtin) {
+  for (int k = 0; builtin && k < c->nclasses; k++) {
+    const char *b = comp_queue_wrapper(c, k);
+    if (b && sp_streq(b, builtin)) return k;
+  }
+  return -1;
+}
 /* The class of a builtin's name, through its core slot; a name no slot
    has is looked up by name as before (#10793) */
 int comp_builtin_class_named(Compiler *c, const char *name) {
@@ -2467,10 +2484,13 @@ int comp_attr_ivar_index(ClassInfo *ci, const char *base) {
   return idx;
 }
 
+static unsigned g_ivar_gen = 0;
+unsigned comp_ivar_gen(void) { return g_ivar_gen; }
+
 int comp_ivar_intern(ClassInfo *ci, const char *name, int side) {
   int idx = comp_ivar_index(ci, name);
   if (idx >= 0) {
-    if (side & ~ci->ivar_side[idx]) { ci->ivar_side[idx] |= (unsigned char)side; comp_touch_class(ci->idx); }
+    if (side & ~ci->ivar_side[idx]) { ci->ivar_side[idx] |= (unsigned char)side; g_ivar_gen++; comp_touch_class(ci->idx); }
     return idx;
   }
   if (ci->nivars >= ci->civars) {
@@ -2485,6 +2505,7 @@ int comp_ivar_intern(ClassInfo *ci, const char *name, int side) {
   CLASS_IVAR_ARRAYS(ZERO_IVAR_ARR)
 #undef ZERO_IVAR_ARR
   ci->ivar_side[ci->nivars] = (unsigned char)side;
+  g_ivar_gen++;
   comp_touch_class(ci->idx);    /* a new ivar is a change of the table */
   return ci->nivars++;
 }
@@ -2512,6 +2533,7 @@ int comp_inst_ivar_count(const ClassInfo *ci) {
 
 /* Swap ivars a and b of ci with every per-ivar fact. */
 static void ivar_entry_swap(ClassInfo *ci, int a, int b) {
+  g_ivar_gen++;
   char *nm = ci->ivars[a]; ci->ivars[a] = ci->ivars[b]; ci->ivars[b] = nm;
 #define SWAP_IVAR_ARR(f, T) do { T *_p = (T *)ci->f, _t = _p[a]; _p[a] = _p[b]; _p[b] = _t; } while (0);
   CLASS_IVAR_ARRAYS(SWAP_IVAR_ARR)
@@ -3286,6 +3308,19 @@ int comp_chain_classes(Compiler *c, const char *name, int is_cm, int **out, int 
   return 1;
 }
 static const char *resolve_alias_side(Compiler *c, int class_id, const char *name, int *start_cls, int *builtin, int sg);
+static int chain_lookup(Compiler *c, int class_id, const char *name, int *def_class, int is_cm);
+/* `al#pf`, the proc form super asks for, where `al` is an alias of a method
+   under another name: that method's own proc form, or -1 */
+static int chain_lookup_alias_pf(Compiler *c, int class_id, const char *name, int *def_class, int is_cm) {
+  size_t n = strlen(name);
+  char base[256];
+  if (n < 4 || n - 3 >= sizeof base || strcmp(name + n - 3, "#pf") != 0) return -1;
+  memcpy(base, name, n - 3);
+  base[n - 3] = 0;
+  int m = chain_lookup(c, class_id, base, def_class, is_cm);
+  if (m < 0 || !c->scopes[m].pf_clone || !c->scopes[m].name || sp_streq(c->scopes[m].name, base)) return -1;
+  return c->scopes[m].pf_clone - 1;
+}
 static int chain_lookup_at(Compiler *c, int class_id, const char *name, int *def_class, int is_cm, int j) {
   int sid = class_id >= 0 && class_id < c->nclasses ? cmc_slot_at(j, is_cm) : -1;
   if (sid == -2) return -1;
@@ -3297,6 +3332,7 @@ static int chain_lookup_at(Compiler *c, int class_id, const char *name, int *def
     }
   }
   int start = class_id, mi = -1, dc = -1, bi = 0;
+  if ((mi = chain_lookup_alias_pf(c, class_id, name, def_class, is_cm)) >= 0) return mi;
   const char *rn = resolve_alias_side(c, class_id, name, &start, &bi, is_cm == 1 ? 1 : 2);
   /* an alias that captured a builtin's method names no method of the
      program's, whatever the class defines of that name later */
@@ -6839,9 +6875,10 @@ int comp_ret_next(const Compiler *c, int u) {
 /* The PRES_* facts of ivar name `ivn` (c->pres.names); comp_pres_note adds
    to them. */
 int comp_pres_flags(const Compiler *c, const char *ivn) {
+  int every = c->pres.removes_any ? PRES_REMOVED : 0;
   for (int i = 0; ivn && i < c->pres.n; i++)
-    if (sp_streq(c->pres.names[i], ivn)) return c->pres.flags[i];
-  return 0;
+    if (sp_streq(c->pres.names[i], ivn)) return c->pres.flags[i] | every;
+  return every;
 }
 void comp_pres_note(Compiler *c, const char *ivn, int flag) {
   if (!ivn) return;
@@ -7505,7 +7542,7 @@ int comp_toplevel_mod_defines(Compiler *c, int id, const char *name, int extend)
    at its hash, probing linearly, and is built by the first ask that wants
    it; an append adds to it, and the one removal (codegen's escape of a
    copied argument) drops it. */
-typedef struct ScopeLidx { const char *name; unsigned hash; int idx; } ScopeLidx;
+typedef struct ScopeLidx { const char *name; unsigned hash; SpSymId sym; int idx; } ScopeLidx;
 enum { SCOPE_LIDX_MIN = 4 };
 static void scope_lidx_add(Scope *s, int i) {
   const char *nm = s->locals[i].name;
@@ -7513,6 +7550,7 @@ static void scope_lidx_add(Scope *s, int i) {
   while (s->lidx[h].name) h = (h + 1) & m;
   s->lidx[h].name = nm;
   s->lidx[h].hash = h0;
+  s->lidx[h].sym = s->locals[i].name_sym;
   s->lidx[h].idx = i;
 }
 static void scope_lidx_build(Scope *s) {
@@ -7553,6 +7591,61 @@ LocalVar *scope_local(Scope *s, const char *name) {
   for (int i = 0; i < s->nlocals; i++) {
     const char *ln = s->locals[i].name;
     if (ln == name || (ln[0] == c0 && sp_streq(ln, name))) return &s->locals[i];
+  }
+  return NULL;
+}
+static void scope_sym_bind(const NodeTable *nt, Scope *s) {
+  if (s->lidx_nt) {
+    for (int i = 0; i < s->nlocals; i++) s->locals[i].name_sym = SP_SYM_NONE;
+    if (s->lidx)
+      for (int h = 0; h < s->lidx_cap; h++) s->lidx[h].sym = SP_SYM_NONE;
+  }
+  s->lidx_nt = nt;
+}
+/* Look up a local by its interned NodeTable SpSymId: uses the table's
+   precomputed FNV-1a hash and caches the matched SpSymId on the local and
+   hash-table slot so repeat lookups avoid both byte hashing and sp_streq. */
+LocalVar *scope_local_sym(const NodeTable *nt, Scope *s, SpSymId sym) {
+  if (!nt || !s || !sym || sym > (SpSymId)nt->sym_count) return NULL;
+  if (nt->has_nul_str) {
+    const char *nm = nt->sym_cstr[sym];
+    if (nt->sym_len[sym] != strlen(nm)) return scope_local(s, nm);
+  }
+  IMEMO_DEP_SCOPE(s->idx);
+  if (s->env_host) {
+    Scope *host = scope_env_owner(s, nt->sym_cstr[sym]);
+    if (host) return scope_local_sym(nt, host, sym);
+  }
+  if (!s->nlocals) return NULL;
+  if (s->lidx_nt != nt) scope_sym_bind(nt, s);
+  if (s->nlocals >= SCOPE_LIDX_MIN) {
+    if (!s->lidx || s->nlocals * 4 > s->lidx_cap) scope_lidx_build(s);
+    if (s->lidx) {
+      unsigned h0 = nt->sym_hash[sym], m = (unsigned)(s->lidx_cap - 1), h = h0 & m;
+      for (; s->lidx[h].name; h = (h + 1) & m) {
+        if (s->lidx[h].sym == sym) return &s->locals[s->lidx[h].idx];
+        if (!s->lidx[h].sym && s->lidx[h].hash == h0 && sp_streq(s->lidx[h].name, nt->sym_cstr[sym])) {
+          s->lidx[h].sym = sym;
+          s->locals[s->lidx[h].idx].name_sym = sym;
+          return &s->locals[s->lidx[h].idx];
+        }
+      }
+      return NULL;
+    }
+  }
+  const char *name = NULL;
+  char c0 = 0;
+  for (int i = 0; i < s->nlocals; i++) {
+    SpSymId ls = s->locals[i].name_sym;
+    if (ls == sym) return &s->locals[i];
+    if (!ls) {
+      if (!name) { name = nt->sym_cstr[sym]; c0 = name[0]; }
+      const char *ln = s->locals[i].name;
+      if (ln[0] == c0 && sp_streq(ln, name)) {
+        s->locals[i].name_sym = sym;
+        return &s->locals[i];
+      }
+    }
   }
   return NULL;
 }

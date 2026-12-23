@@ -1580,6 +1580,15 @@ static int infer_arysub_arg_call(Compiler *c, int id, TyKind rt, TyKind *out) {
    re-inferred with its receiver pinned to the embedded Array's kind, as a
    boxed receiver's face is, and the emitter re-enters the Array emitters under
    the same pin. A method whose answer is its receiver answers the instance. */
+/* May a String subclass's encode be read as the builtin: no method of the name outside the String subclasses, which
+   a reopened String or a module prepended to it could define */
+int comp_strsub_encode_builtin(Compiler *c) {
+  for (int s = an_scopes_named_first(c, "encode"); s >= 0; s = an_scopes_named_next(c, "encode", s)) {
+    const Scope *m = &c->scopes[s];
+    if (!m->is_cmethod && (m->class_id < 0 || !comp_ary_is_str(c, m->class_id))) return 0;
+  }
+  return 1;
+}
 int infer_arysub_call(Compiler *c, int id, TyKind *out) {
   if (!c->has_arysub) return 0;
   int recv = nt_ref(c->nt, id, "receiver");
@@ -1601,6 +1610,9 @@ int infer_arysub_call(Compiler *c, int id, TyKind *out) {
              /* String#+@, #-@ and #dedup, where no method of the program takes the
                 name: the receiver or a copy of its class */
              (hash == 2 && (comp_arysub_answer(c, id, hash) & BOPF_SELF_CLASS) && cplan_user(c, id).mi < 0) ||
+             /* String#encode answers a new instance of the receiver's class */
+             (hash == 2 && sp_streq(nt_str(c->nt, id, "name"), "encode") && cplan_user(c, id).mi < 0 &&
+              comp_strsub_encode_builtin(c)) ||
              (hash == 3 && comp_timesub_copy_name(c, nt_str(c->nt, id, "name")));
   TyKind r = TY_UNKNOWN;
   if (k != TY_UNKNOWN) {
@@ -2455,7 +2467,9 @@ int infer_poly_call(Compiler *c, int id, TyKind rt, TyKind *out) {
      type, which was the point. */
   if (recv >= 0 && rt == TY_POLY && sp_streq(name, "empty?") && argc == 0 &&
       !has_blk)
-    { *out = an_user_ret_disagrees(c, name, TY_BOOL) || cls_fact_may_ostruct(c, recv) ? TY_POLY : TY_BOOL; return 1; }
+    { int user = an_user_ret_disagrees(c, id, name, TY_BOOL) ||
+                 (!cplan_builtin_call(c, id) && cls_fact_may_ostruct(c, recv));
+      *out = user ? TY_POLY : TY_BOOL; return 1; }
   /* poly.merge(other) { |k, old, new| } -- a Hash reached through a container.
      The conflict-block form builds the same general boxed-key/value hash the
      blockless one does; without a type it stayed unresolved. */

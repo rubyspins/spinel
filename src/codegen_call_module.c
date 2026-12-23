@@ -149,7 +149,7 @@ static int emit_mod_simple_arm(Compiler *c, const ModArm *arm, const int *argv, 
 static void emit_spawn_fd_options(Buf *b, int tkv, int tfd, int tth, int topts, int town) {
   for (int i = 0; i < 3; i++) {
     buf_printf(b,
-      "{ sp_RbVal _t%d; sp_bool _t%d; int _prior; "
+      "{ sp_RbVal _t%d; sp_bool _t%d; int _prior; sp_RbVal _o = _t%d; int *_ow = _t%d; "
       "_t%d = sp_process_redirect_value(_t%d, %d, &_t%d, &_prior); "
       "if (_t%d) { if (_prior >= 0) sp_PolyArray_push(_t%d, _t%d->data[_prior]);\nelse { "
       "  sp_RbVal _v = _t%d; sp_process_fd_value_check(_v, _t%d); "
@@ -172,14 +172,17 @@ static void emit_spawn_fd_options(Buf *b, int tkv, int tfd, int tth, int topts, 
       "      sp_RbVal _fdv = _a->data[1]; "
       "      if (_fdv.tag == SP_TAG_SYM) { "
       "        if (_fdv.v.i == sp_sym_intern(\"out\")) { "
-      "          sp_PolyArray_push(_t%d, sp_box_int(1)); "
+      "          sp_process_child_fd_check(_o, 1, %d, _ow); sp_PolyArray_push(_t%d, sp_box_int(1)); "
       "        }\nelse if (_fdv.v.i == sp_sym_intern(\"err\")) { "
-      "          sp_PolyArray_push(_t%d, sp_box_int(2)); "
+      "          sp_process_child_fd_check(_o, 2, %d, _ow); sp_PolyArray_push(_t%d, sp_box_int(2)); "
+      "        }\nelse if (_fdv.v.i == sp_sym_intern(\"in\")) { "
+      "          sp_process_child_fd_check(_o, 0, %d, _ow); sp_PolyArray_push(_t%d, sp_box_int(0)); "
       "        }\nelse { "
       "          sp_process_spawn_fail(_t%d, \"ArgumentError\", \"wrong exec redirect\"); "
       "        } "
       "      }\nelse if (_fdv.tag == SP_TAG_INT) { "
-      "        sp_PolyArray_push(_t%d, sp_box_int((int)_fdv.v.i)); "
+      "        sp_process_fd_past_check(_fdv, _t%d, \"wrong exec redirect\"); "
+      "        sp_process_child_fd_check(_o, (int)_fdv.v.i, %d, _ow); sp_PolyArray_push(_t%d, sp_box_int((int)_fdv.v.i)); "
       "      }\nelse { "
       "        sp_process_spawn_fail(_t%d, \"ArgumentError\", \"wrong exec redirect\"); "
       "      } "
@@ -199,6 +202,8 @@ static void emit_spawn_fd_options(Buf *b, int tkv, int tfd, int tth, int topts, 
       "}}\nelse { sp_PolyArray_push(_t%d, sp_box_int(-1)); } }",
       tkv,
       tfd,
+      tth,
+      town,
       tkv,
       tth,
       i,
@@ -221,9 +226,15 @@ static void emit_spawn_fd_options(Buf *b, int tkv, int tfd, int tth, int topts, 
       topts,
       i,
       town,
+      i,
       topts,
+      i,
+      topts,
+      i,
       topts,
       town,
+      town,
+      i,
       topts,
       town,
       town,
@@ -1684,6 +1695,13 @@ int emit_io_select(Compiler *c, int argc, const int *argv, Buf *b) {
   buf_printf(b, "sp_io_select(_t%d, _t%d, _t%d, _t%d); })", arrays[0], arrays[1], arrays[2], timeout);
   return 1;
 }
+/* May a Math argument be a Bignum at run time? An Integer slot, a Float and
+   a Rational convert to a double in range; a Bignum or a boxed value may be
+   past it. */
+static int math_arg_may_be_big(Compiler *c, int node) {
+  Repr r = repr_of(c, node);
+  return r.big || r.as_ty == TY_POLY;
+}
 
 int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
   /* StringIO is a native-bound package class; .open is Ruby in the package. */
@@ -2103,6 +2121,18 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
            sub-expression that hoists (an array-literal builder for `[..].max`)
            writes to g_pre AHEAD of this declaration rather than inline into
            the middle of it (#2453). */
+        if (math_arg_may_be_big(c, argv[0]) || math_arg_may_be_big(c, argv[1])) {
+          /* a Bignum past a Float's range is split, not read as Infinity */
+          for (int i = 0; i < 2; i++) {
+            Buf av; memset(&av, 0, sizeof av); emit_boxed(c, argv[i], &av);
+            emit_indent(g_pre, g_indent);
+            buf_printf(g_pre, "sp_RbVal _t%d = %s; ", i ? t1 : t0, av.p ? av.p : "sp_box_nil()"); free(av.p);
+            emit_gc_root_tmp(c, TY_POLY, i ? t1 : t0, g_pre);
+            buf_puts(g_pre, "\n");
+          }
+          buf_printf(b, "sp_poly_math_log_base(_t%d, _t%d)", t0, t1);
+          return 1;
+        }
         Buf a0; memset(&a0, 0, sizeof a0); emit_math_arg(c, argv[0], &a0);
         emit_indent(g_pre, g_indent);
         buf_printf(g_pre, "sp_float _t%d = %s;\n", t0, a0.p ? a0.p : "0"); free(a0.p);
@@ -2137,6 +2167,10 @@ int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, c
     }
     BopMathOp mop = bop_math_lookup(name, argc);
     const char *mfn = mop != BMATH_NONE ? bop_math_c_fn(mop) : NULL;
+    if ((mop == BMATH_LOG || mop == BMATH_LOG2 || mop == BMATH_LOG10) && math_arg_may_be_big(c, argv[0])) {
+      buf_printf(b, "sp_poly_math_%s(", name); emit_boxed(c, argv[0], b); buf_puts(b, ")");
+      return 1;
+    }
     if (mfn) {
       buf_printf(b, "%s(", mfn);
       emit_math_arg(c, argv[0], b);
@@ -3034,7 +3068,23 @@ int emit_call_enum_random_arms(Compiler *c, int id, Buf *b, const NodeTable *nt,
       if (emit_mod_simple_arm(c, arm, argv, b)) return 1;
       switch (arm->op) {
       case RNDCOP_RAND:
-        if (argc >= 1 && repr_as_ty(c, argv[0]) == TY_FLOAT) {
+        /* Random.rand(*a): none or one, by the list's length (the reopened class's call kept the splat) */
+        if (argc == 1 && nt_kind(nt, argv[0]) == NK_SplatNode) {
+          buf_puts(b, "({ ");
+          int tf = emit_bm_flat_args(c, argv, argc, b);
+          Buf rv; memset(&rv, 0, sizeof rv);
+          buf_printf(&rv, "(_t%d->len > 1 ? (sp_raise_cls(\"ArgumentError\", sp_sprintf(\"wrong number of arguments "
+                          "(given %%lld, expected 0..1)\", (long long)_t%d->len)), sp_box_nil()) : "
+                          "_t%d->len ? sp_rand_poly(sp_random_default_get(), sp_PolyArray_get(_t%d, 0), 0) : "
+                          "sp_box_float(sp_Random_rand_float(sp_random_default_get())))", tf, tf, tf, tf);
+          Repr rkr = repr_of(c, id);
+          buf_puts(b, " ");
+          if (rkr.kind == RK_BOXED || rkr.as_ty == TY_UNKNOWN) buf_puts(b, rv.p);
+          else emit_unbox_text(c, rkr.as_ty, rv.p, b);
+          buf_puts(b, "; })");
+          free(rv.p);
+        }
+        else if (argc >= 1 && repr_as_ty(c, argv[0]) == TY_FLOAT) {
           buf_puts(b, "sp_Random_rand_float_bound(sp_random_default_get(), ");
           emit_expr(c, argv[0], b); buf_puts(b, ")");
         }

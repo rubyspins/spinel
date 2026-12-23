@@ -748,6 +748,10 @@ int node_may_reassign_state(Compiler *c, int id);
 int subtree_may_run_proc(Compiler *c, int id);
 /* a builtin reading a value of kind t runs no program code */
 int ty_runs_no_code(TyKind t);
+/* the match a gsub or a scan with a block leaves in the registers
+   (codegen_iter.c) */
+void emit_kept_match(int t, Buf *b);
+void emit_scan_kept_match(int t, Buf *b, char *end, size_t n);
 /* a watched scan's handle and length before its loop, and
    the loop step that raises "string modified" (codegen_iter.c) */
 void emit_scan_rtcheck_open(Compiler *c, int id, int recv, Buf *pre, int indent, char *step, size_t n);
@@ -1182,7 +1186,6 @@ void unit_pragma_reset(Buf *dst);
    path relative to the main file's directory, so the key does not change
    with how the main file was spelled on the command line. */
 void unit_file_key(const NodeTable *nt, int node, char *out, size_t sz);
-enum { SP_OUT_PATH_MAX = 4352 };   /* the room a mapped path is written into */
 /* a source path as the C writes it: a leading --file-prefix-map OLD made NEW (buf holds the result when one is) */
 const char *codegen_out_path(const char *path, char *buf, size_t sz);
 
@@ -1876,6 +1879,7 @@ void emit_inline_match_frame(Compiler *c, Scope *m, InlineMatchFrame frame, Buf 
    caller's registers) */
 int inline_block_re_frame(int blk);
 int subtree_touches_match_regs(Compiler *c, int id);
+int block_may_set_match(Compiler *c, int block);
 int subtree_reads_match_regs(Compiler *c, int id);
 int args_perform_match(Compiler *c, const int *argv, int argc);
 int ensure_region_has_retval(void);
@@ -1902,6 +1906,7 @@ void emit_proc_call_args(Compiler *c, int call, int argc, const int *argv, Buf *
 /* the rooted holder of a by-value struct's box handed to a Proc, and the box
    written through it (codegen_call.c) */
 int proc_arg_box_hold(Compiler *c, TyKind at, Buf *decl, int indent);
+void emit_proc_arg_boxed_h(Compiler *c, TyKind at, int at_h, const char *tn, int hold, Buf *b);   /* at_h: a String is the handle */
 void emit_proc_arg_boxed(Compiler *c, TyKind at, const char *tn, int hold, Buf *b);
 int call_args_need_spread(const NodeTable *nt, const int *argv, int argc);
 int emit_spread_args(Compiler *c, const int *argv, int argc);
@@ -2981,7 +2986,7 @@ TyKind ffi_spec_to_ty(const char *spec);
 TyKind ffi_ret_to_ty(const char *spec);
 int ffi_int64_boxes(const char *spec);
 int range_float_begin(Compiler *c, int recv);
-void emit_block_param_from_boxed(Compiler *c, const char *pname, TyKind pt, const char *src, Buf *b);
+void emit_block_param_from_boxed(Compiler *c, const char *pname, TyKind pt, const char *src, const LocalVar *lv, Buf *b);
 int emit_rest_pack_kwh(Compiler *c, int from, int pos_argc, const int *argv, int kwh, Buf *b);
 void emit_rest_pack_typed(Compiler *c, TyKind at, int from, int pos_argc, const int *argv, Buf *b);
 /* Hold a call's fresh rest array `text` in a temp declared and rooted in the

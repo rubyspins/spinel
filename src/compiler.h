@@ -250,6 +250,7 @@ typedef struct {
   char *wname;      /* (a parameter) the name the program wrote where a pass renamed it
                        (nt_wname of its node), NULL when that is `name`; lv_wname */
   SP_TY_FIELD TyKind type; /* written by the local slot setters */
+  SpSymId name_sym; /* cached SpSymId of `name` in Scope.lidx_nt (SP_SYM_NONE until matched) */
   SlotWhy why;      /* how `type` came to be untyped, if it is */
   int last_src;     /* the node whose value last set `type` while it was concrete; -1 = none */
   int gc_root;      /* scratch during analysis; rooting is type-derived in codegen */
@@ -449,6 +450,7 @@ typedef struct {
                       slot has a presence flag (cst_NAME__set) that every
                       assignment sets and every read, defined?, const_defined?
                       and const_get tests (analyze_const.c) */
+  int const_removed; /* (consts) a remove_const takes it away: flagged whatever its type */
   int const_lit;   /* (consts) 1 + the Integer or Float literal node the
                       constant's only write assigns, or 0: a read emits the
                       literal rather than loading the slot (analyze_const.c) */
@@ -930,8 +932,9 @@ typedef struct {
 
   LocalVar *locals; /* params + body locals */
   int nlocals, clocals;
-  struct ScopeLidx *lidx; /* scope_local's open-addressing index storing (name, hash, idx)
+  struct ScopeLidx *lidx; /* scope_local's open-addressing index storing (name, hash, sym, idx)
                              inline to avoid chasing cold LocalVar structs on probe misses */
+  const NodeTable *lidx_nt; /* NodeTable whose SpSymIds are cached in locals[].name_sym and lidx[].sym */
   int lidx_cap;     /* a power of two, at least 4 * nlocals */
 } Scope;
 
@@ -1425,7 +1428,7 @@ typedef struct { char *mod; char *val; } FfiSource;  /* ffi_source inline C tran
 
 typedef struct { char *name, *init; int slots, constants; } CextExtension;
 typedef struct { char *key; int kind, argc, node; } CextStub;
-typedef struct { char *path; int module, extension, allocator, site; } CextClass;   /* site: the declaring call */
+typedef struct { char *path; int module, extension, allocator, site; char *alias; } CextClass;   /* site: the declaring call; alias: the name the bridge asks for a Struct by */
 
 /* One `native_func` declaration (typed static binding to carried C). Unlike
    FfiFunc, arg/ret specs are the spinel type language ("any"/"string"/"int"/
@@ -1594,6 +1597,7 @@ typedef struct {
      1 no, 2 yes; rebuilt when the node table grew */
   unsigned char *send_param_memo; int send_param_memo_n, send_param_memo_nodes;
   int *nscope;      /* [node_cap] node id -> owning scope index */
+  int riv_nodes, riv_classes, riv_result;   /* range_may_write_ivar, kept */
   /* [ts_site_cap] call node id -> 1 + the type clone it binds
      (make_type_clones, read by call_target), 0 for none */
   int *ts_site;
@@ -2141,6 +2145,7 @@ typedef struct {
   /* an ivar of a builtin value can be written (desugar_builtin_ivars): a
      reflective read, list or copy of an Array, a Hash or a Random asks the
      runtime's map (sp_bivar_*), and the boxed set gains its builtin arm */
+  int ivar_remove_named_made;   /* codegen wrote sp_ivar_remove_named */
   int bivar_table;
   /* per-arm facts (#7483, analyze_arm.c): a block's body typed under one
      arm's type for its first parameter, recorded once by the analysis */
@@ -2160,6 +2165,8 @@ typedef struct {
     unsigned char *flags;
     int n, cap;
     int any;
+    int removes_any;   /* a remove_instance_variable of a computed name: PRES_REMOVED of every name */
+    int removes_unbounded;   /* one of them has a receiver whose classes can't be bounded */
     int *dyn;
     int ndyn, cdyn;
     int seen;
@@ -2512,6 +2519,7 @@ typedef struct {
   int rf_on;
   RfEnv *rf_envs;
   int nrf_envs, crf_envs;
+  unsigned char class_cmp_held;  /* class_compare_overridden's one result: 0 not asked, 1 no, 2 yes */
 } Compiler;
 /* analyze_pass.c: a loop of the fixpoint that reads the container walks' typed answers past their generation.
    begin and iter answer and take whether it does; exit answers 1 where the loop may end, 0 where what it read
@@ -2762,6 +2770,11 @@ int    comp_toplevel_mod_defines(Compiler *c, int id, const char *name, int exte
 
 /* Locals within a scope. */
 LocalVar *scope_local(Scope *s, const char *name);
+LocalVar *scope_local_sym(const NodeTable *nt, Scope *s, SpSymId sym);
+static inline LocalVar *scope_local_node(const NodeTable *nt, Scope *s, int id) {
+  SpSymId sym = nt_name_sym(nt, id);
+  return (s && sym) ? scope_local_sym(nt, s, sym) : NULL;
+}
 
 /* The slot-widening idiom, recorded: unify `t` (the type of `node`'s value)
    into `lv`, answer whether it changed, and note the why when the slot
@@ -2984,6 +2997,8 @@ int        comp_class_mangled_name_exists(Compiler *c, const char *mangled); /* 
 /* The first-created class for a CORE_* slot, -1 if no class has been made
    or the slot is negative. */
 int        comp_core_class(const Compiler *c, int k);   /* CORE_* or a negative slot; -1 if none */
+const char *comp_queue_wrapper(const Compiler *c, int ci);   /* the builtin a class of builtins/queue.rb stands under; NULL for another class, one of the program's by that name too */
+int        comp_queue_base(const Compiler *c, const char *builtin);   /* the class of builtins/queue.rb under Queue or SizedQueue; -1 if the file is not loaded */
 /* Core slot of the class-object method this definition replaces, or -1. */
 int        comp_replaced_class_core(Compiler *c, const Scope *s, const char *name);
 int        comp_builtin_class_named(Compiler *c, const char *name);   /* by core slot, else by name */
@@ -3240,6 +3255,7 @@ void       comp_class_shape_changed(void);
 /* ... and how many times it has: a memo over the chain's answers stamps it. */
 unsigned   comp_class_shape_gen(void);
 unsigned   comp_locals_gen(void);
+unsigned   comp_ivar_gen(void);
 int        comp_scope_moving(void);   /* a scope is moved for an instance_exec block right now */
 /* Find the class (singleton) method scope for class_id + name, or -1 (no chain). */
 int        comp_cmethod_in_class(Compiler *c, int class_id, const char *name);
@@ -3370,6 +3386,7 @@ int        comp_arysub_kernel_array(Compiler *c, int id);
 int        comp_array_method_name(const char *n);
 /* the class chain of cid embeds a Hash, not an Array */
 int        comp_ary_is_hash(Compiler *c, int cid);
+int        comp_strsub_encode_builtin(Compiler *c);
 int        comp_ary_is_str(Compiler *c, int cid);
 int        comp_ary_is_time(Compiler *c, int cid);
 int        comp_ary_is_range(Compiler *c, int cid);

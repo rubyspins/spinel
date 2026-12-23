@@ -83,6 +83,11 @@ int local_sole_range_shape(Compiler *c, int recv);
 int local_sole_range_scoped(Compiler *c, int recv);  /* ...passing over same-name locals of scopes that cannot reach it */
 int const_array_elems_all_int_array(Compiler *c, const char *cname);
 int *an_parent_map(const NodeTable *nt);
+/* May the object const_get call `id` answers be changed or handed on to code that changes it (analyze_desugar_sce.c)?
+   `par` is the parent map of the whole table. */
+int sce_const_get_kept(const NodeTable *nt, const int *par, int id);
+/* Does the program define a const_get of its own? */
+int sce_const_get_defined(const NodeTable *nt);
 int ll_frame_def(const NodeTable *nt, const int *parent, int node);   /* the def whose $_ node reaches, -1 for the top level (analyze_desugar.c) */
 /* (borrowed: an edit that changes the table's version or count, followed by
    another ask, frees it; see analyze_util.c) */
@@ -255,7 +260,7 @@ int an_poly_raw_argc(const char *name);
 /* 1 when a user class defines `name` as an instance method whose return is not
    `want`: the poly dispatch accumulates its arm beside the builtin ones in one
    C temp, so the call must be typed for what both can hold. */
-int an_user_ret_disagrees(Compiler *c, const char *name, TyKind want);
+int an_user_ret_disagrees(Compiler *c, int id, const char *name, TyKind want);
 /* str.unpack(fmt): can the Integer Array its literal format answers hold a
    nil (a counted directive past the end of the String)? */
 int an_unpack_lit_may_pad(const NodeTable *nt, int arg);
@@ -1075,6 +1080,7 @@ int desugar_value_callable_forwards(Compiler *c);
 int an_range_fwd_branch(Compiler *c, int id);
 int desugar_blockless_enum_chain(Compiler *c);
 int desugar_root_scoped_constants(Compiler *c);
+void desugar_reopened_builtin_constants(Compiler *c);
 const char *errno_canonical_name(const char *n);   /* analyze_util.c */
 int errno_const_listed(const char *n);   /* analyze_util.c: Errno::N is a CRuby Errno constant */
 const char *const_node_errno_name(Compiler *c, int v);   /* analyze_util.c: Errno::N path to static name */
@@ -1627,6 +1633,7 @@ int disp_raise_arity_text(Compiler *c, int given, const char *count);
 int an_builtin_keyword_hash(NodeTable *nt, const char *name, int hash);
 const char *an_builtin_one_keyword(const char *name, const char **default_kind);
 int disp_cell_test(NodeTable *nt, const char *sel, int val, int then, int els);
+int disp_cell_and(NodeTable *nt, int pred, const char *sel, int val);
 int disp_raise_no_method_self(Compiler *c, const char *name, const char *head, int inst, int ar, int vcall);
 int disp_super_call(NodeTable *nt, int ar, int blk);
 /* Why a call runs method_missing, the reason BasicObject#method_missing tells its error by (sp_exc_mm_why,
@@ -1735,8 +1742,10 @@ int desugar_builtin_reopen_self_calls(Compiler *c);
 int desugar_builtin_reopen_methods(Compiler *c);
 int desugar_object_method_builtin_overrides(Compiler *c);
 int desugar_body_ivars(Compiler *c);
+void body_ivars_restore(NodeTable *nt, int node);
 int desugar_const_ivar_access(Compiler *c);
 int desugar_class_eval_ivars(Compiler *c);
+int node_in_rebound_block(Compiler *c, int node);
 int cev_body_has_own_ivar(Compiler *c, int body);
 int desugar_builtin_ivars(Compiler *c);
 int desugar_builtin_ivars_subclasses(Compiler *c);

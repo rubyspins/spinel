@@ -1027,6 +1027,26 @@ ext-test: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SP_RT_PIC_LIB) $(SP_RT_MT_PIC
 	  else echo "ext-test: FAIL (--ext-class keyword host C did not compile)"; sed -n 1,6p "$$tmp/cc.err"; ok=0; fi; \
 	fi; \
 	if [ $$ok -eq 1 ]; then \
+	  if ! $(SPINEL) test/ext/methods_rec.rb -c --no-line-map --ext-init Init_ext_methods_rec \
+	      --ext-class all -o "$$tmp/k.c" >/dev/null 2>&1; then \
+	    echo "ext-test: FAIL (--ext-class record emission)"; ok=0; \
+	  elif $(CC) -O1 -w $(PLATFORM_FLAGS) -Ilib -I"$$tmp" test/ext/methods_rec_host.c "$$tmp/k.c" $(SP_RT_LIB) $(LDFLAGS) $(PLATFORM_LIBS) -lm -o "$$tmp/rechost" 2>"$$tmp/cc.err"; then \
+	    "$$tmp/rechost" > "$$tmp/out" 2>&1; rc=$$?; \
+	    cmp -s "$$tmp/out" test/ext/expected_methods_rec && [ $$rc -eq 0 ] || { echo "ext-test: FAIL (--ext-class record host output mismatch, or status $$rc)"; diff -u test/ext/expected_methods_rec "$$tmp/out" || true; ok=0; }; \
+	    SPINEL_GC_STRESS=1 "$$tmp/rechost" > "$$tmp/out" 2>&1; rc=$$?; \
+	    cmp -s "$$tmp/out" test/ext/expected_methods_rec && [ $$rc -eq 0 ] || { echo "ext-test: FAIL (--ext-class record host output mismatch under GC stress, or status $$rc)"; diff -u test/ext/expected_methods_rec "$$tmp/out" || true; ok=0; }; \
+	  else echo "ext-test: FAIL (--ext-class record host C did not compile)"; sed -n 1,6p "$$tmp/cc.err"; ok=0; fi; \
+	fi; \
+	if [ $$ok -eq 1 ]; then \
+	  if ! $(SPINEL) test/ext/freeze_guard.rb -c --no-line-map --ext-init Init_ext_freeze \
+	      --ext-entry ExtFreeze.both,ExtFreeze.hit,ExtFreeze.touch --ext-class ExtFreeze::In -o "$$tmp/fz.c" >/dev/null 2>&1; then \
+	    echo "ext-test: FAIL (--ext-class freeze emission)"; ok=0; \
+	  else for k in In Out; do \
+	    awk "/sp_$${k}_bump\(sp_$${k} \*self\) \{/,/^}/" "$$tmp/fz.c" | grep -Fq sp_gc_is_frozen || \
+	      { echo "ext-test: FAIL (a store of $$k does not ask the frozen bit a host can set)"; ok=0; }; \
+	  done; fi; \
+	fi; \
+	if [ $$ok -eq 1 ]; then \
 	  if ! $(SPINEL) test/ext/unreached_return.rb -c --no-line-map --ext-init Init_ext_unreached \
 	      --ext-entry ExtUnreached.mk,ExtUnreached.add,ExtUnreached.open_ids -o "$$tmp/u.c" >/dev/null 2>&1; then \
 	    echo "ext-test: FAIL (unreached_return emission)"; ok=0; \
@@ -1059,6 +1079,31 @@ ext-test: $(SPINEL) $(SP_RT_LIB) $(SP_RT_MT_LIB) $(SP_RT_PIC_LIB) $(SP_RT_MT_PIC
 	    printf '1\n2\n' | cmp -s - "$$tmp/out" && [ $$rc -eq 0 ] || \
 	      { echo "ext-test: FAIL (const_recv_waits host output mismatch, or status $$rc)"; cat "$$tmp/out"; ok=0; }; \
 	  else echo "ext-test: FAIL (const_recv_waits host C did not compile)"; sed -n 1,6p "$$tmp/cc.err"; ok=0; fi; \
+	fi; \
+	if [ $$ok -eq 1 ]; then \
+	  if ! $(SPINEL) test/ext/copy_hook.rb -c --no-line-map --ext-init Init_ext_copy \
+	      --ext-entry ExtCopy.basket,ExtCopy.crate --ext-class all -o "$$tmp/cp.c" >/dev/null 2>&1; then \
+	    echo "ext-test: FAIL (--ext-class copy hook emission)"; ok=0; \
+	  elif ! grep -Fq 'SP_INSTALL_HOOK(sp_user_init_copy_hook' "$$tmp/cp.c"; then \
+	    echo "ext-test: FAIL (a host's dup would not run initialize_copy)"; ok=0; \
+	  else for k in Basket Crate; do \
+	    awk '/^static void sp_user_init_copy_dispatch\(.*\{/,/^}/' "$$tmp/cp.c" | grep -Eq "sp_$${k}[A-Za-z_]*initialize_copy" || \
+	      { echo "ext-test: FAIL (the copy hook leaves out $$k)"; ok=0; }; \
+	  done; fi; \
+	  if ! $(SPINEL) test/ext/copy_hook_alias.rb -c --no-line-map --ext-init Init_ext_copya \
+	      --ext-entry ExtCopyAlias.tray --ext-class all -o "$$tmp/cpa.c" >/dev/null 2>&1; then \
+	    echo "ext-test: FAIL (--ext-class emission of an aliased copy hook)"; ok=0; \
+	  elif ! grep -Eq 'case [0-9]+: sp_Tray_copy_from\(' "$$tmp/cpa.c"; then \
+	    echo "ext-test: FAIL (a host's dup would not run an aliased initialize_copy)"; ok=0; \
+	  fi; \
+	  if ! $(SPINEL) test/ext/copy_hook_object.rb -c --no-line-map --ext-init Init_ext_copyo \
+	      --ext-entry ExtCopyObject.bin --ext-class all -o "$$tmp/cpo.c" >/dev/null 2>&1; then \
+	    echo "ext-test: FAIL (--ext-class emission of a copy hook of Object)"; ok=0; \
+	  elif ! grep -Fq 'SP_INSTALL_HOOK(sp_user_init_copy_hook' "$$tmp/cpo.c"; then \
+	    echo "ext-test: FAIL (a host's dup would not run the initialize_copy of Object)"; ok=0; \
+	  elif ! $(CC) -O0 -w $(PLATFORM_FLAGS) -Ilib -I"$$tmp" -c "$$tmp/cpo.c" -o "$$tmp/cpo.o" 2>"$$tmp/cc.err"; then \
+	    echo "ext-test: FAIL (the copy hook of Object did not compile)"; sed -n 1,6p "$$tmp/cc.err"; ok=0; \
+	  fi; \
 	fi; \
 	if [ $$ok -eq 1 ]; then \
 	  if ! $(SPINEL) test/ext/typed_untyped_new.rb -c --no-line-map --ext-init Init_ext_tu \
@@ -1418,6 +1463,19 @@ cli-opts-test: $(SPINEL) $(SPINEL_TIMEOUT)
 	  { echo "cli-opts-test: FAIL (--file-prefix-map left a path under OLD in the C)"; grep -nF "$$fr" "$$tmp/fpm1.c" | sed -n 1,3p; ok=0; }; \
 	if $(SPINEL) --file-prefix-map=noequals "$$fr/main.rb" -c -o "$$tmp/fpm2.c" >/dev/null 2>&1; then \
 	  echo "cli-opts-test: FAIL (--file-prefix-map without OLD=NEW was accepted)"; ok=0; fi; \
+	for d in a bbbbbbbb; do mkdir -p "$$tmp/fpmr/$$d/p"; \
+	  printf 'require "date"\nrequire_relative "h"\np Date.new(2024, 1, 2).to_s, __FILE__, __dir__, H.at, proc {}.source_location\n' > "$$tmp/fpmr/$$d/p/main.rb"; \
+	  printf 'module H\n  def self.at = [__FILE__, __LINE__]\nend\n' > "$$tmp/fpmr/$$d/p/h.rb"; done; \
+	fra=$$(cd "$$tmp/fpmr/a/p" && pwd -P); frb=$$(cd "$$tmp/fpmr/bbbbbbbb/p" && pwd -P); \
+	for g in "" --debug; do \
+	  for d in a b; do if [ $$d = a ] ; then r=$$fra; else r=$$frb; fi; \
+	    (cd "$$r" && $(CURDIR)/$(SPINEL) $$g --file-prefix-map "$$r=/src" --file-prefix-map "$(CURDIR)=/spinel" "$$r/main.rb" -c -o "$$tmp/fpmr/$$d.c" >/dev/null 2>&1 && \
+	     $(CURDIR)/$(SPINEL) $$g --file-prefix-map "$$r=/src" --file-prefix-map "$(CURDIR)=/spinel" "$$r/main.rb" -o "$$tmp/fpmr/$$d.bin" >/dev/null 2>&1); done; \
+	  cmp -s "$$tmp/fpmr/a.c" "$$tmp/fpmr/b.c" && ! grep -qF "$(CURDIR)" "$$tmp/fpmr/a.c" || \
+	    { echo "cli-opts-test: FAIL (the C of a program in two directories under --file-prefix-map $$g differs, or has a path under OLD)"; ok=0; }; \
+	  if [ "$$(uname -s)" = Darwin ]; then [ -x "$$tmp/fpmr/a.bin" ] && [ -x "$$tmp/fpmr/b.bin" ]; \
+	  else cmp -s "$$tmp/fpmr/a.bin" "$$tmp/fpmr/b.bin" && ! grep -qF "$$tmp" "$$tmp/fpmr/a.bin"; fi || \
+	    { echo "cli-opts-test: FAIL (a program built from two directories under --file-prefix-map $$g gave other bytes, or a path under OLD)"; ok=0; }; done; \
 	mkdir -p "$$tmp/vgem/lib/vgem"; root=$$(cd "$$tmp/vgem" && pwd -P); \
 	printf 'a\000b' > "$$root/data"; echo old > "$$root/live"; \
 	printf 'module VGem\n  TEXT = File.read(File.expand_path("../../data", __dir__))\nend\n' > "$$root/lib/vgem/text.rb"; \

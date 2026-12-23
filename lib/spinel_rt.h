@@ -568,15 +568,18 @@ static inline sp_float sp_math_gamma(sp_float x){if(x<0.0&&x==floor(x))sp_raise_
 sp_int sp_process_spawn(sp_RbVal cmd, sp_RbVal args, sp_RbVal opts);
 sp_RbVal sp_process_redirect_value(sp_RbVal opts, int slot, sp_bool *found, int *prior);   /* lib/sp_poly_cold.c: needs this header's Hash walk */
 sp_RbVal sp_process_redirect_past_std(sp_RbVal opts);   /* lib/sp_poly_cold.c: the descriptors past 2, slot 10 of the options array */
-void sp_process_fd_range_box(sp_RbVal v);   /* lib/sp_poly_cold.c: a Bignum as a descriptor is CRuby's RangeError */
 int sp_process_open_redirect_array(sp_RbVal v, int slot, int *owned);   /* lib/sp_poly_cold.c: `out: [path, mode, perm]` */
 int sp_process_open_redirect_flags(const char *path, int flags, int perm, int slot, int *owned);
 void sp_system_env_check(sp_RbVal env);   /* raises as system would, before argv is built */
 int sp_system_prog_env_args(sp_RbVal env, const char *prog, int argc, const char *const *argv);   /* lib/sp_process.c: prog NULL unless system([program, argv0], ...); env nil for none */
 void sp_process_exec(sp_RbVal cmd, sp_RbVal args, sp_RbVal opts);   /* lib/sp_process.c: Kernel#exec, with spawn's options */
 int sp_process_open_redirect(const char *path, int slot, int *owned);
+void sp_process_fd_past_check(sp_RbVal v, int *owned, const char *beyond);   /* lib/sp_poly_cold.c: as below, with the ArgumentError message of the position */
+void sp_process_child_fd_check(sp_RbVal opts, int n, int slot, int *owned);   /* lib/sp_poly_cold.c: [:child, n] for a standard slot names a descriptor the options redirect */
 void sp_process_fd_value_check(sp_RbVal v, int *owned);   /* lib/sp_poly_cold.c: an Integer past a C int as a redirect value raises after the spawn's copies are released */
 int sp_process_io_fileno(void *f, int *owned);   /* lib/sp_poly_cold.c: the descriptor of an IO redirect; a closed IO releases the spawn's copies before it raises */
+extern SP_TLS int sp_process_dup_floor;   /* lib/sp_process.c: the lowest descriptor sp_process_dup_std copies to */
+extern SP_TLS int sp_process_named[64], sp_process_nnamed;   /* the descriptors the options name */
 int sp_process_dup_std(int fd, int slot, int *owned);   /* lib/sp_process.c: a copy of this process's descriptor fd for a redirect slot, closed with the call */
 SP_NORETURN void sp_process_spawn_fail(int *owned, const char *cls, const char *msg);
 sp_PolyArray *sp_process_waitpid2(sp_int pid);
@@ -3476,6 +3479,11 @@ static SP_INLINE sp_String *sp_poly_arg_str_handle(sp_RbVal v) {
    would answer "" for it. */
 static SP_INLINE sp_String *sp_poly_param_strbuf(sp_RbVal v) {
   if (v.tag == SP_TAG_OBJ && v.cls_id >= 0 && !sp_rbval_is_string(v)) return sp_poly_arg_str_obj(v);
+  /* (a builtin value that is not a String, an Integer or a Symbol, has no
+     #to_str but a program's at the roots: sp_poly_arg_str_chk_slow calls that
+     one or raises CRuby's TypeError, where sp_poly_as_strbuf would answer "") */
+  if (SP_UNLIKELY(!sp_rbval_is_string(v) && !sp_poly_nil_p(v)))
+    return sp_String_new(sp_poly_arg_str_chk_slow(v));
   return sp_poly_as_strbuf(v);
 }
 /* An ENV argument uses the original String or its implicit conversion. */
@@ -4255,6 +4263,11 @@ static SP_O0_INLINE SP_UNUSED sp_bool sp_srange_cover_poly(sp_RbVal recv, sp_RbV
   if (!r.last) return !(!o.last && r.excl && !o.excl);
   if (!o.last) return 0;
   int d = sp_str_cmp_bytes(sp_srange_last(o), sp_srange_last(r));
+  /* (an excluded end past ours: the last String the other walks may still lie inside, as CRuby asks its max) */
+  if (d > 0 && !r.excl && o.excl && o.first) {
+    const char *max = sp_srange_max_v(o);
+    return max && sp_str_cmp_bytes(max, sp_srange_last(r)) <= 0;
+  }
   return r.excl ? (d < 0 || (d == 0 && o.excl)) : d <= 0;
 }
 /* Range#cover?(range) for an Integer Range a and a String Range b (a boxed
@@ -5278,6 +5291,11 @@ static SP_O0_INLINE int sp_poly_numeric_obj_f(sp_RbVal v, sp_float *f) {
    any non-numeric raises TypeError -- where the lenient sp_poly_to_f coerced
    nil to 0.0 and a String cast was a C compile error. */
 sp_float sp_num_to_f(sp_RbVal v);
+/* Math.log, .log2, .log10 and .log(x, base) of a value that may be a Bignum */
+sp_float sp_poly_math_log(sp_RbVal v);
+sp_float sp_poly_math_log2(sp_RbVal v);
+sp_float sp_poly_math_log10(sp_RbVal v);
+sp_float sp_poly_math_log_base(sp_RbVal v, sp_RbVal base);
 /* Math.sqrt of a boxed value: a Complex returns a Complex (rb_math_sqrt) */
 static inline sp_RbVal sp_poly_math_sqrt(sp_RbVal v) {
   if (v.tag == SP_TAG_OBJ && v.cls_id == SP_BUILTIN_COMPLEX && v.v.p) return sp_box_complex(sp_complex_math_sqrt(sp_poly_as_complex(v)));
@@ -10904,6 +10922,18 @@ static SP_O0_INLINE const char *sp_ivar_name_check(sp_RbVal value) {
     sp_raise_cls("NameError", sp_sprintf("'%s' is not allowed as an instance variable name", name));
   return name;
 }
+/* class_variable_get / _defined? of a computed name: CRuby's TypeError and
+   NameError for one that is none */
+static SP_O0_INLINE const char *sp_cvar_name_check(sp_RbVal value, sp_RbVal klass) {
+  SP_GC_ROOT_RBVAL(value);
+  const char *name = sp_poly_to_name(value);
+  SP_GC_ROOT_STR(name);
+  if (name[0] != '@' || name[1] != '@' || !sp_sym_plain_name_p(name + 2, FALSE) ||
+      sp_str_byte_len(name) != strlen(name) || !sp_str_valid_encoding(name))
+    sp_raise_cls("NameError", (sp_exc_stage_recv(klass), sp_exc_stage_name(name),
+                               sp_sprintf("'%s' is not allowed as a class variable name", name)));
+  return name;
+}
 /* The member of the `n` a Struct constructor's keyword key that is not a
    Symbol or String indexes, as CRuby's rb_struct_pos takes one: converted
    as an Integer argument is (a Float truncating, nil a TypeError, a Bignum
@@ -11995,7 +12025,8 @@ static inline void sp_inflight_restore(void **p) { sp_inflight_cause = *p; }
    the landing, and snapshotting the stack there replaced the frames below
    with the landing's own -- a debug build's backtrace named the rescuing
    method and up, never the statement that raised (#5084). The pass-through
-   sets this so the raise keeps the snapshot it already has. */
+   sets this so the raise keeps the snapshot it already has, and the cause
+   it was raised with. */
 extern SP_TLS int sp_bt_keep;
 /* `raise ..., cause: exc`: the explicit cause overrides the implicit
    currently-handled exception for exactly one raise. The `_set` flag records
@@ -12198,6 +12229,7 @@ static inline void sp_exc_match_end(sp_Exception *e, const char *cls, const char
   sp_exc_cls[sp_exc_top] = cls;
   sp_exc_msg[sp_exc_top] = msg;
   sp_last_exc_cls = cls;
+  sp_pending_cause = NULL;   /* e holds its own: one here is the operand's */
 }
 void sp_fin_run_exit(void);   /* lib/sp_gc.c: finalizers still registered at exit */
 /* Print an uncaught exception in CRuby's tail format. Factored out because two
@@ -14105,6 +14137,7 @@ static SP_O0_INLINE sp_PolyArray *sp_poly_flatten(sp_RbVal v) { return sp_poly_f
 const char *sp_poly_pat_gsub(sp_RbVal pat, const char *s, const char *rep, int once);
 /* ...and with a Hash replacement r (boxed): each match looked up in it. A
    String pattern matches its own text, as Regexp.escape quotes it. */
+void sp_repl_check(sp_RbVal r);
 const char *sp_poly_pat_gsub_v(sp_RbVal pat, const char *s, sp_RbVal r, int once);
 static inline const char *sp_poly_pat_gsub_v_own(sp_RbVal pat, const char *s, sp_RbVal r, int once) { sp_re_sub_matched = 0; return sp_poly_pat_gsub_v(pat, s, r, once); }
 /* Time.at(sec, num, unit) with the unit known only at run time: the

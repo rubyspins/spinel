@@ -1297,6 +1297,12 @@ int codegen_file_prefix_map(const char *spec) {
   g_fpm_n++;
   return 1;
 }
+int codegen_file_prefix_map_at(int i, const char **old_p, const char **new_p) {
+  if (i < 0 || i >= g_fpm_n) return 0;
+  *old_p = g_fpm[i].old_p;
+  *new_p = g_fpm[i].new_p;
+  return 1;
+}
 const char *codegen_out_path(const char *path, char *buf, size_t sz) {
   if (!path || !g_fpm_n) return path;
   for (int i = g_fpm_n - 1; i >= 0; i--) {
@@ -1575,7 +1581,18 @@ static int yield_builtin_method_site_type(const Compiler *c, int id, const TyKin
   }
   /* a site the table does not answer, beside a reopen on the chain: the
      answer the analysis recorded for this site's kind */
-  return an_yield_site_builtin_answer((Compiler *)c, id, rt, out);
+  if (an_yield_site_builtin_answer((Compiler *)c, id, rt, out)) return 1;
+  /* inspect or to_s of a builtin value is its String, which the call emits
+     at this site as it does for the value's own kind. The analysis answers
+     a numeric site so; a String site, reached through a block that yields
+     again (`t { yield }` over `tt { 1 }` and `tt { "x" }`), was left as the
+     poly node, and its String went unboxed into a boxed slot. */
+  if (ac == 0 && (sp_streq(op, "inspect") || sp_streq(op, "to_s")) && rt != TY_POLY &&
+      !ty_is_object(rt) && !ty_is_unknown_or_void(rt)) {
+    *out = TY_STRING;
+    return 1;
+  }
+  return 0;
 }
 
 /* Is `id` an untyped call to a method that yields? Such a method has no
@@ -2022,7 +2039,7 @@ int emit_frame_unwind(Buf *b, int exc_base, int rescue_base, const char *guard) 
   int pops = g_cg.fn.exc_frame_depth - exc_base;
   if (pops <= 0 && g_cg.fn.rescue_save_depth <= rescue_base) return 0;
   if (guard) buf_printf(b, "if (%s) { ", guard);
-  if (pops > 0) buf_printf(b, "sp_exc_top -= %d; ", pops);
+  if (pops > 0) buf_printf(b, "SP_EXC_POP(%d); ", pops);
   emit_rescue_pops_to(b, rescue_base);
   if (guard) buf_puts(b, "}");
   return 1;
@@ -2676,6 +2693,8 @@ int cvar_defined_probed(Compiler *c, const char *nm) {
   const NodeTable *nt = c->nt;
   if (!nm) return 0;
   if (cvar_has_read_modify_write(c, nm)) return 1;
+  /* (class_variables lists the ones set) */
+  if (an_calls_named_first(c, "class_variables") >= 0) return 1;
   for (int k = 0; k < nt->count; k++) {
     NodeKind kk = nt_kind(nt, k);
     if (kk == NK_NONE) continue;
@@ -2695,6 +2714,8 @@ int cvar_defined_probed(Compiler *c, const char *nm) {
       int an = 0; int aa = nt_ref(nt, k, "arguments");
       const int *av = aa >= 0 ? nt_arr(nt, aa, "arguments", &an) : NULL;
       if (an < 1) continue;
+      /* (a computed name may be any of them) */
+      if (nt_kind(nt, av[0]) != NK_SymbolNode && nt_kind(nt, av[0]) != NK_StringNode) return 1;
       const char *at = nt_type(nt, av[0]);
       NodeKind ak = nt_kind(nt, av[0]);
       const char *s = !at ? NULL : ak == NK_SymbolNode ? nt_str(nt, av[0], "value")
