@@ -1244,17 +1244,25 @@ module Net
       http.open_timeout = open_timeout
       http.read_timeout = read_timeout
       http.write_timeout = write_timeout
-      http.start { |h| yield h }
+      if block_given?
+        http.start { |h| yield h }
+      else
+        http.start
+      end
     end
 
-    # Net::HTTP.get(uri, headers) -> the body String.
-    def self.get(uri, headers = nil)
-      get_response(uri, headers).body
+    # Net::HTTP.get(uri, headers), or (host, path, port) -> the body String.
+    def self.get(uri_or_host, path_or_headers = nil, port = nil)
+      get_response(uri_or_host, path_or_headers, port).body
     end
 
-    # Net::HTTP.get_response(uri, headers) -> HTTPResponse.
-    def self.get_response(uri, headers = nil)
-      u = URI(uri)
+    # Net::HTTP.get_response(uri, headers), or (host, path, port) -> HTTPResponse.
+    def self.get_response(uri_or_host, path_or_headers = nil, port = nil)
+      if path_or_headers.is_a?(String)
+        return new(uri_or_host.to_s, port || 80).start { |h| h.request(HTTPRequest.new("GET", path_or_headers)) }
+      end
+      headers = path_or_headers
+      u = URI(uri_or_host)
       https = u.scheme == "https"
       http = new(u.host, u.port)
       http.use_ssl = https
