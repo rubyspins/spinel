@@ -27,7 +27,7 @@ RUBYSPEC_SUITES := language core/array core/string core/hash core/integer core/r
 # The standard library suites, for the packages Spinel bundles: measured and
 # gated by targets of their own, outside `make gate`. RUBYSPEC_LIBRARY_SUITES
 # names fewer: make rubyspec-library-gate RUBYSPEC_LIBRARY_SUITES=library/uri
-RUBYSPEC_LIBRARY_SUITES := library/digest library/net-http library/openssl library/securerandom library/uri
+RUBYSPEC_LIBRARY_SUITES := library/digest library/net-http library/openssl library/securerandom library/uri library/zlib
 .PHONY: rubyspec-library rubyspec-library-gate
 rubyspec-library rubyspec-library-gate:
 	+@$(MAKE) --no-print-directory $(subst -library,,$@) RUBYSPEC_SUITES="$(RUBYSPEC_LIBRARY_SUITES)"
