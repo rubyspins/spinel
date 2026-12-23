@@ -580,8 +580,10 @@ typedef struct {
   int reachable;    /* method name is referenced somewhere (else dead code) */
   /* how compute_reachable reached it: by a call that passes a count of
      arguments it cannot take (miscalled, the "\x09<scope>" mark), or by
-     anything else (called); see comp_scope_only_miscalled */
-  unsigned char reach_miscalled, reach_called;
+     anything else (called); see comp_scope_only_miscalled. Sent: by an arm
+     of a computed send, which names every method the name could be; see
+     comp_scope_only_sent */
+  unsigned char reach_miscalled, reach_called, reach_sent;
   /* a method's versions (#9898), from the load record once it is made:
      versioned, the record holds more than one version of the name (in any
      class), so call_target binds a call of it to the version it runs;
@@ -3690,6 +3692,7 @@ int scope_is_initialize(const Scope *s);   /* is s compiled as a void initialize
 int comp_scope_copied_away(Compiler *c, int s);
 int comp_scope_may_run(Compiler *c, int s);
 int comp_scope_only_miscalled(const Compiler *c, int s);
+int comp_scope_only_sent(const Compiler *c, int s);
 int comp_name_is_shadow_copy(Compiler *c, const char *name, int kind);
 const char *comp_super_name(Compiler *c, int parent, const Scope *s);
 const char *comp_def_ruby_name(const Compiler *c, int def_node);

@@ -833,7 +833,8 @@ static int format_recv_maybe_string(Compiler *c, int id, int typed) {
    root. */
 /* (CR_BODY_CALL: a `self.` call in a class body, self the class there as a
    constant naming it is, CR_CONST_CALL's on that class) */
-enum { CR_VALUE, CR_CONST_CALL, CR_SELF_CALL, CR_DYN_CALL, CR_BODY_CALL };
+/* (CR_ARM_CALL: a CR_DYN_CALL that is an arm of a computed send, comp_scope_only_sent) */
+enum { CR_VALUE, CR_CONST_CALL, CR_SELF_CALL, CR_DYN_CALL, CR_BODY_CALL, CR_ARM_CALL };
 typedef struct { const char *name, *call; int cls; int kind; int persist; } CrRead;
 typedef struct {
   Compiler *c;
@@ -845,7 +846,9 @@ typedef struct {
   unsigned char *pend_mark;     /* per scope: 1 held, 2 held and bound to its call */
   ANameHash seg;                /* a gated class's last name segment */
   int *seg_first, *seg_next;    /* segment -> its classes, class -> the next */
-  ANameHash *dyn;               /* names called on a receiver no constant names */
+  ANameHash *dyn;               /* names called on a receiver no constant names; "\x01<name>" too where a call,
+                                   not only a computed send's arm, is of the name */
+  unsigned char *by_name;       /* per scope: a call names it, on a receiver that may not hold its class */
   ANameHash *adm;               /* "<class>:<name>": called on that class */
   CrRead **reads; int *nreads, *creads;  /* per scope: the classes it names, the calls it makes */
   int *rh_s, *rh_i, rh_cap, rh_n;  /* those reads hashed: a slot's scope and index there, -1 free */
@@ -1107,7 +1110,7 @@ static int cr_live_call_event(CrLive *lv, int s, int id, const char *call, int c
            nt_ref(nt, r, "receiver") >= 0 && nt_kind(nt, nt_ref(nt, r, "receiver")) == NK_SelfNode)
     cr_live_add(lv, s, CR_SELF_CALL, NULL, call, sc->class_id, 0);
   else if ((r >= 0 || s == 0 || cplan_root_scope(c, s)) && !cr_live_recv_instance(lv, id, call)) {
-    cr_live_add(lv, s, CR_DYN_CALL, NULL, call, -1, 0);
+    cr_live_add(lv, s, nt_int(nt, id, "dyn_arm", 0) > 0 || nt_int(nt, id, "dyn_of", -1) >= 0 ? CR_ARM_CALL : CR_DYN_CALL, NULL, call, -1, 0);
     /* (`k.instance_method(:m)` on a value: each class with an instance method m may be the one it captures from,
        whose instance side opens as `K.instance_method(:m)` opens K's) */
     const char *sym = r >= 0 && is_instance_method_name(call) ? method_sym_arg(c, id) : NULL;
@@ -1255,20 +1258,29 @@ static int cr_live_admitted(CrLive *lv, int k, const char *nm) {
 /* Reach scope t, or hold it for its class: a singleton method until a call
    that can run it (bound: a call resolved to it, once its class is named),
    an instance method until an instance can exist */
-static int g_cr_miscalled;   /* the mark being taken is a "\x09<scope>" one */
+/* What the mark being taken is: a call's, a "\x09<scope>" one, a computed
+   send's arm ("\x02<name>"), or none, a held scope let through */
+enum { CR_BY_CALL, CR_BY_MISCALL, CR_BY_SEND, CR_BY_RETRY };
+static int g_cr_by;
 /* Has scope t nothing more to gain from the mark being taken? One reached only
    by a miscall still has to hear of a call that can run it. */
 static int cr_reach_settled(const Compiler *c, int t) {
   const Scope *sc = &c->scopes[t];
-  return sc->reachable && (g_cr_miscalled || sc->reach_called);
+  return sc->reachable && (g_cr_by == CR_BY_MISCALL || sc->reach_called || (g_cr_by == CR_BY_SEND && sc->reach_sent));
 }
 static void cr_live_reach_as(CrLive *lv, int t, int bound) {
   Compiler *c = lv->c;
   Scope *sc = &c->scopes[t];
   /* (asked at the mark, held or not: a held scope let through later by
      another way counts as called, which only keeps its refusals) */
-  int first_call = !g_cr_miscalled && !sc->reach_called;
-  if (g_cr_miscalled) sc->reach_miscalled = 1;
+  int first_call = g_cr_by != CR_BY_MISCALL && !sc->reach_called && !sc->reach_sent;
+  if (g_cr_by == CR_BY_MISCALL) sc->reach_miscalled = 1;
+  else if (g_cr_by == CR_BY_SEND) sc->reach_sent = 1;
+  else if (g_cr_by == CR_BY_RETRY) { if (!sc->reach_sent && !lv->by_name[t]) sc->reach_called = 1; }
+  /* (a call by name may reach a class's singleton method only where the
+     class is a value: cr_live_settle_sent asks once every class is opened) */
+  else if (!bound && sc->is_cmethod && sc->class_id >= 0 && sc->class_id < c->nclasses && lv->pend_c[sc->class_id] != -2)
+    lv->by_name[t] = 1;
   else sc->reach_called = 1;
   if (sc->reachable) {
     /* (the companion below, reached with it by a miscall, runs from now on) */
@@ -1341,7 +1353,10 @@ static void cr_live_retry(CrLive *lv, int *head) {
     nx = lv->pend_next[t];
     int bound = lv->pend_mark[t] == 2;
     lv->pend_mark[t] = 0;
+    int by = g_cr_by;
+    g_cr_by = CR_BY_RETRY;
     cr_live_reach_as(lv, t, bound);
+    g_cr_by = by;
   }
 }
 
@@ -1533,8 +1548,14 @@ static void cr_live_event(CrLive *lv, const CrRead *r) {
     else cr_live_instance(lv, r->cls);
     return;
   }
-  if (r->kind == CR_DYN_CALL) {
-    if (!r->call[0] || anh_has(lv->dyn, r->call)) return;
+  if (r->kind == CR_DYN_CALL || r->kind == CR_ARM_CALL) {
+    if (!r->call[0]) return;
+    if (r->kind == CR_DYN_CALL) {
+      SP_NAME(called);
+      const char *key = sp_namef(&called, "\x01%s", r->call);
+      if (!anh_has(lv->dyn, key)) anh_add(lv->dyn, sp_xstrdup(key));
+    }
+    if (anh_has(lv->dyn, r->call)) return;
     anh_add(lv->dyn, sp_xstrdup(r->call));
     for (int k = 0; k < c->nclasses; k++) if (!lv->held_v[k] && lv->pend_c[k] >= 0) cr_live_retry(lv, &lv->pend_c[k]);
     return;
@@ -1605,7 +1626,7 @@ static void cr_live_scope(CrLive *lv, int s, char **calls, int ncalls) {
   /* (one that can reach no method_missing is marked "\x08<mark>", compute_reachable) */
   for (int i = 0; i < ncalls && !lv->all; i++) {
     const char *q = calls[i] && calls[i][0] == '\x08' ? calls[i] + 1 : calls[i];
-    if (q && q[0] == '\x02') cr_live_event(lv, &(CrRead){ NULL, q + 1, -1, CR_DYN_CALL, 0 });
+    if (q && q[0] == '\x02') cr_live_event(lv, &(CrRead){ NULL, q + 1, -1, CR_ARM_CALL, 0 });
   }
   const Scope *sc = &c->scopes[s];
   int k = sc->class_id;
@@ -1699,6 +1720,7 @@ static void cr_live_begin(CrLive *lv, Compiler *c, int *queue, int *qtail) {
   lv->seg_next = sp_xmalloc(sizeof(int) * (size_t)nc);
   lv->pend_next = sp_xmalloc(sizeof(int) * (size_t)ns);
   lv->pend_mark = sp_xcalloc((size_t)ns, 1);
+  lv->by_name = sp_xcalloc((size_t)ns, 1);
   lv->reads = sp_xcalloc((size_t)ns, sizeof(CrRead *));
   lv->nreads = sp_xcalloc((size_t)ns, sizeof(int));
   lv->creads = sp_xcalloc((size_t)ns, sizeof(int));
@@ -1807,9 +1829,30 @@ static void cr_live_start(CrLive *lv) {
   }
 }
 
+/* The singleton methods calls name (by_name): called where such a call can
+   reach the class, else reached by the arms of computed sends alone */
+static void cr_live_settle_sent(CrLive *lv) {
+  Compiler *c = lv->c;
+  for (int t = 0; t < c->nscopes; t++) {
+    Scope *sc = &c->scopes[t];
+    if (!lv->by_name[t] || !sc->reachable) continue;
+    int k = sc->class_id;
+    char key[512];
+    snprintf(key, sizeof key, "%d:%s", k, sc->name ? sc->name : "");
+    int called = lv->all || lv->pend_c[k] == -2 || anh_has(lv->adm, key);
+    if (!called && !lv->held_v[k]) {
+      snprintf(key, sizeof key, "\x01%s", sc->name ? sc->name : "");
+      called = anh_has(lv->dyn, key);
+    }
+    if (called) sc->reach_called = 1;
+    else sc->reach_sent = 1;
+  }
+}
+
 /* Record what stayed held, and free the state */
 static void cr_live_end(CrLive *lv) {
   Compiler *c = lv->c;
+  cr_live_settle_sent(lv);
   for (int k = 0; k < c->nclasses; k++) {
     int is_cls = class_def_is_class(c->nt, c->classes[k].def_node);
     int u = is_cls && !lv->all && lv->held_c[k] && lv->held_i[k];
@@ -1828,7 +1871,7 @@ static void cr_live_end(CrLive *lv) {
   for (int s = 0; s < c->nscopes; s++) free(lv->reads[s]);
   free(lv->reads); free(lv->nreads); free(lv->creads); free(lv->rh_s); free(lv->rh_i);
   free(lv->held_c); free(lv->held_i); free(lv->held_v); free(lv->builds);
-  free(lv->pend_c); free(lv->pend_i); free(lv->pend_next); free(lv->pend_mark);
+  free(lv->pend_c); free(lv->pend_i); free(lv->pend_next); free(lv->pend_mark); free(lv->by_name);
   free(lv->open_next); free(lv->cls_first); free(lv->cls_next); free(lv->weak_done);
   free(lv->seg_first); free(lv->seg_next); anh_free(&lv->seg);
   free(lv->kid_first); free(lv->kid_next); free(lv->desc); free(lv->desc_seen);
@@ -2085,7 +2128,7 @@ void compute_reachable(Compiler *c, int typed) {
   g_cr_typed = NULL; g_cr_untyped = NULL;
 
   for (int s = 0; s < c->nscopes; s++) {
-    c->scopes[s].reachable = 0; c->scopes[s].reach_miscalled = c->scopes[s].reach_called = 0;
+    c->scopes[s].reachable = 0; c->scopes[s].reach_miscalled = c->scopes[s].reach_called = c->scopes[s].reach_sent = 0;
     comp_touch_scope(c->scopes[s].idx);
   }
   for (int s = 0; s < c->nscopes; s++) {
@@ -2200,12 +2243,12 @@ void compute_reachable(Compiler *c, int typed) {
             cr_live_reach_as(&lv, _u, 1); } } \
     else if(_mn && _mn[0]=='\x09'){ int _t=atoi(_mn+1); \
       /* (its body is still written out, and names its supers) */ \
-      if(_t>=0 && _t<c->nscopes && !c->scopes[_t].reachable){ g_cr_miscalled=1; cr_live_reach_as(&lv, _t, 1); \
+      if(_t>=0 && _t<c->nscopes && !c->scopes[_t].reachable){ g_cr_by=CR_BY_MISCALL; cr_live_reach_as(&lv, _t, 1); \
         if(cr_scope_has_super(c, _t)) for(int _u=SN_FIRST(c->scopes[_t].name);_u>=0;_u=sn_link[_u]) \
           if(!cr_reach_settled(c, _u) && c->scopes[_u].is_cmethod && cr_class_is_ancestor(c, c->scopes[_u].class_id, c->scopes[_t].class_id)) \
             cr_live_reach_as(&lv, _u, 1); \
-        g_cr_miscalled=0; } } \
-    else if(_mn && _mn[0]=='\x02'){ MARK_DYN(_mn); } \
+        g_cr_by=CR_BY_CALL; } } \
+    else if(_mn && _mn[0]=='\x02'){ g_cr_by=CR_BY_SEND; MARK_DYN(_mn); g_cr_by=CR_BY_CALL; } \
     else if(_mn && _mn[0]=='\x06'){ const char *_sep=strchr(_mn+1,'\x1f'); SP_NAME(_nbn); \
       if(_sep){ const char *_nb=sp_namef(&_nbn,"%.*s",(int)(_sep-(_mn+1)),_mn+1); \
         if(fw_all || anh_has(&fw_seen,_nb)){ SP_VEC_ENSURE(fw_ready, fw_rcap, fw_rn + 1, 32); fw_ready[fw_rn++]=_sep+1; } \
@@ -2238,7 +2281,7 @@ void compute_reachable(Compiler *c, int typed) {
           if(fw_all || anh_has(&fw_seen,_fb)){ SP_VEC_ENSURE(fw_ready, fw_rcap, fw_rn + 1, 32); fw_ready[fw_rn++]=_fs+1; fw_park[_fi]=NULL; } } } \
       while(fw_rh < fw_rn){ const char *_rm=fw_ready[fw_rh++]; \
         if(_rm[0]=='\x08') _rm++; \
-        if(_rm[0]=='\x02' && !lv.all) cr_live_event(&lv, &(CrRead){ NULL, _rm + 1, -1, CR_DYN_CALL, 0 }); \
+        if(_rm[0]=='\x02' && !lv.all) cr_live_event(&lv, &(CrRead){ NULL, _rm + 1, -1, CR_ARM_CALL, 0 }); \
         MARK_NAME1(_rm); } } } while(0)
 
   while (qhead < qtail) {

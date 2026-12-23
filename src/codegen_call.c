@@ -26144,7 +26144,7 @@ static int emit_proc_binding_receiver(Compiler *c, int id, Buf *b) {
   return 0;
 }
 
-/* A mixin call a documented limit would refuse, in a method only a send of
+/* A mixin or define_method call a documented limit would refuse, in a method only a send of
    a computed name can call (cplan_late_mixin_why): the NotImplementedError
    of the limit's text, raised where the call runs, into b in a slot of the
    call's type, with the compile-time warning. 1 when written. */
@@ -26152,7 +26152,8 @@ int emit_late_mixin_limit(Compiler *c, int id, Buf *b) {
   char why_buf[512], what[96];
   const char *why = cplan_late_mixin_why(c, id, why_buf, sizeof why_buf);
   if (!why) return 0;
-  snprintf(what, sizeof what, "%s in a method only a send of a computed name calls,", nt_str(c->nt, id, "name"));
+  const char *dm = nt_int(c->nt, id, "define_method_name", 0) ? nt_str(c->nt, id, "dm_name") : NULL;
+  snprintf(what, sizeof what, "%s in a method only a send of a computed name calls,", dm ? dm : nt_str(c->nt, id, "name"));
   warn_unrouted_call(c, id, what);
   TyKind ret = repr_of(c, id).as_ty;
   int boxed = ret == TY_POLY || ret == TY_UNKNOWN || repr_of(c, id).kind == RK_BOXED;

@@ -36773,7 +36773,9 @@ static int cr_collect_node_marks(Compiler *c, const NodeTable *nt, int id,
         const char *msym = NULL;
         if (ak == NK_SymbolNode) msym = nt_str(nt, mav[0], "value");
         else if (ak == NK_StringNode) { msym = nt_str(nt, mav[0], "content"); if (!msym) msym = nt_str(nt, mav[0], "unescaped"); }
-        if (msym) cr_add_name(out, n, cap, msym);
+        /* (an arm of a capture by a computed name names what it could be: a send's arm, comp_scope_only_sent) */
+        SP_NAME(arm);
+        if (msym) cr_add_name(out, n, cap, nt_int(nt, id, "dyn_of", -1) >= 0 ? sp_namef(&arm, "\x02%s", msym) : msym);
         cr_add_missing(c, id, out, n, cap, 1);
         cr_add_capture_arms(c, id, out, n, cap);
         /* and an accessor's helper for a bind_call of it (desugar_bind_attr_helpers) */
