@@ -3880,6 +3880,18 @@ static int builtin_path_has_scope(Compiler *c, int id) {
   int par = nt_ref(nt, id, "parent");
   return par < 0 || (!const_path_misses_member(c, id) && !const_read_raises(c, par));
 }
+/* Whether NM read on the Class value PAR is a builtin's own constant for a
+   value PAR may be (`v = [Math, Integer][i]; v::PI`): a local that is always
+   one builtin is asked for that builtin alone. */
+static int value_may_hold_builtin_const(Compiler *c, int par, const char *nm) {
+  TyKind pt = repr_of(c, par).as_ty, tys[16], rt;
+  const char *owners[16];
+  int n = pt == TY_CLASS || pt == TY_POLY ? builtin_owners_of_const(c, nm, owners, tys, 16, &rt) : 0;
+  const char *only = n > 0 ? local_static_builtin(c, par) : NULL;
+  if (!only) return n > 0;
+  for (int i = 0; i < n; i++) if (sp_streq(owners[i], only)) return 1;
+  return 0;
+}
 
 /* A constant read: ConstantReadNode and ConstantPathNode (A::B) (emit_expr_node's arms, in their order).
    `checks` holds the parents' presence checks of a path: the raise of an
@@ -4336,13 +4348,15 @@ static int emit_constant_value(Compiler *c, int id, Buf *b, Buf *checks, const N
       }
       /* (a parent a conditional include may answer, or else a builtin: cmx_bi, read as a value) */
       int pbi = par_idc >= 0 && par_tyc_k == NK_ConstantReadNode && nt_int(nt, par_idc, "cmx_bi", 0);
-      if (!pbi && !const_ref_is_rescued(c, id) && !const_ref_is_guarded(c, id))
+      int on_value = nm && par_idc >= 0 && ((!par_nmc && !nt_kind_is_constant(par_tyc_k)) || pbi);
+      if (!pbi && !(on_value && value_may_hold_builtin_const(c, par_idc, nm)) &&
+          !const_ref_is_rescued(c, id) && !const_ref_is_guarded(c, id))
         warn_undefined_constant(c, id, fullname);
       /* `klass::NM` on a Class value no class's NM answers: the value's class
          names it, Object's the constant alone, as the switch's default does.
          The value is read in the message operand, so the raise leads the
          text as it does for a read defined nowhere (const_raise_open). */
-      if (nm && par_idc >= 0 && ((!par_nmc && !nt_kind_is_constant(par_tyc_k)) || pbi)) {
+      if (on_value) {
         Repr dr = repr_of(c, par_idc);
         if (dr.as_ty == TY_CLASS || dr.as_ty == TY_POLY) {
           int tk = ++g_tmp, obj_k = comp_core_class(c, CORE_OBJECT), oid = builtin_class_id("Object");
