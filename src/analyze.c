@@ -2460,7 +2460,9 @@ void compute_reachable(Compiler *c, int typed) {
                  (sp_streq(nm, "%") && format_recv_maybe_string(c, id, typed))) &&
                 (SN_FIRST("to_f") >= 0 || an_prog_names_method("to_f") || SN_FIRST("to_int") >= 0 ||
                  an_prog_names_method("to_int") || SN_FIRST("to_i") >= 0 || an_prog_names_method("to_i")))) has_kflt = 1;
+      /* (Hash#replace converts its argument with to_hash too) */
       else if (sp_streq(nm, "merge") || sp_streq(nm, "merge!") || sp_streq(nm, "update") || sp_streq(nm, "Hash") ||
+               sp_streq(nm, "replace") ||
                (sp_streq(nm, "transform_keys") && nt_args_has_splat(c->nt, nt_ref(c->nt, id, "arguments"))) ||
                /* Hash#< <= > >= convert their argument with to_hash too */
                sp_streq(nm, "<") || sp_streq(nm, "<=") || sp_streq(nm, ">") || sp_streq(nm, ">=")) has_hmerge = 1;
@@ -18538,6 +18540,121 @@ int desugar_system_options_at(Compiler *c, LowerCtx *lc, int id) {
   nt_node_set_str((NodeTable *)c->nt, id, "name", r->target);
   if (r->recv == LR_RECV_CONST) nt_node_set_ref((NodeTable *)c->nt, id, "receiver", -1);
   return 1;
+}
+
+/* gem "name" -> __sp_kernel_gem("name"), builtins/kernel_gem.rb. Left alone where the program may have a `gem`
+   of its own (a def of the name, or the name as a Symbol, which attr_reader and define_method take) or a Gem of
+   its own, whose classes the helper raises. */
+int desugar_kernel_gem_gate(Compiler *c, LowerCtx *lc) {
+  const NodeTable *nt = c->nt;
+  const LowerRow *row = lower_row_of(LR_KERNEL_GEM);
+  int helper = 0;
+  for (int id = 0; id < lc->n0; id++) {
+    NodeKind k = nt_kind(nt, id);
+    int own = !nt_int(nt, id, "node_bi", 0);
+    const char *n = NULL;
+    if (k == NK_DefNode) {
+      n = nt_str(nt, id, "name");
+      if (n && sp_streq(n, row->target)) helper = 1;
+    } else if (k == NK_SymbolNode) n = nt_str(nt, id, "value");
+    else if ((k == NK_ClassNode || k == NK_ModuleNode) && own) {
+      int cp = nt_ref(nt, id, "constant_path");
+      const char *cn = cp >= 0 ? nt_str(nt, cp, "name") : NULL;
+      if (cn && sp_streq(cn, "Gem")) return 0;
+    }
+    if (own && n && sp_streq(n, row->name)) return 0;
+  }
+  return helper;
+}
+/* The row of a `gem` call this lowering takes. No compiled-in library says its version, so a requirement other
+   than ">= 0", which each version meets, leaves the call refused. */
+static const LowerRow *kernel_gem_row(const NodeTable *nt, int id) {
+  const LowerRow *r = lower_row_nt(nt, id, LR_KERNEL_GEM);
+  if (!r) return NULL;
+  int argc = 0;
+  const int *argv = nt_call_args(nt, id, &argc);
+  for (int i = 1; i < argc; i++) {
+    const char *req = nt_kind(nt, argv[i]) == NK_StringNode ? nt_str(nt, argv[i], "content") : NULL;
+    if (!req || !(sp_streq(req, ">= 0") || sp_streq(req, ">=0"))) return NULL;
+  }
+  return r;
+}
+int desugar_kernel_gem_left(Compiler *c, LowerCtx *lc, int id) {
+  return kernel_gem_row(c->nt, id) != NULL;
+}
+int desugar_kernel_gem_at(Compiler *c, LowerCtx *lc, int id) {
+  const LowerRow *r = kernel_gem_row(c->nt, id);
+  if (!r) return 0;
+  nt_node_set_str((NodeTable *)c->nt, id, "name", r->target);
+  return 1;
+}
+
+/* The call __sp_gem_of_feature("x") for the require `ld`, or -1 where `ld` is no require of a named feature. */
+static int gem_activation_of(NodeTable *nt, int ld) {
+  const char *how = nt_kind(nt, ld) == NK_LoadNode ? nt_str(nt, ld, "method") : NULL;
+  const char *path = how && sp_streq(how, "require") ? nt_str(nt, ld, "path") : NULL;
+  /* (the parser's own loads of builtins/ come ahead of the helper's def) */
+  if (!path || strstr(path, "builtins/")) return -1;
+  char *feature = sp_xstrdup(path);
+  int str = nt_new_node(nt, "StringNode"), args = nt_new_node(nt, "ArgumentsNode");
+  int call = nt_new_node(nt, "CallNode");
+  if (str < 0 || args < 0 || call < 0) { free(feature); return -1; }
+  nt_node_set_str(nt, str, "content", feature);
+  free(feature);
+  nt_node_set_arr(nt, args, "arguments", &str, 1);
+  nt_node_set_str(nt, call, "name", "__sp_gem_of_feature");
+  nt_node_set_ref(nt, call, "receiver", -1);
+  nt_node_set_ref(nt, call, "arguments", args);
+  nt_node_set_int(nt, call, "node_line", nt_int(nt, ld, "node_line", 0));
+  nt_node_set_int(nt, call, "node_file", nt_int(nt, ld, "node_file", 0));
+  return call;
+}
+
+/* A require activates the gem of its feature, in a program that calls Kernel#gem: __sp_gem_of_feature("x") goes
+   ahead of a require statement, and a require whose value is read becomes (__sp_gem_of_feature("x"); require "x"). */
+static void desugar_gem_requires(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  int n0 = nt->count, used = 0;
+  for (int id = 0; id < n0 && !used; id++)
+    used = nt_kind(nt, id) == NK_CallNode && !nt_int(nt, id, "node_bi", 0) && nt_str(nt, id, "name") &&
+           sp_streq(nt_str(nt, id, "name"), lower_row_of(LR_KERNEL_GEM)->target);
+  if (!used) return;
+  char *statement = sp_xmalloc((size_t)n0);
+  memset(statement, 0, (size_t)n0);
+  for (int s = 0; s < n0; s++) {
+    if (nt_kind(nt, s) != NK_StatementsNode) continue;
+    int bn = 0;
+    const int *bb = nt_arr(nt, s, "body", &bn);
+    if (bn <= 0) continue;
+    int *old = sp_xmalloc(sizeof(int) * (size_t)bn);
+    int *out = sp_xmalloc(sizeof(int) * (size_t)bn * 2);
+    memcpy(old, bb, sizeof(int) * (size_t)bn);
+    int m = 0;
+    for (int i = 0; i < bn; i++) {
+      if (old[i] < n0) statement[old[i]] = 1;
+      int call = gem_activation_of(nt, old[i]);
+      if (call >= 0) out[m++] = call;
+      out[m++] = old[i];
+    }
+    if (m > bn) nt_node_set_arr(nt, s, "body", out, m);
+    free(old);
+    free(out);
+  }
+  for (int ld = 0; ld < n0; ld++) {
+    if (statement[ld] || nt_kind(nt, ld) != NK_LoadNode) continue;
+    int call = gem_activation_of(nt, ld);
+    if (call < 0) continue;
+    int load = nt_clone_subtree(nt, ld);
+    int body = nt_new_node(nt, "StatementsNode");
+    if (load < 0 || body < 0) continue;
+    int both[2] = { call, load };
+    nt_node_set_arr(nt, body, "body", both, 2);
+    nt_node_set_type(nt, ld, "ParenthesesNode");
+    nt_node_set_ref(nt, ld, "body", body);
+  }
+  free(statement);
+  comp_grow_node_arrays(c);
+  comp_node_class_invalidate(c);
 }
 
 /* e.backtrace_locations -> __sp_backtrace_locations(e): the Locations of
@@ -53047,6 +53164,8 @@ static void an_phase_desugar_register(Compiler *c) {
   lower_run(c, &lc, LW_MARSHAL_RESTORE);            /* Marshal.restore -> Marshal.load */
   lower_run(c, &lc, LW_SOCKET_OPEN);                /* TCPSocket.open(h, p) -> TCPSocket.new(h, p) */
   lower_run(c, &lc, LW_SYSTEM_OPTIONS);             /* system(..., out:) -> spawn + wait */
+  lower_run(c, &lc, LW_KERNEL_GEM);                 /* gem "name" -> builtins/kernel_gem.rb */
+  desugar_gem_requires(c);
   lower_run(c, &lc, LW_BACKTRACE_LOCATIONS);        /* e.backtrace_locations -> __sp_backtrace_locations(e) */
   lower_run(c, &lc, LW_IO_POPEN_BLOCK);             /* IO.popen(cmd) { } -> pipe + spawn + wait */
   lower_run(c, &lc, LW_USER_BACKTICK);              /* `cmd` -> `("cmd") beside a def of ` */
@@ -53233,6 +53352,9 @@ static void an_phase_desugar_register(Compiler *c) {
   lower_run(c, &lc, LW_DEFINE_METHOD_PROC_ARG);     /* define_method(:m, -> { }) -> define_method(:m) { } */
   lower_run(c, &lc, LW_DEFINE_METHOD_PROC_ARG_EVAL); /* the same in a `K.class_eval do .. end` */
   AN_STEP_V("desugar_define_method_numbered_params", desugar_define_method_numbered_params(c));   /* ...and the blocks the two rows above made */
+  /* (and its dead rescue LoadError dropped once here, ahead of the scope walk: a module_function of a method one
+     def of which is in the clause took the clause's for a second live def and was refused) */
+  desugar_dead_load_error_rescue(c);
   /* (a define_method of another module's method is a def by now) */
   AN_STEP_V("desugar_rescued_module_function", desugar_rescued_module_function(c));   /* begin; def h; rescue; def h; end; module_function :h -> def self.h beside each, private :h */
   lower_run(c, &lc, LW_DEFINE_METHOD_CAPTURES);     /* class body local a define_method reads -> a global */
@@ -55261,6 +55383,7 @@ static void an_fixpoint_pf_rounds(Compiler *c, int optimistic) {
     ch |= AN_PASS("desugar_record_value_aliases", desugar_record_value_aliases(c));
     ch |= AN_PASS("desugar_core_initialize_calls", desugar_core_initialize_calls(c));   /* a.send(:initialize, n) on an Array -> a.clear.fill(nil, 0, n) */
     ch |= AN_PASS("desugar_random_number_calls", desugar_random_number_calls(c));   /* Random.random_number(10) -> Random.rand(10) */
+    ch |= AN_PASS("desugar_dead_load_error_rescue", desugar_dead_load_error_rescue(c));   /* begin; true; K = ::A; rescue LoadError; K = ::B; end -> begin; true; K = ::A; end */
     ch |= AN_PASS("desugar_class_value_builtin_cmethod", desugar_class_value_builtin_cmethod(c));   /* k.now on a boxed Time -> k.equal?(Time) ? Time.now : k.now */
     ch |= AN_PASS("desugar_class_value_class_eval", desugar_class_value_class_eval(c));   /* k.class_eval { } on a Class value -> k.instance_eval { } */
     ch |= AN_PASS("desugar_symbol_string_methods", desugar_symbol_string_methods(c));    /* :sym.match(re) -> :sym.to_s.match(re) */
@@ -57299,6 +57422,9 @@ static void an_phase_method_backstops(Compiler *c) {
       int bx = ba >= 0 && nt_kind(c->nt, ba) == NK_BlockArgumentNode ? nt_ref(c->nt, ba, "expression") : -1;
       if (bx < 0 || !an_block_arg_unnamed_method(c, &mholders, bx)) continue;
       AnDynEvidence ev = {dyn_arg, dyn_seen, ndyn};
+      /* (instance_eval calls it with its receiver) */
+      int ur = nt_ref(c->nt, u, "receiver");
+      if (nt_name_is(c->nt, u, SYM_INSTANCE_EVAL) && ur >= 0) an_dyn_evidence_add(c, &ur, 1, dyn_arg, dyn_seen, ndyn);
       method_obj_block_sites_each(c, cplan_user_fresh(c, u).mi, u, 0, an_dyn_evidence_site, &ev);
     }
     free(baids);

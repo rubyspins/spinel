@@ -493,14 +493,47 @@ void refuse_readonly_global_write(Compiler *c) {
 
 /* Class or module k and its mixins in CRuby's ancestor order (its prepends,
    itself, its includes, most recent first, each with its own), into out
-   after the n there */
+   after the n there; then the modules of the program its includes that may
+   not run (under a condition) mix in, which the list leaves out */
 static int cvar_ancestors(const Compiler *c, int k, int *out, int n, int cap, int depth) {
   if (k < 0 || k >= c->nclasses || depth > 16) return n;
   const ClassInfo *ci = &c->classes[k];
   for (int i = ci->nprepended_mods - 1; i >= 0 && n < cap; i--) n = cvar_ancestors(c, ci->prepended_mods[i], out, n, cap, depth + 1);
   if (n < cap) out[n++] = k;
   for (int i = ci->nincluded_mods - 1; i >= 0 && n < cap; i--) n = cvar_ancestors(c, ci->included_mods[i], out, n, cap, depth + 1);
+  int nmx = 0;
+  const LrMixin *mx = elab_class_mixins((Compiler *)c, k, &nmx);
+  for (int i = nmx - 1; i >= 0 && n < cap; i--) {
+    int mod = mx[i].kind == LR_INCLUDE ? elab_mixin_module((Compiler *)c, &mx[i]) : -1, seen = 0;
+    if (mod < 0 || mod >= c->nclasses || !comp_class_is_module((Compiler *)c, &c->classes[mod])) continue;
+    for (int j = 0; j < n && !seen; j++) seen = out[j] == mod;
+    if (!seen) n = cvar_ancestors(c, mod, out, n, cap, depth + 1);
+  }
   return n;
+}
+
+/* The cells (mixin_ancestry_cells) of the includes and prepends in class
+   k's chain that mix module mod in, whose run puts mod's class variables
+   ahead of an access from k, into out; -1 where mod is not mixed in that
+   way (k's own chain, a mixin with no cell, more than cap) */
+int cvar_mixin_cells(Compiler *c, int k, int mod, int *out, int cap) {
+  if (k < 0 || k >= c->nclasses || mod < 0 || mod >= c->nclasses || !comp_class_is_module(c, &c->classes[mod])) return -1;
+  int n = 0;
+  for (int p = k, d = 0; p >= 0 && d < c->nclasses; p = c->classes[p].parent, d++) {
+    int nmx = 0;
+    const LrMixin *mx = elab_class_mixins(c, p, &nmx);
+    for (int i = 0; i < nmx; i++) {
+      if (mx[i].kind != LR_INCLUDE && mx[i].kind != LR_PREPEND) continue;
+      int mm = elab_mixin_module(c, &mx[i]), anc[64], na = cvar_ancestors(c, mm, anc, 0, 64, 0), hit = 0;
+      for (int a = 0; a < na && !hit; a++) hit = anc[a] == mod;
+      if (!hit) continue;
+      int cell = mx[i].node >= 0 ? (int)nt_int(c->nt, mx[i].node, "mixin_anc_cell", 0) : 0;
+      if (!cell || n >= cap) return -1;
+      out[n++] = cell;
+    }
+    if (p == c->classes[p].parent) break;
+  }
+  return n > 0 ? n : -1;
 }
 
 /* The classes and modules up k's ancestors, k first */
@@ -535,7 +568,10 @@ static int cvar_own_holder(Compiler *c, const CvarWrites *w, int k, const char *
    raises RuntimeError at the access ("class variable @@rule of Olympians is
    overtaken by Gods") once both are set. The access is marked with the two
    holders (cvo_front, cvo_target, each the class id + 1), whose set flags
-   it asks where it runs (emit_cvar_overtaken_check) */
+   it asks where it runs (emit_cvar_overtaken_check), and with its cref
+   (cvo_cref), whose includes that mix a module holder in it asks too
+   (cvar_mixin_cells), so an access before such an include ran, or where it
+   did not run, reads the class's own */
 void mark_overtaken_class_vars(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   /* the cref each `@@x =` and `@@x ||=` writes in */
@@ -577,6 +613,7 @@ void mark_overtaken_class_vars(Compiler *c) {
       if (front < 0 || front == target) continue;
       nt_node_set_int(nt, id, "cvo_front", front + 1);
       nt_node_set_int(nt, id, "cvo_target", target + 1);
+      nt_node_set_int(nt, id, "cvo_cref", k + 1);
     }
   }
   free(w.node); free(w.cref);
@@ -8227,8 +8264,8 @@ void register_globals_consts(Compiler *c) {
     int old_id = nt_ref(nt, id, "old_name");
     const char *nw  = nw_id  >= 0 ? nt_str(nt, nw_id,  "name") : NULL;
     const char *old = old_id >= 0 ? nt_str(nt, old_id, "name") : NULL;
-    if (nw && nw[0] == '$' && is_c_ident(nw + 1) &&
-        old && old[0] == '$' && is_c_ident(old + 1)) {
+    if (nw && nw[0] == '$' && is_c_ident_u8(nw + 1) &&
+        old && old[0] == '$' && is_c_ident_u8(old + 1)) {
       /* (an alias names the global its old name stands for where it is
          made: `alias $c $a` after `alias $a $b` is $b too) */
       const char *to = comp_resolve_gvar(c, old + 1);
@@ -8253,7 +8290,7 @@ void register_globals_consts(Compiler *c) {
       /* skip alias names - they resolve to the original and need no separate slot */
       /* (not $0 / $PROGRAM_NAME: the program name is sp_program_name, no slot) */
       if (nm && is_program_name_global(nm)) { }
-      else if (nm && nm[0] == '$' && is_c_ident(nm + 1) &&
+      else if (nm && nm[0] == '$' && is_c_ident_u8(nm + 1) &&
           sp_streq(nm + 1, comp_resolve_gvar(c, nm + 1)))
         comp_gvar_intern(c, nm + 1);
       else if (nm && nm[0] == '$' && nm[1] == '-' && !sp_streq(nm + 1, comp_resolve_gvar(c, nm + 1)))
