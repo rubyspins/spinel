@@ -581,8 +581,8 @@ typedef struct {
   /* how compute_reachable reached it: by a call that passes a count of
      arguments it cannot take (miscalled, the "\x09<scope>" mark), or by
      anything else (called); see comp_scope_only_miscalled. Sent: by an arm
-     of a computed send, which names every method the name could be; see
-     comp_scope_only_sent */
+     of a computed send, or a class method by a call on a receiver nothing is
+     known of, which name every method it could be; see comp_scope_only_sent */
   unsigned char reach_miscalled, reach_called, reach_sent;
   /* a method's versions (#9898), from the load record once it is made:
      versioned, the record holds more than one version of the name (in any
@@ -3487,6 +3487,11 @@ int cls_fact_excludes_class_value(Compiler *c, int recv, int k);
    answers class method `nm` (comp_cmethod_candidates_at is empty)? Its call
    then reaches an instance's method of the name, never a class's. */
 int cr_recv_holds_no_answering_class(Compiler *c, int id, const char *nm);
+/* (analyze_pass.c) Did the class facts see call `id`'s receiver and learn
+   nothing of it (cls_fact_unbounded): the parameter of a block the program
+   stores and calls later? The call then lists every method of its name, a
+   class's too, with no sign that the receiver is that class. */
+int cr_recv_unknown(Compiler *c, int id);
 /* May node's value be an OpenStruct (an OpenStruct.new reaches it, or the
    walk has no answer for it), in a program that requires "ostruct"? */
 int cls_fact_may_ostruct(Compiler *c, int node);

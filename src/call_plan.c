@@ -20605,7 +20605,7 @@ static const char *feature_limit(Compiler *c, int id, int *stop, int *lx, char *
    type there, and no call the program writes runs the statement; one such
    send that does reach it raises NotImplementedError where it runs
    (emit_late_mixin_limit). Nor does a define_method of a computed name in a
-   method only the arms of such a send reach (comp_scope_only_sent): the
+   method only guesses reach (comp_scope_only_sent): the
    calls of a macro the program writes are expanded, so its own body runs
    for no other. */
 static int late_mixin_limit(Compiler *c, int id, const char *why) {
