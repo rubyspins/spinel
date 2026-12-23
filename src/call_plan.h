@@ -2730,6 +2730,8 @@ int cplan_missing(Compiler *c, int id, char *self_text, size_t cap, int *anon);
 int cplan_undef_stops(Compiler *c, int id, int cls, const char *name);
 /* Whether the load record places an active undef on the chain before this call. */
 int cplan_undef_before(Compiler *c, int id, int cls, const char *name);
+/* Can a call of the program give a method of this name a block? Followed through `...`, once per name. */
+int method_may_get_block(Compiler *c, const char *m);
 /* A conversion runs after the operator's argument. Can the load
    record rule it out for the whole evaluation? */
 int cplan_conversion_removed(Compiler *c, int site, int cls, const char *name);

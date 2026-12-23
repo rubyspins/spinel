@@ -2850,7 +2850,7 @@ static int calls_method_by_another_name(const NodeTable *nt, int id, const char 
    chain with no block at its entry gives m none. The methods the chain reaches are searched once each, nearest
    first (a cycle adds nothing); one more than the bound of forwarding calls away counts as given a block, as master
    answers. */
-static int method_may_get_block(Compiler *c, const char *m) {
+int method_may_get_block(Compiler *c, const char *m) {
   const NodeTable *nt = c->nt;
   const char **names = NULL;
   int *depth = NULL, nn = 0, cap_names = 0, cap_depth = 0, found = 0;
