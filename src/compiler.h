@@ -3489,10 +3489,13 @@ int cls_fact_excludes_class_value(Compiler *c, int recv, int k);
    answers class method `nm` (comp_cmethod_candidates_at is empty)? Its call
    then reaches an instance's method of the name, never a class's. */
 int cr_recv_holds_no_answering_class(Compiler *c, int id, const char *nm);
-/* (analyze_pass.c) Did the class facts see call `id`'s receiver and learn
-   nothing of it (cls_fact_unbounded): the parameter of a block the program
-   stores and calls later? The call then lists every method of its name, a
-   class's too, with no sign that the receiver is that class. */
+/* (analyze_pass.c) Is call `id` no sign that its receiver holds a class? One
+   typed as an instance of a class of the program's (`c.column` where
+   `c.is_a?(Order)`) holds none. Of one the class facts saw and learned
+   nothing of (cls_fact_unbounded: the parameter of a block the program
+   stores and calls later) the call lists every method of its name, a
+   class's too, which says nothing. A receiver a pass copied after the facts
+   is asked of as the one it is a copy of. */
 int cr_recv_unknown(Compiler *c, int id);
 /* May node's value be an OpenStruct (an OpenStruct.new reaches it, or the
    walk has no answer for it), in a program that requires "ostruct"? */
