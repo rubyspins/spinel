@@ -1924,6 +1924,8 @@ static void emit_reopen_pf_result(Compiler *c, int id, int pf, const char *call,
     buf_printf(b, "%s(%s)", oint_of(want), call);
   else if (want == pr && oint_kind(want) && wr.kind != RK_OPT && method_ret_is_oint(&c->scopes[pf]))
     buf_printf(b, "%s(%s)", oint_arg(want), call);
+  /* (a String is answered as its buffer: a call read as bytes takes them) */
+  else if (want == TY_STRING && call_reads_ret_bytes(c, id, pf)) buf_printf(b, "sp_strbuf_read(%s)", call);
   else buf_puts(b, call);
 }
 
