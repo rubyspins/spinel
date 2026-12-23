@@ -24712,6 +24712,43 @@ static int rbc_header_owner(const char *own) {
   return 0;
 }
 
+/* Can `defined?(Own::nm)` tell at run time whether this system has the constant: a clock or limit of Process
+   (process_platform_path), a Socket name (socket_table_path)? */
+static int rbc_defined_asks(const char *own, const char *nm) {
+  if (sp_streq(own, "Process")) return process_clock_const(nm) || process_rlimit_const(nm);
+  return sp_streq(own, "Socket") && sp_feature_required("socket") && rbc_socket_name(nm);
+}
+
+/* A new node reading `::Own::nm`, or -1. */
+static int rbc_path_node(NodeTable *nt, int like, const char *own, const char *nm) {
+  int recv = fwd_new_node_like(nt, like, "ConstantReadNode"), path = fwd_new_node_like(nt, like, "ConstantPathNode");
+  if (recv < 0 || path < 0) return -1;
+  nt_node_set_str(nt, recv, "name", own);
+  nt_node_set_int(nt, recv, "root_anchored", 1);
+  nt_node_set_str(nt, path, "name", nm);
+  nt_node_set_ref(nt, path, "parent", recv);
+  return path;
+}
+
+/* The bare read id becomes `defined?(::Own::nm) ? ::Own::nm : nm`. Returns 0 where a node is not to be had. */
+static int rbc_ask_system(NodeTable *nt, int id, const char *own) {
+  const char *nm = nt_str(nt, id, "name");
+  int asked = rbc_path_node(nt, id, own, nm), read = rbc_path_node(nt, id, own, nm);
+  int bare = nt_clone_subtree(nt, id), dn = fwd_new_node_like(nt, id, "DefinedNode");
+  int st1 = fwd_new_node_like(nt, id, "StatementsNode"), st2 = fwd_new_node_like(nt, id, "StatementsNode");
+  int els = fwd_new_node_like(nt, id, "ElseNode");
+  if (asked < 0 || read < 0 || bare < 0 || dn < 0 || st1 < 0 || st2 < 0 || els < 0) return 0;
+  nt_node_set_ref(nt, dn, "value", asked);
+  nt_node_set_arr(nt, st1, "body", &read, 1);
+  nt_node_set_arr(nt, st2, "body", &bare, 1);
+  nt_node_set_ref(nt, els, "statements", st2);
+  nt_node_reset_keep_loc(nt, id, "IfNode");
+  nt_node_set_ref(nt, id, "predicate", dn);
+  nt_node_set_ref(nt, id, "statements", st1);
+  nt_node_set_ref(nt, id, "subsequent", els);
+  return 1;
+}
+
 /* The name node w writes as a constant, or NULL; *scoped is 1 for a write of the constant in the scope it is
    written in, 0 for a qualified one (`M::X = 1`, `self::X += 1`), whose scope is not worked out here. */
 static const char *rbc_written_name(const NodeTable *nt, int w, int *scoped) {
@@ -24812,6 +24849,7 @@ void desugar_reopened_builtin_constants(Compiler *c) {
   rbc_gather_writes(nt, par, &names, &scopes);
   int *reads = sp_xmalloc(sizeof(int) * (size_t)n0);
   const char **owns = sp_xmalloc(sizeof(char *) * (size_t)n0);
+  char *asks = sp_xmalloc((size_t)n0);
   int nr = 0;
   NT_FOREACH_KIND(nt, NK_ConstantReadNode, id) {
     const char *nm = nt_str(nt, id, "name");
@@ -24831,8 +24869,12 @@ void desugar_reopened_builtin_constants(Compiler *c) {
           !is_builtin_module_name(q) && !is_builtin_exception_name(q) &&
           !(sp_streq(own, "Socket") && sp_feature_required("socket") && rbc_socket_name(nm)))
         continue;
-      /* (where this system may not have it, CRuby reads the program's own of that name) */
-      if (rbc_header_owner(own) && sp_strset_has(&names, nm)) break;
+      /* (where this system may not have it, CRuby reads the program's own of that name: defined? asks, where it can) */
+      asks[nr] = rbc_header_owner(own) && sp_strset_has(&names, nm);
+      /* (every system has Process's other names: CLOCK_MONOTONIC, WNOHANG) */
+      if (sp_streq(own, "Process") && !rbc_defined_asks(own, nm)) asks[nr] = 0;
+      NodeKind up = par[id] >= 0 ? nt_kind(nt, par[id]) : NK_NilNode;
+      if (asks[nr] && (!rbc_defined_asks(own, nm) || up == NK_DefinedNode || up == NK_ConstantPathNode)) break;
       reads[nr] = id;
       owns[nr++] = own;
       break;
@@ -24840,6 +24882,10 @@ void desugar_reopened_builtin_constants(Compiler *c) {
   }
   /* rewritten after the walk: a new node moves the parent map */
   for (int i = 0; i < nr; i++) {
+    if (asks[i]) {
+      if (!rbc_ask_system(nt, reads[i], owns[i])) break;
+      continue;
+    }
     int recv = fwd_new_node_like(nt, reads[i], "ConstantReadNode");
     if (recv < 0) break;
     nt_node_set_str(nt, recv, "name", owns[i]);
@@ -24849,6 +24895,7 @@ void desugar_reopened_builtin_constants(Compiler *c) {
   }
   free(reads);
   free(owns);
+  free(asks);
   sp_strset_free_owned(&set);
   sp_strset_free_owned(&names);
   sp_strset_free_owned(&scopes);
