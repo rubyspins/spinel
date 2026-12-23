@@ -150,6 +150,8 @@ typedef enum {
 } BsuperArm;
 /* The count super id passes where the builtin it reaches cannot take it (BSUP_ARITY), and CRuby's "expected"
    text into *exp; -1 where it can, or the owner's facts do not prove it */
+/* the node whose line a refusal of call id prints: the place the trace of an extended Hash or Array stopped, else the call */
+int cplan_refused_at(const Compiler *c, int id);
 int cplan_super_wrong_count(Compiler *c, int id, const char **exp);
 /* Does super id pass a count only the run gives (a bare super's rest or keywords, a splat) into a builtin whose
    counts are lo..hi: its builtin arm gathers it and checks the count (emit_super_gathered_args), or its call on
@@ -3259,7 +3261,12 @@ int cplan_instance_lookup_closed(Compiler *c, int id);
 int scope_is_emitted(Compiler *c, int s);
 /* The functions a boxed UnboundMethod can hold, each with a capture
    that supplies its calling convention. Shared by bind and bind_call. */
-typedef struct { int mi, capture, forwarded; } CplanHeldMethod;
+typedef struct { int mi, capture, forwarded, singleton_ci; } CplanHeldMethod;
+/* Is mi the singleton definition installed throughout capture mn? */
+int cplan_singleton_capture_fixed(Compiler *c, int mn, int mi);
+/* The concrete functions a typed singleton bind_call may hold, with
+   their attached class indices plus one. Space for 2*(VER_MAX_ARMS+1). */
+int cplan_singleton_bind_targets(Compiler *c, const CallPlan *p, CplanHeldMethod *out);
 /* The prefix through mi, if it can be the receiver's current entry. */
 int cplan_bind_call_entry(Compiler *c, int id, int cls, int mi, CplanInstanceArm *arms);
 void cplan_record_held_methods(Compiler *c);
@@ -3828,6 +3835,8 @@ int cplan_class_value_allocate(Compiler *c, int id);
    class's own method, for a `new` too: one a superclass or an alias
    defines is not its own) added to its side. */
 int cplan_cmethod_target(Compiler *c, int id, int ci, const char *name, unsigned flags);
+/* Does the builtin class name reader answer this call in a class method? */
+int call_is_cmethod_class_name(Compiler *c, int id);
 /* The method scope call `id` reaches for `name` on class `cls` under the
    lookup `flags` (0 for the instance chain, CT_OWN for cls's own table,
    CT_CMETHOD for the class side, CT_TOP for top-level defs, CT_INCLUDED
@@ -4053,5 +4062,11 @@ int cplan_splat_mutator_user_reachable(Compiler *c, int id, const char *name);
    or attr_reader in its chain)? Used to prove a side-effect-free call on a
    builtin receiver cannot run user code. */
 int cplan_builtin_reopened_defines(Compiler *c, const char *nm);
+
+/* Whether the program gives the builtin class `cn` (e.g. CORE_ARRAY or
+   CORE_HASH) a non-builtin `[]=` of its own (a reopen, or a module it
+   includes or prepends): the value form of `x[k] = v` then answers that
+   method's value, not `v`. */
+int cplan_program_defines_builtin_aset(Compiler *c, int cn);
 
 #endif

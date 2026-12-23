@@ -18,8 +18,8 @@ const char *sp_sprintf(const char *fmt, ...) SP_PRINTF_FORMAT(1, 2);  /* defined
 #ifdef SP_THREADS
 #include <pthread.h>
 extern pthread_mutex_t sp_heap_lock;
-#define SP_HEAP_LOCK()   pthread_mutex_lock(&sp_heap_lock)
-#define SP_HEAP_UNLOCK() pthread_mutex_unlock(&sp_heap_lock)
+#define SP_HEAP_LOCK()   sp_mutex_rt_lock(&sp_heap_lock)
+#define SP_HEAP_UNLOCK() sp_mutex_rt_unlock(&sp_heap_lock)
 #else
 #define SP_HEAP_LOCK()   ((void)0)
 #define SP_HEAP_UNLOCK() ((void)0)
@@ -1541,7 +1541,7 @@ sp_Bigint *sp_brat_round_b(sp_BigRational *r);
    count for no real gain, so those two stay put instead. */
 sp_RbVal sp_marv_arr_new(void);
 void sp_marv_arr_push(sp_RbVal a, sp_RbVal v);
-sp_RbVal sp_marv_box_complex(sp_float re, sp_float im, int fl);
+sp_RbVal sp_marv_box_complex(sp_RbVal re, sp_RbVal im);
 sp_RbVal sp_marv_box_rational(sp_int n, sp_int d);
 void sp_marv_raise(const char *cls, const char *msg);
 

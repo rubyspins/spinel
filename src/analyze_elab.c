@@ -212,6 +212,7 @@ struct LoadRecord {
   struct LrEditHook { int cls, sg, node, call; char *name; LrKind kind; } *edit_hooks;
   int nedit_hooks, cedit_hooks;
   struct LrHist *hist; int nhist, chist, *hhead, nhbuckets;   /* nhbuckets: hhead's heads, grown with the histories (lr_hist) */
+  ANameHash undef_names;   /* method names with at least one LR_UNDEF in hist (keys borrowed from hist[].name) */
   /* [ncls] main's history (Object's) and each class the walk made, a
      record class's among them (elab_rec_open). One registration makes
      after the walk (an object's singleton class, which its extends and
@@ -353,6 +354,7 @@ struct LoadRecord {
   int *late_refl, nlate_refl, clate_refl;   /* (history, node) pairs: a method list or a presence reader that may meet the history before its first version runs (lr_late_make), which a late accessor asks of (lr_hist_late_accessor) */
   struct LrSettle *set; int nset, cset;   /* the answers recorded ahead of a later region, to recompute (lr_settle_regions) */
   unsigned char unseen;      /* elab_runs_unseen's memo: 1 no, 2 yes */
+  unsigned char suspends;    /* lr_may_suspend's memo: 1 no, 2 yes */
   unsigned char consts;      /* lr_const_seen's memo: 1 the program makes constants only as it writes them, 2 not */
   struct { int node, node_next; char *name; unsigned char is_hdr; } *srcw; int nsrcw, csrcw;   /* the constant writes the source has, before any pass (elab_note_const_writes) */
   int *srcw_by_node, nsrcw_by_node;   /* [nsrcw_by_node] head index in srcw (-1: none) by node id (elab_swap_nodes) */
@@ -1556,7 +1558,7 @@ static void *lr_dup(const void *v, size_t sz) {
    kept. A question asked inside the frame may hold the parents it read
    (elab_node_parents) while it asks another that places a node here: a
    climb (lr_in_body) reads a block's run (lr_ext_of: lr_class_ref_at), and
-   elab_in_record_kept_block makes the run points (lr_run_points). Freed
+   elab_call_window makes the run points (lr_run_points). Freed
    when they moved, the parents such a climb read on were another
    allocation's: on glibc a climb from a call of an iterator with a block
    read node 0 as its own parent and never ended (macOS kept the old
@@ -2173,6 +2175,8 @@ static void lr_version(LoadRecord *r, int a, int b, const char *name, LrDef d) {
   if (d.target) d.target = sp_xstrdup(d.target);
   x->v = lr_grow(x->v, &x->cap, x->n, sizeof *x->v);
   x->v[x->n++] = d;
+  if (d.kind == LR_UNDEF && a >= LR_MAIN && x->name && !anh_has(&r->undef_names, x->name))
+    anh_add(&r->undef_names, x->name);
   if ((r->anon_busy || r->sc_busy || r->hc_busy || r->ap_busy || r->ndask) && lr_key_memo(a)) {   /* (lr_anon_defines', lr_stored_code_defines', lr_held_code_defines' and lr_body_defines' journal) */
     r->anon_jr = lr_grow(r->anon_jr, &r->canon_jr, r->nanon_jr, sizeof *r->anon_jr);
     r->anon_jr[r->nanon_jr].a = a; r->anon_jr[r->nanon_jr].b = b; r->anon_jr[r->nanon_jr].name = name;
@@ -8308,6 +8312,28 @@ static int lr_mixes_no_file_load(Compiler *c, int n, const char *nm) {
       return core_method_vis(w, nm, 1, NULL) == 0 && lr_const_stays_builtin(c, w, &c->lrec->mixin_builtin[i]);
   return 0;
 }
+/* Is node n a constant path (`App::Model::Macros`) that names a module or
+   class of the program's, or nothing at all (a NameError, which mixes nothing
+   in): does each name in it have a class or module statement of the
+   program's, and no other write the record reads, and is none a builtin's?
+   Asked by the names alone: a path in a class body the walk has not reached
+   yet resolves to no class (const_node_class_ref). A Method of const_set,
+   whose write is not read, is the caller's to exclude. */
+static int lr_path_of_program_modules(Compiler *c, int n) {
+  const NodeTable *nt = c->nt;
+  LoadRecord *r = c->lrec;
+  if (nt_kind(nt, n) != NK_ConstantPathNode) return 0;
+  for (; n >= 0; n = nt_kind(nt, n) == NK_ConstantPathNode ? nt_ref(nt, n, "parent") : -1) {
+    const char *xn = nt_is_const_ref_kind(nt_kind(nt, n)) ? nt_str(nt, n, "name") : NULL;
+    if (!xn || is_builtin_class_name(xn) || is_builtin_module_name(xn) || is_builtin_module_const_name(xn)) return 0;
+    int i = lr_srcw_next(r, nt, xn, -1, 0);
+    if (i < 0) return 0;
+    for (; i >= 0; i = lr_srcw_next(r, nt, xn, i, 0))
+      if (!nt_is_class_or_mod_kind(nt_kind(nt, r->srcw[i].node))) return 0;
+    if (lr_call_writes_const_in_tree(r, nt, NULL, xn, 0) || lr_tree_writes_const(nt, xn)) return 0;
+  }
+  return 1;
+}
 /* Is call n a `load(f)`, `require(f)` or `require_relative(f)`, without a
    receiver or on self, in a method of a class whose body defines that name
    itself? Then the method its self finds is the program's, never Kernel's
@@ -8335,7 +8361,7 @@ static int lr_mixes_no_file_load(Compiler *c, int n, const char *nm) {
      constant naming a module of the program's, or Comparable or Enumerable,
      which have no method of the name (lr_mixes_no_file_load), nor any where
      it may mix in another (lr_mixin_may_take_another), no Method of
-     one of these forms or a send, or of a name the source does not spell, no
+     one of these forms, a const_set or a send, or of a name the source does not spell, no
      eval of a String and no send of a computed name with more than one
      argument, a block or a splat (one handed at most one plain argument
      reaches none of these forms that makes or mixes in a method, and a
@@ -8404,7 +8430,8 @@ static int lr_own_file_load(Compiler *c, int n) {
         sp_streq(m, "public_instance_method") || sp_streq(m, "singleton_method"))
       for (int j = u; j < an; j++) {
         const char *a = vis_arg_name(nt, xv[j]);
-        if (!a || is_method_naming_call(a) || is_mixin_call(a) || sp_streq(a, "import_methods") || is_send_family(a)) return 0;
+        if (!a || is_method_naming_call(a) || is_mixin_call(a) || sp_streq(a, "import_methods") || is_send_family(a) ||
+            is_const_set_name(a)) return 0;
       }
     if (is_method_naming_call(m))
       for (int j = u; j < an; j++) {
@@ -8420,7 +8447,7 @@ static int lr_own_file_load(Compiler *c, int n) {
         if (!nt_is_const_ref_kind(nt_kind(nt, xv[j]))) return 0;
         if (lr_mixes_no_file_load(c, xv[j], nm)) continue;
         int ref = const_node_class_ref(c, xv[j]);
-        if (!CLASS_REF_IS_PROG(ref) || c->classes[ref].core_slot >= 0) return 0;
+        if (CLASS_REF_IS_PROG(ref) ? c->classes[ref].core_slot >= 0 : !lr_path_of_program_modules(c, xv[j])) return 0;
       }
   }
   return 1;
@@ -10169,6 +10196,8 @@ static void lr_record_drop(LoadRecord *r) {
   if (r->cls) memset(r->cls, 0, sizeof *r->cls * (size_t)r->ncls);
   for (int b = 0; r->hhead && b < r->nhbuckets; b++) r->hhead[b] = -1;
   lr_nix_drop(r);
+  anh_free(&r->undef_names);
+  memset(&r->undef_names, 0, sizeof r->undef_names);
   r->nhist = 0; r->frontier = 0; r->nset = 0;
   r->slot_builds = -1;
   r->nentries = 0; r->indexed = r->opened = r->lated = -1;   /* the by-name index and the open and late bits are of the dropped histories */
@@ -15351,7 +15380,7 @@ int elab_chain_mixin_has_method(Compiler *c, int cls, const char *name) {
    and before main's top level's, which a `def inherited` there does not
    shadow */
 static int lr_sg_tail_end(const char *name) {
-  return name && (is_module_hook_name(name) || is_hook_protocol_name(name)) ? 2 : 5;
+  return name && bn_has_any2(name, BN_MODULE_HOOK_NAME, BN_P_IS_HOOK_PROTOCOL_NAME) ? 2 : 5;
 }
 static int lr_sg_tail_m(Compiler *c, int cls, const char *name, int mod, LoadPoint p, int late, int vis, const LrDef **out, int depth, int *unsure, unsigned flags, LrModMemo *memo) {
   int tail[LR_TAIL_N];
@@ -15505,9 +15534,14 @@ static int lr_cmethod_next(Compiler *c, int cls, const char *name) {
   }
   return LR_UNKNOWN_CLASS;
 }
+int elab_name_has_undef(const Compiler *c, const char *name) {
+  const LoadRecord *r = c ? c->lrec : NULL;
+  if (!r || (!r->recorded && !r->walk) || !r->undef_names.n || !name) return 0;
+  return anh_has(&r->undef_names, name);
+}
 /* See analyze.h. lr_sg_chain_find's walk, with a mixin's undef stopping it as in CRuby. */
 int elab_cmethod_stops_at(Compiler *c, int cls, const char *name, LoadPoint p) {
-  if (!lr_ready(c, p) || !name || p.region < 0) return 0;
+  if (!lr_ready(c, p) || !name || p.region < 0 || !elab_name_has_undef(c, name)) return 0;
   LrModMemo memo;
   lr_memo_init(&memo);
   int res = 0, shared = -1;
@@ -17522,6 +17556,7 @@ static int lr_mix_behind_own(Compiler *c, int held, int k, int cls, int sg, cons
    between p0 and p1: a module that has or may have the name mixed into a
    class on it, code the record cannot follow run on one of them that may
    define (LR_OPAQUE_DEFINES)? */
+static int lr_hist_mixed_at(Compiler *c, const LrHist *h);
 static int lr_chain_moves(Compiler *c, int cls, int sg, const char *name, LoadPoint p0, LoadPoint p1) {
   LoadRecord *r = c->lrec;
   int nk = 0, nc = 0;
@@ -17539,6 +17574,10 @@ static int lr_chain_moves(Compiler *c, int cls, int sg, const char *name, LoadPo
       if (lr_mix_behind_own(c, held, k, cls, sg, name, m)) continue;
       /* (an unreopened builtin module that lacks the name moves nothing for it, as elab_chain_settled reads it) */
       if (lr_mixin_lacks(c, m, name)) continue;
+      /* (a module's one version that its one mixin makes a method of the class: a change point of the span,
+         lr_span_take, whose cell is written at the mixin) */
+      int mmod = sg || m->node < 0 ? -1 : elab_mixin_module(c, m);
+      if (mmod >= 0 && lr_hist_mixed_at(c, lr_hist(r, mmod, 0, name, 0)) == m->node) continue;
       if (lr_inside(c, m->node, p0, p1) &&
           (lr_mixin_class(c, m) < 0 || lr_search(c, m->mod, 0, name, -1, p1, 1, 0, NULL, 0) != ELAB_NO)) return 1;
     }
@@ -17572,6 +17611,8 @@ int elab_chain_settled(Compiler *c, int cls, int sg, const char *name, LoadPoint
       if (lr_mixin_lacks(c, m, name)) continue;
       if (lr_later(c, &m->mod, m->ref) < 0) return 0;
       if (lr_search(c, m->mod, 0, name, -1, end, 1, 0, NULL, 0) == ELAB_NO) continue;
+      /* (one whose version's cell its statement writes, lr_hist_mixed_at: the versions tell it apart) */
+      if (!sg && m->node >= 0 && lr_hist_mixed_at(c, lr_hist(r, m->mod, 0, name, 0)) == m->node) continue;
       if (elab_mixin_may(c, m) || elab_cmp(elab_point_of(c, m->node), p) != PROG_BEFORE) return 0;
     }
   }
@@ -19348,6 +19389,31 @@ static int lr_exit_in_load(Compiler *c, LoadRecord *r) {
   return r->exit_load = (signed char)ends;
 }
 
+/* May an invocation be suspended in the middle of its body while the load
+   goes on: does the program name Fiber or Thread, or step an Enumerator by
+   hand (`e.next`), whose body runs in a fiber of its own? Such an invocation
+   resumes after statements past its call have run, a redefinition among
+   them. Read from the tree, once. */
+static int lr_may_suspend(Compiler *c, LoadRecord *r) {
+  if (!r->suspends) {
+    const NodeTable *nt = c->nt;
+    int hit = 0, n = 0;
+    const int *v = nt_nodes_of_kind(nt, NK_ConstantReadNode, &n);
+    for (int i = 0; !hit && i < n; i++) {
+      const char *nm = nt_str(nt, v[i], "name");
+      hit = nm && (!strcmp(nm, "Fiber") || !strcmp(nm, "Thread"));
+    }
+    v = nt_nodes_of_kind(nt, NK_CallNode, &n);
+    for (int i = 0; !hit && i < n; i++) {
+      const char *nm = nt_str(nt, v[i], "name");
+      hit = nm && nt_ref(nt, v[i], "receiver") >= 0 &&
+            (!strcmp(nm, "next") || !strcmp(nm, "peek") || !strcmp(nm, "next_values") || !strcmp(nm, "peek_values"));
+    }
+    r->suspends = hit ? 2 : 1;
+  }
+  return r->suspends == 2;
+}
+
 int elab_call_window(Compiler *c, int id, ElabWindow *w) {
   LoadRecord *r = elab_fresh(c);
   int np;
@@ -19383,7 +19449,10 @@ int elab_call_window(Compiler *c, int id, ElabWindow *w) {
   if (v && v->is_proc_form && v->pf_source > 0 && v->pf_source <= c->nscopes) v = &c->scopes[v->pf_source - 1];
   if (v && v->def_node == a && v->replaced && elab_body_def(c, id) == a &&
       elab_version_end(c, v->class_id, v->name, v->is_cmethod, a, &end) == ELAB_YES &&
-      !elab_version_captured(c, v->name) && elab_runs_with(c, id, a)) {
+      !elab_version_captured(c, v->name) && elab_runs_with(c, id, a) &&
+      /* (an invocation suspended in the body resumes past the version's end,
+         and its later calls meet the definitions made meanwhile) */
+      !lr_may_suspend(c, r)) {
     w->to = end;
     w->closed = 1;
   }
@@ -19448,8 +19517,6 @@ int elab_runs_later(Compiler *c, int id) {
    window. */
 int elab_in_record_kept_block(Compiler *c, int id) {
   int n;
-  /* (the parents after the run points: making them may place nodes, which the climb then reads) */
-  lr_run_points(c);
   const int *par = elab_node_parents(c, &n);
   return lr_in_body(c, par, n, id, LRW_KEPT, 0);
 }
@@ -19881,12 +19948,32 @@ int elab_class_mixins_before(Compiler *c, int cls, int id) {
 }
 
 typedef struct { int m, nh, any, *cp; } LrSpanAcc;
+/* The mixin statement where module history h's one version becomes a class's method (elab_version_mixed_at), -1 */
+static int lr_hist_mixed_at(Compiler *c, const LrHist *h) {
+  if (!h || h->n != 1) return -1;
+  ElabVersion v = { &h->v[0], (int)(h - c->lrec->hist), 0, 1 };
+  return elab_version_mixed_at(c, &v);
+}
+static void lr_span_cp(LrSpanAcc *s, int seq) {
+  if (!(s->m & (s->m - 1))) s->cp = sp_xrealloc(s->cp, sizeof(int) * (size_t)(s->m ? 2 * s->m : 1));
+  int k = s->m++;
+  while (k > 0 && s->cp[k - 1] > seq) { s->cp[k] = s->cp[k - 1]; k--; }
+  s->cp[k] = seq;
+}
 /* history h's versions inside the window (p0, p1), when it is one of cls's ancestors' */
 static void lr_span_take(Compiler *c, const LrHist *h, int cls, int sg, LoadPoint p0, LoadPoint p1, int post, LrSpanAcc *s) {
   /* (a module's singleton is on its own singleton's chain alone: one that extends it takes its instance methods) */
   int msg = h->b && h->a != cls && h->a >= 0 && h->a < c->nclasses && comp_class_is_module(c, &c->classes[h->a]);
   if ((h->b != sg && !sg) || msg || !lr_in_ancestry(c, cls, sg, h->a, p1)) return;
   int had = s->m;
+  /* (a module's version a class meets from its one mixin on: the change is at the mixin, lr_chain_moves passes it) */
+  int mixed = sg ? -1 : lr_hist_mixed_at(c, h);
+  if (mixed >= 0) {
+    LoadPoint q = elab_point_of(c, mixed);
+    if (lr_inside(c, mixed, p0, p1) && elab_cmp(p0, q) == PROG_BEFORE && elab_cmp(q, p1) == PROG_BEFORE) lr_span_cp(s, q.seq);
+    s->nh += s->m > had;
+    return;
+  }
   for (int j = 0; j < h->n; j++) {
     const LrDef *v = &h->v[j];
     /* (a version a body makes that first runs after the load is in a window that reaches past it: LoadRecord.post) */
@@ -19894,10 +19981,7 @@ static void lr_span_take(Compiler *c, const LrHist *h, int cls, int sg, LoadPoin
     if (!lr_is_version(v) || (v->body ? after : !lr_inside(c, v->node, p0, p1))) continue;
     LoadPoint q = elab_point_of(c, v->node);
     if (v->may || elab_cmp(p0, q) != PROG_BEFORE || elab_cmp(q, p1) != PROG_BEFORE) { s->any = 1; continue; }
-    if (!(s->m & (s->m - 1))) s->cp = sp_xrealloc(s->cp, sizeof(int) * (size_t)(s->m ? 2 * s->m : 1));
-    int k = s->m++;
-    while (k > 0 && s->cp[k - 1] > q.seq) { s->cp[k] = s->cp[k - 1]; k--; }
-    s->cp[k] = q.seq;
+    lr_span_cp(s, q.seq);
   }
   s->nh += s->m > had;
 }
@@ -25412,6 +25496,11 @@ static int lr_feat_plain_begin(const NodeTable *nt, int node) {
          nt_ref(nt, node, "else_clause") < 0 &&
          nt_ref(nt, node, "ensure_clause") < 0;
 }
+/* ...one with an ensure and nothing else */
+static int lr_feat_ensure_begin(const NodeTable *nt, int node) {
+  return node >= 0 && nt_kind(nt, node) == NK_BeginNode && nt_ref(nt, node, "rescue_clause") < 0 &&
+         nt_ref(nt, node, "else_clause") < 0 && nt_ref(nt, node, "ensure_clause") >= 0;
+}
 /* Is class/module k equal to mod, Object, or an ancestor of mod at p? */
 static int lr_feat_mod_or_anc(Compiler *c, int mod, int k, LoadPoint p) {
   if (k < 0 || k == mod) return 1;
@@ -25879,7 +25968,8 @@ static int lr_feat_writes_after_supers(const NodeTable *nt, int hb, const char *
   return first_w != LLONG_MAX && last_s < first_w;
 }
 /* Is a statement of the hook's body a write of its parameter, alone or under a modifier's condition (`base = x`,
-   `base = x if c`), with a statement holding a super after it? */
+   `base = x if c`), with a statement holding a super after it: 1; one that holds a write of it elsewhere and no
+   super (`c && (base = x)`): 2 */
 static int lr_feat_stmt_write_then_super(NodeTable *nt, int hb, const char *param) {
   int n = 0;
   const int *st = nt_kind(nt, hb) == NK_StatementsNode ? nt_arr(nt, hb, "body", &n) : &hb;
@@ -25888,15 +25978,17 @@ static int lr_feat_stmt_write_then_super(NodeTable *nt, int hb, const char *para
   for (int i = 0; i < n; i++) {
     int s = st[i];
     NodeKind k = nt_kind(nt, s);
-    if (wrote && lr_node_has_super(nt, s)) return 1;
+    if (wrote && lr_node_has_super(nt, s)) return wrote;
     int w = s;
     if (k == NK_IfNode || k == NK_UnlessNode) {
       int b = nt_ref(nt, s, "statements"), bn = 0;
       const int *bs = b >= 0 ? nt_arr(nt, b, "body", &bn) : NULL;
       w = bn == 1 && nt_ref(nt, s, k == NK_IfNode ? "subsequent" : "else_clause") < 0 ? bs[0] : -1;
     }
+    long long first_w = LLONG_MAX, last_s = -1;
     if (w >= 0 && nt_kind(nt, w) == NK_LocalVariableWriteNode && sp_streq(nt_str(nt, w, "name"), param) &&
         !lr_feat_self_write(nt, w, param)) wrote = 1;
+    else if (!wrote && (lr_feat_param_span(nt, s, param, &first_w, &last_s), first_w != LLONG_MAX && last_s < 0)) wrote = 2;
   }
   return 0;
 }
@@ -25932,6 +26024,13 @@ static int lr_feat_stmt_ok(Compiler *c, int s, const char *param) {
   NodeKind k = nt_kind(nt, s);
   if (k == NK_IfNode || k == NK_UnlessNode) return lr_feat_cond_ok(c, s, param);
   if (lr_feat_plain_begin(nt, s)) return lr_feat_list_ok(c, nt_ref(nt, s, "statements"), param);
+  /* (`begin ... ensure ... end` stays as it is, a super in either part a copy of the mixin there, lr_feat_supers;
+     not with a return, which lr_feat_elim takes out only where it stands in a list or a condition) */
+  if (lr_feat_ensure_begin(nt, s)) {
+    int en = nt_ref(nt, s, "ensure_clause");
+    return !lr_feat_jump(c, s, NULL, 1) && lr_feat_list_ok(c, nt_ref(nt, s, "statements"), param) &&
+           lr_feat_list_ok(c, nt_ref(nt, en, "statements"), param);
+  }
   /* (`x = super`: the super's statement, then a write of its value, lr_feat_supers) */
   if (k == NK_LocalVariableWriteNode && nt_ref(nt, s, "value") >= 0 && nt_is_super_kind(nt_kind(nt, nt_ref(nt, s, "value"))) &&
       !(param && nt_str(nt, s, "name") && sp_streq(nt_str(nt, s, "name"), param)))
@@ -26092,6 +26191,11 @@ static void lr_feat_supers(NodeTable *nt, int list, int node, int put, const cha
     return;
   }
   if (lk == NK_ElseNode) { lr_feat_supers(nt, nt_ref(nt, list, "statements"), node, put, param); return; }
+  if (lr_feat_ensure_begin(nt, list)) {
+    lr_feat_supers(nt, nt_ref(nt, list, "statements"), node, put, param);
+    lr_feat_supers(nt, nt_ref(nt, nt_ref(nt, list, "ensure_clause"), "statements"), node, put, param);
+    return;
+  }
   if (lk != NK_StatementsNode) return;
   int n = 0;
   const int *st0 = nt_arr(nt, list, "body", &n);
@@ -26620,6 +26724,54 @@ static int lr_in_kept_block(Compiler *c, int node, int cls, LoadPoint p) {
   /* (a def whose value is the stored block: `run { ... }.call` runs it) */
   return !ret || lr_value_use(nt, par, call, -1) == 0;
 }
+/* Does a feature hook's body do nothing but its supers (`super`, `super(base)`, a literal)? */
+static int lr_feat_body_inert(const NodeTable *nt, int hb) {
+  int n = 1;
+  const int *st = hb >= 0 && nt_kind(nt, hb) == NK_StatementsNode ? nt_arr(nt, hb, "body", &n) : &hb;
+  for (int i = 0; hb >= 0 && i < n; i++) {
+    NodeKind k = nt_kind(nt, st[i]);
+    if ((nt_is_super_kind(k) && nt_ref(nt, st[i], "block") < 0) || k == NK_NilNode || k == NK_TrueNode ||
+        k == NK_FalseNode || k == NK_SelfNode || k == NK_SymbolNode || k == NK_IntegerNode) continue;
+    return 0;
+  }
+  return 1;
+}
+/* A feature hook the mixin at node leaves unrun, where CRuby runs it, and whose body does more than its supers:
+   NotImplementedError where the statement runs. In a block of Class.new or Struct.new (the hook is expanded only in
+   a class body); after a `remove_method` of the hook under a run-time condition (desugar_feature_hook_removes),
+   where that removal has not run. Other hooks left unrun stay silent: a Concern's, whose effects the deps record
+   makes (docs/limitations.md) */
+static void lr_feat_left_raise(Compiler *c, const LrEvent *v, int node, int hb, int is_builder, const LrDef *sole,
+                               LoadPoint p, LrSpans *out) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  if (lr_feat_body_inert(nt, hb) || v->mod < 0 || v->mod >= c->nclasses) return;
+  char mark[48] = "";
+  if (!is_builder) {
+    /* (the hook's history: its def, which surely ran, then the marked removal, which may not have) */
+    const LrHist *h = sole ? NULL : lr_hist(c->lrec, v->mod, 1, v->name, 0);
+    if (!h || h->n != 2 || h->v[0].kind != LR_DEF || h->v[0].may || h->v[1].kind != LR_REMOVE ||
+        !nt_int(nt, h->v[1].node, "feat_rm_mark", 0) || elab_method_at(c, v->mod, v->name, 1, p, NULL) != ELAB_UNKNOWN)
+      return;
+    snprintf(mark, sizeof mark, "$__spinel_featrm%d", h->v[1].node);
+  }
+  const char *mn = class_ruby_name(c, v->mod);
+  char msg[384];
+  snprintf(msg, sizeof msg, is_builder ? "%s.%s is not run for a mixin in a block of Class.new or Struct.new; mix %s in a class body"
+                                       : "%s.%s, which a remove_method under a condition left in place, is not run by the mixin%.0s",
+           mn ? mn : "the module", v->name, mn ? mn : "the module");
+  int ea[2] = { ast_const_read(nt, "NotImplementedError"), ast_str(nt, msg) };
+  int rz = ast_call_args(nt, -1, "raise", ea, 2);
+  if (mark[0]) {
+    int st = ast_stmts(nt, &rz, 1), un = nt_new_node(nt, "UnlessNode");
+    nt_node_set_ref(nt, un, "predicate", ast_gvar_read(nt, mark));
+    nt_node_set_ref(nt, un, "statements", st);
+    rz = un;
+  }
+  (void)node;
+  int *ids = sp_xmalloc(sizeof(int));
+  ids[0] = rz;
+  lr_span_add(out, ids, 1, NULL, NULL);
+}
 static int lr_fire_mixin(Compiler *c, const LrEvent *v, int node, int frame, LoadPoint p, LrSpans *out) {
   if (v->cls >= 0 && lr_in_kept_block(c, node, v->cls, p)) return 0;
   NodeTable *nt = (NodeTable *)c->nt;
@@ -26736,11 +26888,13 @@ static int lr_fire_mixin(Compiler *c, const LrEvent *v, int node, int frame, Loa
        parameter only in its supers is spliced with the parameter a local of the includer's body, and each super
        looks at the value when it runs: the includer itself mixes in, another class or module raises
        NotImplementedError, anything else CRuby's TypeError, lr_feat_supers) */
-    if (hb >= 0 && param && !r->feat.param_writable && lr_feat_stmt_write_then_super(nt, hb, param)) {
+    /* (a write elsewhere in a statement, `c && (base = x)`, the same where it is so spliced; else left as before) */
+    int wts = hb >= 0 && param && !r->feat.param_writable ? lr_feat_stmt_write_then_super(nt, hb, param) : 0;
+    if (wts) {
       if ((sp_streq(v->name, "append_features") || sp_streq(v->name, "prepend_features")) &&
           !lr_feat_param_read_outside_super(nt, hb, param))
         r->feat.param_writable = r->feat.base_check = 1;
-      else unsupported_feature(c, node, "a mixin hook that assigns to its parameter ahead of its super");
+      else if (wts == 1) unsupported_feature(c, node, "a mixin hook that assigns to its parameter ahead of its super");
     }
     /* (not a method of the name only an instance of a plain class answers, `class Other; def include(m)`: no
        class's self, where the mixin and the copy run, reaches it) */
@@ -26762,6 +26916,7 @@ static int lr_fire_mixin(Compiler *c, const LrEvent *v, int node, int frame, Loa
         unsupported_feature(c, node, "a mixin hook that runs a stored block defining a method, and cannot be expanded where the module is mixed in");
       free(iv);
       if (hb >= 0 && param && target_cls >= 0) lr_feat_scan_unproven_deps(r, nt, hb, target_cls, node, param);
+      lr_feat_left_raise(c, v, node, hb, is_builder, sole, p, out);
       return 0;
     }
   }
@@ -28372,6 +28527,17 @@ static int lr_top_plain_header(Compiler *c, int h) {
     if (ak != NK_StatementsNode && ak != NK_ProgramNode && ak != NK_LoadNode) return 0;
   }
   return 1;
+}
+/* Does constant `name` name the builtin class of that name wherever it is
+   read: no write of the name anywhere in the source, in any scope, no
+   removal of it, and no code the record cannot follow that may do either?
+   (elab_const_written_only_by, for a constant the program writes) */
+int elab_builtin_class_stays(Compiler *c, const char *name) {
+  LoadRecord *r = lr_get(c);
+  if (!name || !is_builtin_class_name(name) || elab_runs_unseen(c)) return 0;
+  const struct LrFinal *fin = lr_final_of(c, name);
+  if ((fin && fin->removed) || r->fin_calls) return 0;
+  return !elab_source_writes_const(c, name, 0) && !lr_tree_writes_const(c->nt, name) && !elab_consts_by_value(c, 1);
 }
 /* See analyze.h. */
 int elab_const_written_only_by(Compiler *c, const char *name, const LrDef *d) {
@@ -31342,6 +31508,50 @@ int elab_mixin_anc_late(Compiler *c, int cls, const LrMixin *m) {
     }
   }
   return 0;
+}
+/* The include or prepend that makes module version v a method of a class, where a call may run between the two: v
+   the one def of its name in a module's history, before the module's one mixin (of any kind, in the whole program),
+   which a query can run ahead of (its ancestry cell, elab_mixin_anc_late) and which surely runs where it stands. A
+   class reaches v only through that mixin, so its version cell is written there rather than at the def
+   (ver_write_version): a call between the two meets what answered before the mixin. The mixin's statement node, or
+   -1. Each module's mixins are counted once per change of the record's mixins. */
+int elab_version_mixed_at(Compiler *c, const ElabVersion *v) {
+  LoadRecord *r = c->lrec;
+  if (!r || !r->recorded || !v || !v->v || v->v->kind != LR_DEF || v->hist < 0 || v->hist >= r->nhist) return -1;
+  /* (a def that surely runs where it stands: none in a body or block, none under a condition) */
+  if (v->v->body || v->v->may || v->v->unplaced || v->v->node < 0 || elab_point_may(c, v->v->node)) return -1;
+  const LrHist *h = &r->hist[v->hist];
+  if (h->b || h->n != 1 || h->a < 0 || h->a >= c->nclasses || !comp_class_is_module(c, &c->classes[h->a])) return -1;
+  static const LoadRecord *memo_r;
+  static unsigned memo_edits;
+  static int memo_n, *edge;   /* (per module: -1 none, -2 more than one, else (cls + 1) << 16 | mixin index, main's 0) */
+  if (memo_r != r || memo_edits != r->mix_edits + 1 || memo_n != c->nclasses) {
+    memo_r = r; memo_edits = r->mix_edits + 1; memo_n = c->nclasses;
+    edge = sp_xrealloc(edge, sizeof *edge * (size_t)(c->nclasses ? c->nclasses : 1));
+    for (int k = 0; k < c->nclasses; k++) edge[k] = -1;
+    for (int k = LR_MAIN; k + 1 < r->ncls && k < c->nclasses; k++) {
+      const LrClass *kc = lr_class(r, k);
+      for (int i = 0; kc && i < kc->nmix && i < 0xffff; i++) {
+        int mod = elab_mixin_module(c, &kc->mix[i]);
+        /* (the same class's mixin of it again changes nothing, CRuby's no-op re-include: the first stands) */
+        if (mod < 0 || mod >= c->nclasses) continue;
+        const LrMixin *was = edge[mod] >= 0 && (edge[mod] >> 16) == k + 1 ? &kc->mix[edge[mod] & 0xffff] : NULL, *now = &kc->mix[i];
+        int again = was && !was->cond && !was->may && !now->cond && !now->may && !elab_mixin_may(c, was) && !elab_mixin_may(c, now) &&
+                    elab_cmp(elab_point_of(c, was->node), elab_point_of(c, now->node)) == PROG_BEFORE;
+        edge[mod] = edge[mod] == -1 ? ((k + 1) << 16 | i) : again ? edge[mod] : -2;
+      }
+    }
+  }
+  if (edge[h->a] < 0) return -1;
+  int k = (edge[h->a] >> 16) - 1;
+  const LrMixin *m = &lr_class(r, k)->mix[edge[h->a] & 0xffff];
+  /* (main's and Object's: where code may run ahead of it, as process_include_body makes it late) */
+  int obj = k == LR_MAIN || k == comp_core_class(c, CORE_OBJECT);
+  if ((m->kind != LR_INCLUDE && m->kind != LR_PREPEND) || m->node < 0 || m->cond || m->may || !m->applied ||
+      elab_mixin_may(c, m) || !(obj ? prog_code_runs_before(c->nt, m->node) : elab_mixin_anc_late(c, k, m)))
+    return -1;
+  LoadPoint d = elab_point_of(c, v->v->node), at = elab_point_of(c, m->node);
+  return d.region >= 0 && at.region >= 0 && elab_cmp(d, at) == PROG_BEFORE ? m->node : -1;
 }
 /* elab_runs_below's walk of d's chain: the first owner with an entry of the name decides */
 typedef struct { Compiler *c; const char *name; int upto; const int *nodes; int n, entry, o; } LrBelow;

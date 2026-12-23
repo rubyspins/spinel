@@ -3564,7 +3564,7 @@ int emit_builtin_scoped_const(Compiler *c, int par_id, const char *par_nm, const
   /* Complex::I is Complex(0, 1), both components Integer-classed */
   if (par_nm && sp_streq(par_nm, "Complex")) {
     static const BuiltinScopedConstRow rows[] = {
-      {"I", "((sp_Complex){SP_FLT(0.0), SP_FLT(1.0), 0})", SC_RAW},
+      {"I", "sp_complex_ii(0, 1)", SC_RAW},
     };
     if (EMIT_SCOPED_CONST(rows, nm, b)) return 1;
   }
@@ -3828,7 +3828,22 @@ static int emit_constant_value(Compiler *c, int id, Buf *b, Buf *checks, const N
           if (!const_ref_is_rescued(c, id) && !const_ref_is_guarded(c, id))
             warn_undefined_constant(c, id, nm);
           char mname[512];
-          emit_const_undefined_raise(b, NULL, const_missing_name(c, id, nm, mname, sizeof mname));
+          /* the body of `self::X`'s reader (desugar_self_const_get) in a class
+             method that takes the class the call runs on: CRuby's message
+             names that class, which the builtin display prints (a program's
+             own inspect is not called) */
+          Scope *rs = comp_scope_of(c, id);
+          const char *mn = const_missing_name(c, id, nm, mname, sizeof mname);
+          const char *leaf = strrchr(mn, ':');
+          if (rs && rs->is_cmethod && rs->name && !strncmp(rs->name, "__spinel_cg", 11) && leaf && leaf > mn &&
+              (rs->yields || cmethod_takes_self_cls(c, rs))) {
+            const_raise_open(b);
+            buf_puts(b, "sp_sprintf(\"uninitialized constant %s::");
+            emit_c_escaped(b, leaf + 1);
+            buf_printf(b, "\", %s(%s))", comp_class_base_display_fn(c), cmethod_self_cls(c, rs));
+            const_raise_close(b);
+          }
+          else emit_const_undefined_raise(b, NULL, mn);
         }
       }
       emit_const_read_close(c, id, NULL, b);
@@ -7603,10 +7618,22 @@ static void emit_imaginary_lit(Compiler *c, int id, Buf *b) {
   const NodeTable *nt = c->nt;
   int num = nt_ref(nt, id, "numeric");
   NodeKind numk = nt_kind(nt, num);
-  /* a Rational part (3ri) computes as a Float, as Rational#i's does; a
-     Bignum part is the double nearest it */
+  /* a Rational part (3ri) is a Rational part, as Rational#i's is; an
+     Integer one an Integer part; a Bignum part is past sp_int (RangeError) */
   int rat = numk == NK_RationalNode;
   Repr nr = num >= 0 ? repr_of(c, num) : (Repr){0};
+  if (num >= 0 && nr.kind == RK_BOXED) {
+    buf_puts(b, "sp_poly_as_complex(sp_poly_i(");
+    emit_expr(c, num, b);
+    buf_puts(b, "))");
+    return;
+  }
+  if (num >= 0 && (nr.as_ty == TY_RATIONAL || nr.as_ty == TY_INT)) {
+    buf_puts(b, nr.as_ty == TY_RATIONAL ? "sp_complex_i_q(" : "sp_complex_ii(0, (sp_int)(");
+    emit_expr(c, num, b);
+    buf_puts(b, nr.as_ty == TY_RATIONAL ? ")" : "))");
+    return;
+  }
   buf_puts(b, "sp_complex_new(SP_FLT(0.0), ");
   buf_puts(b, num >= 0 && nr.kind == RK_BOXED ? "sp_poly_to_f(" :
               nr.as_ty == TY_RATIONAL ? "sp_rational_to_f(" :

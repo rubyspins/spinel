@@ -636,6 +636,10 @@ typedef struct {
      settled answer (pf_settle_blk_cell_clones): b is no cell, every call
      splices the source, and nothing runs the clone (proc_form_live) */
   unsigned char pf_blk_cell_only;
+  /* Is the `&b` of this yielding method read by a block of its body
+     (make_yield_proc_forms' blk_captured)? No call splices it then: every
+     call runs the proc-form clone, whose answer is the call's. */
+  unsigned char blk_captured;
   unsigned char pf_unrun;
   /* a type clone (make_type_clones): 1 + the method it copies, the copy
      the calls passing one settled argument type bind instead (Compiler
@@ -874,6 +878,9 @@ typedef struct {
   TyKind ret_rbs_type; /* original return type declared by an --rbs / inline RBS
                           signature, preserved if ret_seed_holds drops the pin
                           or infer_return_types widens it (for --strict-rbs) */
+  unsigned char ret_rbs_type_nilable; /* ret_rbs_type was written nilable
+                          (`Integer?`), kept likewise when the pin is dropped
+                          (ret_rbs_nilable goes with the pin) */
   int ret_rbs_box_held; /* a box reached that container seed while the
                           fixpoint ran and the seed held: the settled types
                           decide (ret_seed_holds, an_settle_seed_boxes) */
@@ -1407,7 +1414,7 @@ typedef struct { char *mod; char *name; char **arg_specs; int nargs; char *ret_s
                                        own calls, so it does not refuse an offload declared outside the packages */
 } FfiCallback;
 typedef struct { char *name; char *spec; } FfiField;                 /* one ffi_struct member */
-typedef struct { char *mod; char *name; FfiField *fields; int nfields; } FfiStruct; /* ffi_struct */
+typedef struct { char *mod; char *name; FfiField *fields; int nfields; char *header; } FfiStruct; /* ffi_struct */
 /* ffi_struct method dispatch (see ffi_struct_method, declared below Compiler). */
 enum { FFI_SM_NONE = 0, FFI_SM_NEW, FFI_SM_GET, FFI_SM_SET };
 typedef struct { char *mod; char *names; } FfiLib;   /* names: ;-separated lib names, or "" */
@@ -1432,6 +1439,9 @@ typedef struct {
   char *feat;      /* strict-require feature name, or "" */
   char **args;     /* arg type specs (malloc'd) */
   int nargs;
+  /* ret was `:runtime`: what the runtime may hand back, an object of the
+     program's among it (Fluxpinel.eval_with, .call); ret reads "any" */
+  int runtime_ret;
 } NativeFunc;
 
 /* One `native_obj` declaration: a carried C object the package links on demand
@@ -2308,8 +2318,9 @@ typedef struct {
   /* ...by name: ver_ix chains the entries of one (class, side, name, parameter
      count) and ver_names one scope-holding entry of each name (ver_entries_index) */
   int *ver_ix, *ver_ix_next, *ver_names, *ver_names_next;
+  unsigned char *ver_init_cls;
   unsigned ver_ix_nb;
-  int ver_ix_n;   /* nver_entries when ver_ix was built: entries added since are not in it */
+  int ver_ix_n, ver_init_ncls;   /* nver_entries / nclasses when ver_ix was built */
   struct VerPin { int node, scope, vis; } *ver_pins;
   int nver_pins;
   unsigned char *ver_pin_bits;
@@ -3100,6 +3111,9 @@ int poly_str_iter_enum(Compiler *c, int id);        /* boxed String iterator ans
 int string_line_args(Compiler *c, int argc, const int *argv);
 int poly_io_codepoint_enum(Compiler *c, int id);   /* boxed each_codepoint takes the IO arm (analyze_infer_recv.c) */
 int lazy_alias_chain(Compiler *c, int var_read);
+/* Is receiver recv a lazy chain, written there or held in a local? Boxed, it is still no other value: neither ENV, an
+   OpenStruct nor an instance of the program's classes. */
+int recv_is_lazy_chain(Compiler *c, int recv);
 int lazy_method_chain(Compiler *c, int call);      /* parameterless method whose body is a lazy chain -> chain node, else -1 */
 int lazy_resolve_chain(Compiler *c, int n);
 int local_is_handle(Compiler *c, int a);
@@ -3244,6 +3258,13 @@ const char *io_super_name(const char *k);
 /* Like comp_method_in_class but walks the superclass chain. On success,
    *def_class (if non-NULL) is set to the class that defines the method. */
 int        comp_method_in_chain(Compiler *c, int class_id, const char *name, int *def_class);
+/* Unified instance-side method + attribute chain lookup (for call_plan.c's
+   ct_member): resolves the name's memo slot once, ranks an attribute reader
+   (writer_base == NULL) or writer (writer_base != NULL) against an explicit
+   method (more-derived wins, same-class tie goes to the method), sets
+   *is_attr = 1 (if non-NULL) and returns -1 when the attribute wins, else
+   returns the method scope index (or -1). */
+int        comp_member_in_chain(Compiler *c, int class_id, const char *name, const char *writer_base, int *def_class, int *is_attr);
 /* ...the method a receiverless call in an instance of class_id reaches:
    as comp_method_in_chain, with a module's module functions among its
    instance methods (each is the module's private instance method, and the
@@ -3358,6 +3379,7 @@ int        comp_arysub_builtin(Compiler *c, int cid);
 int        comp_arysub_builtin_name(Compiler *c, int id, int cid, const char *n);
 int        comp_arysub_reopen(Compiler *c, int cid);
 int        comp_builtin_kind_reopen_mi(Compiler *c, int id, TyKind t, const char *name);
+int        comp_number_op_reopened(Compiler *c, int id, TyKind t, const char *op);
 int        comp_yield_chain_reopened(Compiler *c, int call);
 /* Record method `name`'s visibility on a class (overwrite-or-append). */
 void       comp_method_vis_set(ClassInfo *ci, const char *name, int kind);

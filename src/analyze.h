@@ -211,6 +211,8 @@ void prog_settle_files(Compiler *c);
    reaches it? */
 int prog_node_in_dropped_file(Compiler *c, int node);
 int prog_is_top_scope(const Compiler *c, const Scope *s);
+int an_own_dsm_on_main(Compiler *c);   /* a define_singleton_method of the program's own that answers on main (analyze_scope.c) */
+int an_dsm_call_runs_own_on_main(Compiler *c, int id);   /* a top-level define_singleton_method call that runs it */
 int prog_is_root(const Compiler *c, int id);
 int prog_is_root_stmts(const Compiler *c, int st);
 int prog_root_stmts(const Compiler *c, int i);
@@ -518,6 +520,9 @@ int elab_name_body_held(Compiler *c, const char *name, int cls);
    extends' (a mixin's undef stops the lookup, as in CRuby), then its superclasses'? 0 also where the record cannot
    tell, or for p with no point */
 int elab_cmethod_stops_at(Compiler *c, int cls, const char *name, LoadPoint p);
+/* Has the load record recorded any LR_UNDEF entry for method `name`? O(1) presence filter so undef-only
+   queries skip LoadPoint / chain work when `name` is never undefined in the program. */
+int elab_name_has_undef(const Compiler *c, const char *name);
 int elab_stmt_may_redefine(Compiler *c, const char *name, int stmt);   /* may stmt, run, make a def of name (a statement a macro's run leaves as written) */
 int elab_stmt_sends_computed(Compiler *c, int stmt);   /* ...reach a send of a computed name, which may write any variable */
 /* ...and whether the program gives cls's instance side a method `name` of its own at p, or through a prepend: what shadows the class's own core method (an ancestor's, a Numeric's or Object's, does not, nor an include's); ELAB_YES also for one removed, ELAB_UNKNOWN for one that may not have run (under a condition) */
@@ -1198,6 +1203,8 @@ int elab_chain_settled(Compiler *c, int cls, int sg, const char *name, LoadPoint
    one the record does not hold, a mixin's module is not known, or past
    cap. */
 typedef struct { const LrDef *v; int hist, cell, n; } ElabVersion;
+/* the mixin statement where module version v becomes a class's method, a call able to run between: -1 none */
+int elab_version_mixed_at(Compiler *c, const ElabVersion *v);
 int elab_chain_versions(Compiler *c, int cls, int sg, const char *name, ElabVersion *out, int cap);
 /* Instance versions reachable at a capture from this point on. A
    builtin mixin already answering the name ends the search. For one
@@ -1430,6 +1437,7 @@ int elab_module_named(Compiler *c, const char *nm);
    supplies a binding (such as an unknown builtin module's constants).
    A lowered read name is searched under its original lexical name. */
 int elab_const_at(Compiler *c, int node, const char *name, LoadPoint p, const LrDef **out);
+int elab_builtin_class_stays(Compiler *c, const char *name);   /* `name` is the builtin class in every scope: nothing writes or removes it */
 /* Is every write of a constant named `name` the program may make d's
    (elab_const_at's answer): d itself, or a header of d's class (a
    reopening)? No other write of the name in the source or the tree as it
@@ -2190,6 +2198,7 @@ int curry_count_max(Compiler *c, int recv);
 int an_program_builds_methods(Compiler *c);   /* the program builds Method objects at all */
 int an_program_names_name_error(Compiler *c);   /* the program names NameError or NoMethodError */
 int an_program_makes_dir(Compiler *c);   /* the program names Dir anywhere */
+int an_program_names_path_exc(Compiler *c);   /* the program names LoadError, SyntaxError or ScriptError */
 int an_program_makes_bsearch_enum(Compiler *c);   /* Array#bsearch without a block, anywhere */
 int an_program_makes_collector_enum(Compiler *c);   /* a blockless, argless map, select, index, ... anywhere */
 const char *enum_walk_name(Compiler *c, int id, int recv, const char *name);

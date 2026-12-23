@@ -118,6 +118,9 @@ const char *singleton_list_name_at(int i) {
 }
 const char *method_defined_name_at(int i) { return i >= 0 && i < MDEF_N ? mdef_tbl[i].name : NULL; }
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static void bn_trait_init(void) {
   BN_ADD(BN_ROUND_FAMILY, "round", "ceil", "floor", "truncate");
   BN_ADD(BN_BASIC_ARITH, "+", "-", "*", "/");
@@ -474,6 +477,13 @@ int bn_has(const char *s, unsigned bit) {
   if (bit >= BN_TRAIT_COUNT) return 0;
   const BnTraits *t = bn_lookup(s);
   return t ? ((t->w[bit >> 6] & (UINT64_C(1) << (bit & 63))) != 0) : 0;
+}
+
+int bn_has_any2(const char *s, unsigned b1, unsigned b2) {
+  const BnTraits *t = bn_lookup(s);
+  if (!t) return 0;
+  return (b1 < BN_TRAIT_COUNT && (t->w[b1 >> 6] & (UINT64_C(1) << (b1 & 63))) != 0) ||
+         (b2 < BN_TRAIT_COUNT && (t->w[b2 >> 6] & (UINT64_C(1) << (b2 & 63))) != 0);
 }
 
 /* `Struct.new(...)` / `Data.define(...)`: the call that builds a record
@@ -1124,6 +1134,9 @@ int builtin_enumerable_arity(const char *m, int *out) {
 int builtin_enumerable_owns(const char *cls, const char *m) {
   int a;
   if (!cls || !(sp_streq(cls, "Array") || sp_streq(cls, "Hash") || sp_streq(cls, "Range"))) return 0;
+  /* a Range's wrapper serves these three; the table leaves them out for Hash's sake */
+  if (sp_streq(cls, "Range") && (sp_streq(m, "take_while") || sp_streq(m, "drop_while") || sp_streq(m, "cycle")))
+    return !builtin_method_known(cls, m);
   return !builtin_method_known(cls, m) && builtin_enumerable_arity(m, &a);
 }
 

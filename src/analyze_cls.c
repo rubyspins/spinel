@@ -2957,6 +2957,24 @@ static int cf_has_splat(const NodeTable *nt, int v) {
   const int *a = nt_kind(nt, v) == NK_ArrayNode ? nt_arr(nt, v, "elements", &n) : nt_call_args(nt, v, &n);
   return a && nt_argv_has(nt, a, n, NT_ARG_SPLAT);
 }
+/* The values of the return, next or break at v, into what it answers, to.
+   Several, or a splat, are an Array that holds them, which v itself stands
+   for as an Array literal does: `return 1, K` then `m.fetch(1)` is K. They
+   flow on as themselves too, for the reads that take a value's own set. */
+static void cf_jump_values(CF *f, int v, const int *av, int an, int to) {
+  const NodeTable *nt = f->nt;
+  if (an >= 2 || nt_argv_has(nt, av, an, NT_ARG_SPLAT)) {
+    cf_add_set(f, v, cf_bv_nil_set(f, CORE_ARRAY));
+    if (f->directed) cf_el_obj(f, v);
+    for (int i = 0; i < an; i++) {
+      if (nt_kind(nt, av[i]) != NK_SplatNode) { cf_store(f, v, av[i]); continue; }
+      cf_share(f, v, nt_ref(nt, av[i], "expression"));
+      if (cf_splat_spreads(nt, av[i])) cf_store(f, v, cf_splat_el(f, av[i]));
+    }
+    cf_flow(f, v, to);
+  }
+  for (int i = 0; i < an; i++) cf_flow(f, nt_kind(nt, av[i]) == NK_SplatNode ? nt_ref(nt, av[i], "expression") : av[i], to);
+}
 static void cf_share_kind_rule(CF *f, int sh, int v, int recv_el, const int *pos, int npos, int blk, int has_blk, int splices, int *known) {
   switch (sh) {
   case BSH_PURE: case BSH_ITER_FRESH:
@@ -3398,6 +3416,15 @@ static void cf_builtin_rule(CF *f, int v, int recv_el, const int *argv, int argc
      (`h.fetch(:z, C)`, `a.delete(x) { }`), not only an element */
   for (int i = 0; i < nk && known; i++)
     if (kinds[i] == BSH_FETCH) { if (argc >= 2) cf_flow(f, argv[argc - 1], v); if (has_blk) cf_flow(f, blk, v); }
+  /* a find answers what its if-none argument's call does where no element
+     is found: a Proc's value (its element stands for it), or a `call` the
+     program defines */
+  if (known && npos > 0 && (sp_streq(nm, "find") || sp_streq(nm, "detect"))) {
+    cf_flow(f, pos[0], v);
+    CFByName *b = cf_byname(f, "call");
+    for (int i = 0; i < b->n; i++) cf_flow(f, f->ret_el[b->mi[i]], v);
+    for (int i = 0; i < b->ncm; i++) cf_flow(f, f->ret_el[b->cmi[i]], v);
+  }
   /* a Hash's store answers the value it is handed, not the Hash its row
      says keeps it */
   if (known && sp_streq(nm, "store") && npos > 0) cf_flow(f, pos[npos - 1], v);
@@ -3914,12 +3941,19 @@ static void cf_native_answer(CF *f, int v, int recv_el, int k, const char *nm, i
    `Lib.new(...)`): an ffi_func answers a C value, a builtin (a number, a
    String, a pointer), a native_new an instance of the class, and a name no
    binding takes answers as a Class's method would. Every such call used
-   to answer anything, and the Row it filled held every class (#8837). */
+   to answer anything, and the Row it filled held every class (#8837). A
+   native_func declared `:runtime` (Fluxpinel.eval_with, .call) answers what
+   the runtime may hand back, as a native_method of no type does: an object
+   the program handed it, or one a method of such an object made. */
 static void cf_native_class_answer(CF *f, int v, int x, const char *nm, int argc) {
   Compiler *c = f->c;
   const char *cn = x >= 0 && x < c->nclasses ? c->classes[x].name : NULL;
   for (int i = 0; cn && i < c->n_native_funcs; i++)
-    if (c->native_funcs[i].mod && sp_streq(c->native_funcs[i].mod, cn) && sp_streq(c->native_funcs[i].name, nm)) { cf_add_set(f, v, cf_bv_set(f)); return; }
+    if (c->native_funcs[i].mod && sp_streq(c->native_funcs[i].mod, cn) && sp_streq(c->native_funcs[i].name, nm)) {
+      if (c->native_funcs[i].runtime_ret) cf_native_runtime_value(f, v);
+      else cf_add_set(f, v, cf_bv_set(f));
+      return;
+    }
   if (comp_native_method_find(c, x, nm, argc, 1) >= 0) { cf_add_set(f, v, f->own[x]); return; }
   if (cf_scalar_answer(nm)) { cf_add_set(f, v, cf_bv_set(f)); return; }
   cf_native_runtime_value(f, v);
@@ -6522,7 +6556,7 @@ static void cf_node(CF *f, int v) {
     int mi = cf_owner_def(f, v, 1, &lam);
     int to = lam >= 0 ? lam : mi >= 0 ? f->ret_el[mi] : -1;
     if (to < 0) return;
-    for (int i = 0; i < an; i++) cf_flow(f, nt_kind(nt, av[i]) == NK_SplatNode ? nt_ref(nt, av[i], "expression") : av[i], to);
+    cf_jump_values(f, v, av, an, to);
     /* (and each value at its position, for a method every return of which has its arity) */
     if (lam < 0 && cf_ret_arity(f, mi) == an)
       for (int i = 0; i < an; i++) cf_flow(f, av[i], f->ret_pos[mi][i]);
@@ -6536,7 +6570,7 @@ static void cf_node(CF *f, int v) {
     if (blk < 0) {
       /* a break is its loop's value; a next's argument in a loop goes nowhere */
       int loop = k == NK_BreakNode ? cf_owner_loop(f, v) : -1;
-      for (int i = 0; loop >= 0 && i < an; i++) cf_flow(f, nt_kind(nt, av[i]) == NK_SplatNode ? nt_ref(nt, av[i], "expression") : av[i], loop);
+      if (loop >= 0) cf_jump_values(f, v, av, an, loop);
       return;
     }
     /* a next is the block's value; a break is the call's */
@@ -6545,7 +6579,7 @@ static void cf_node(CF *f, int v) {
       to = f->par ? f->par[blk] : -1;
       if (to < 0 || nt_kind(nt, to) != NK_CallNode) { if (nt_kind(nt, blk) == NK_LambdaNode) to = blk; else return; }
     }
-    for (int i = 0; i < an; i++) cf_flow(f, nt_kind(nt, av[i]) == NK_SplatNode ? nt_ref(nt, av[i], "expression") : av[i], to);
+    cf_jump_values(f, v, av, an, to);
     return;
   }
   case NK_BlockNode: {
