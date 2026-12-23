@@ -2,7 +2,8 @@
 # (RFC 1952) over the package's own C (sp_zlib.c).
 #
 # What is here: Zlib.inflate / .deflate and the Inflate / Deflate objects,
-# GzipReader / GzipWriter over a whole file, crc32 and adler32.
+# GzipReader / GzipWriter over a whole file, crc32 and adler32 and their
+# combine forms.
 #
 # What is absent is absent the way a subset is:
 #
@@ -97,6 +98,8 @@ module Zlib
     native_func :last_code,  [],                    :int,    "sp_zlib_last_code"
     native_func :crc32,      [:string, :any],       :any,    "sp_zlib_crc32_of"
     native_func :adler32,    [:string, :any],       :any,    "sp_zlib_adler32_of"
+    native_func :crc32_combine,   [:any, :any, :int], :any, "sp_zlib_crc32_combine"
+    native_func :adler32_combine, [:any, :any, :int], :any, "sp_zlib_adler32_combine"
     native_func :last_error, [],                    :cstring, "sp_zlib_last_error"
 
     native_struct "Zlib::DeflateState", "sp_zlib_deflater", "sp_zlib_deflater_fin"
@@ -115,6 +118,18 @@ module Zlib
   def adler32(str = "", adler = 1)
     raise RangeError, "bignum too big to convert into 'unsigned long'" if adler.bit_length > 64
     Native.adler32(str, adler)
+  end
+
+  # The checksum of two strings joined, from the checksum of each and the
+  # length of the second.
+  def crc32_combine(crc1, crc2, len2)
+    raise RangeError, "bignum too big to convert into 'unsigned long'" if crc1.bit_length > 64 || crc2.bit_length > 64
+    Native.crc32_combine(crc1, crc2, len2)
+  end
+
+  def adler32_combine(adler1, adler2, len2)
+    raise RangeError, "bignum too big to convert into 'unsigned long'" if adler1.bit_length > 64 || adler2.bit_length > 64
+    Native.adler32_combine(adler1, adler2, len2)
   end
 
   # The 256 entries of the CRC-32 table (polynomial 0xedb88320), as zlib's
