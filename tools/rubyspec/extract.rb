@@ -44,7 +44,7 @@ SPEC_DIR = ARGV[0] or abort "usage: extract.rb SPEC_DIR OUT_DIR [glob]"
 OUT_DIR  = ARGV[1] or abort "usage: extract.rb SPEC_DIR OUT_DIR [glob]"
 GLOB     = ARGV[2] || "**/*_spec.rb"
 LITE     = File.read(File.join(__dir__, "mspec_lite.rb"))
-LIBRARY  = File.expand_path(SPEC_DIR).split("/").include?("library")
+LIBRARY  = File.basename(File.dirname(File.expand_path(SPEC_DIR))) == "library"   # ruby/spec's library/<name>
 
 require "prism"
 
