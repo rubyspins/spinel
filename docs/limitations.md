@@ -294,7 +294,11 @@ would exceed 1024 arms with them keeps the program's arms alone. The program's
 own names are all arms however many there are, but each arm costs C code at the
 send: on a boxed receiver one send over 4000 names takes about 500 MB and 20
 seconds of C compile (much less on a receiver of a known class, whose arms are
-direct calls). A computed send
+direct calls). A name whose literal ends are known takes only the names that
+have them: an interpolation at the send (`send("#{n}=")`), or one kept in an
+instance variable whose every String the program shows
+(`@name = "#{n}?"`, then `x.public_send(@name)`), not one read by name, changed
+in place or written from outside the class. A computed send
 that carries a block, splats its arguments or passes keywords takes the program's
 names alone on a boxed receiver, so a builtin's method raises `NoMethodError`
 there. A method's parameter is a computed name when a caller hands it one

@@ -15825,6 +15825,303 @@ static void dtb_mm_name(Compiler *c, int mi, const char *nm) {
   }
 }
 
+/* The literal ends of every String a send's computed name can be, where the name is not built at the send but kept:
+   `Predicate.new("#{name[3..]}?")`, whose initialize writes @predicate, for `actual.public_send(@predicate)`. The name
+   is followed back through an instance variable, an initialize's parameter, a local and a method on self to the
+   strings it is built as. One it cannot follow, or a String another name could change in place, leaves the send every
+   name, as before. */
+enum { DSEND_ENDS_MAX = 8 };
+typedef struct { const char *pre, *suf; int whole; } DsendEnd;
+typedef struct { Compiler *c; int send, n; DsendEnd v[DSEND_ENDS_MAX]; } DsendEnds;
+static int dsend_ends_fit(const DsendEnds *e, const char *name) {
+  for (int i = 0; i < e->n; i++)
+    if (e->v[i].whole ? sp_streq(name, e->v[i].pre) : dsend_name_fits(name, e->v[i].pre, e->v[i].suf)) return 1;
+  return 0;
+}
+static int dsend_ends_add(DsendEnds *e, const char *pre, const char *suf, int whole) {
+  if (!pre) pre = "";
+  if (!suf) suf = "";
+  if (!whole && !*pre && !*suf) return 0;
+  for (int i = 0; i < e->n; i++)
+    if (e->v[i].whole == whole && sp_streq(e->v[i].pre, pre) && sp_streq(e->v[i].suf, suf)) return 1;
+  if (e->n == DSEND_ENDS_MAX) return 0;
+  e->v[e->n++] = (DsendEnd){ pre, suf, whole };
+  return 1;
+}
+/* The required parameter vn of method si, by its place; -1 for any other local */
+static int dsend_ends_param(Compiler *c, int si, const char *vn) {
+  const Scope *sc = &c->scopes[si];
+  int pn = sc->def_node >= 0 && nt_kind(c->nt, sc->def_node) == NK_DefNode ? nt_ref(c->nt, sc->def_node, "parameters") : -1, n = 0;
+  const int *rq = pn >= 0 ? nt_arr(c->nt, pn, "requireds", &n) : NULL;
+  for (int i = 0; i < n; i++)
+    if (nt_kind(c->nt, rq[i]) == NK_RequiredParameterNode && sp_streq(nt_str(c->nt, rq[i], "name"), vn)) return i;
+  return -1;
+}
+/* Does every read of a variable (an instance variable, or local vn of scope si) only build another String, test the
+   value, name a send, or hand it to a variable read so too? Then no name can change the String in place. */
+static int dsend_ends_reads(Compiler *c, NodeKind kind, int si, const char *vn, int depth) {
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  int n = 0;
+  const int *rs = nt_nodes_of_kind(nt, kind, &n);
+  if (depth > 4) return 0;
+  for (int i = 0; i < n; i++) {
+    int r = rs[i];
+    const char *rn = nt_str(nt, r, "name");
+    if (nt_kind(nt, r) != kind || !rn || !sp_streq(rn, vn)) continue;
+    const Scope *sc = comp_scope_of(c, r);
+    if (si >= 0 && (!sc || sc->idx != si)) continue;
+    int p = par[r];
+    NodeKind pk = nt_kind(nt, p);
+    if (pk == NK_StatementsNode && nt_kind(nt, par[p]) == NK_EmbeddedStatementsNode) continue;
+    if ((pk == NK_IfNode || pk == NK_UnlessNode) && nt_ref(nt, p, "predicate") == r) continue;
+    if (pk == NK_InstanceVariableWriteNode) {
+      if (dsend_ends_reads(c, NK_InstanceVariableReadNode, -1, nt_str(nt, p, "name"), depth + 1)) continue;
+      return 0;
+    }
+    if (pk != NK_ArgumentsNode) return 0;
+    int call = par[p], an = 0, at = 0;
+    const int *av = nt_arr(nt, p, "arguments", &an);
+    const char *cn = nt_kind(nt, call) == NK_CallNode ? nt_str(nt, call, "name") : NULL;
+    if (!cn) return 0;
+    int recv = nt_ref(nt, call, "receiver");
+    while (at < an && av[at] != r && nt_kind(nt, av[at]) != NK_SplatNode) at++;
+    if (at >= an || av[at] != r) return 0;
+    if (at == 0 && is_send_family(cn) && !send_family_user_answers(c, call, recv, cn)) continue;
+    /* (`K.new(name)`: K's initialize takes it) */
+    int k = recv >= 0 && sp_streq(cn, "new") && nt_is_const_ref_kind(nt_kind(nt, recv)) ? const_node_class_index(c, recv) : -1;
+    int mi = k >= 0 && cplan_user_new(c, call, k) < 0 ? cplan_hook_target(c, call, k, "initialize", NULL) : -1;
+    int pn = mi >= 0 && c->scopes[mi].def_node >= 0 ? nt_ref(nt, c->scopes[mi].def_node, "parameters") : -1, rn2 = 0;
+    const int *rq = pn >= 0 ? nt_arr(nt, pn, "requireds", &rn2) : NULL;
+    const char *to = at < rn2 ? nt_str(nt, rq[at], "name") : NULL;
+    if (!to || !dsend_ends_reads(c, NK_LocalVariableReadNode, mi, to, depth + 1)) return 0;
+  }
+  return 1;
+}
+/* Can the receiver of a call be class cls or one under it, as a value? */
+static int dsend_ends_may_be_class(Compiler *c, int recv, int cls) {
+  const ClsSet *s = recv >= 0 ? cls_fact_node(c, recv) : NULL;
+  if (!s || s->all || s->n == 0) return 1;
+  int nd = 0;
+  const int *ds = comp_descendants(c, cls, &nd);
+  for (int i = -1; i < nd; i++) if (cls_set_has(s, (i < 0 ? cls : ds[i]) + c->cls_fact_ncls)) return 1;
+  return 0;
+}
+/* Is node id in a def no scope was made of (a `class << self` def, whose copy runs in its place)? */
+static int dsend_ends_unrun(Compiler *c, int id) {
+  const Scope *s = comp_scope_of(c, id);
+  const int *par = comp_parent_map(c);
+  if (s && s->name) return 0;
+  while (id >= 0 && nt_kind(c->nt, id) != NK_DefNode) id = par[id];
+  return id >= 0;
+}
+/* Does a literal name spell `new` or `initialize`? */
+static int dsend_ends_makes(Compiler *c, int name) {
+  const char *s = name >= 0 && nt_is_str_or_sym_kind(nt_kind(c->nt, name)) ? sym_or_str_literal(c->nt, name) : NULL;
+  return !s || sp_streq(s, "new") || sp_streq(s, "initialize");
+}
+/* Is the value of a write no one's: a statement with another after it, or an initialize's last? (`(@n = "a") << "b"`
+   and `def set = @n = "a"` hand the variable's String on) */
+static int dsend_ends_dropped(Compiler *c, int id) {
+  const NodeTable *nt = c->nt;
+  const int *par = comp_parent_map(c);
+  for (int p = par[id]; p >= 0; id = p, p = par[p]) {
+    int n = 0;
+    const int *b = nt_kind(nt, p) == NK_StatementsNode ? nt_arr(nt, p, "body", &n) : NULL;
+    if (b && n > 0 && b[n - 1] != id) return 1;
+    if (nt_kind(nt, p) == NK_DefNode) return sp_streq(nt_str(nt, p, "name"), "initialize");
+    if (!b && nt_kind(nt, p) != NK_IfNode && nt_kind(nt, p) != NK_UnlessNode && nt_kind(nt, p) != NK_ElseNode) return 0;
+  }
+  return 0;
+}
+/* May a method that reads or takes away a variable by name be handed vn's? */
+static int dsend_ends_read_by_name(Compiler *c, const char *vn) {
+  static const char *const names[] = { "instance_variable_get", "remove_instance_variable" };
+  const NodeTable *nt = c->nt;
+  for (int q = 0; q < 2; q++)
+    for (int id = an_calls_named_first(c, names[q]); id >= 0; id = an_calls_named_next(id)) {
+      int an = 0;
+      const int *av = nt_call_args(nt, id, &an);
+      if (nt_kind(nt, id) != NK_CallNode || !sp_streq(nt_str(nt, id, "name"), names[q])) continue;
+      if (an == 1 && nt_is_str_or_sym_kind(nt_kind(nt, av[0])) && !sp_streq(sym_or_str_literal(nt, av[0]), vn)) continue;
+      /* (the value copied into another object's variable of the name is read as that variable is) */
+      int p = comp_parent_map(c)[id], call = p >= 0 && nt_kind(nt, p) == NK_ArgumentsNode ? comp_parent_map(c)[p] : -1;
+      if (q == 0 && call >= 0 && nt_kind(nt, call) == NK_CallNode && sp_streq(nt_str(nt, call, "name"), "instance_variable_set")) continue;
+      return 1;
+    }
+  return 0;
+}
+/* What the initialize si is passed at place pi, by every `new` that may run it; 1 where some call is not seen */
+static int dsend_ends_passed(VoWalk *w, DsendEnds *e, int si, int pi, int depth) {
+  Compiler *c = e->c;
+  const NodeTable *nt = c->nt;
+  int cls = c->scopes[si].class_id;
+  if (cls < 0 || !sp_streq(c->scopes[si].name, "initialize") || comp_class_is_module(c, &c->classes[cls]) ||
+      c->classes[cls].core_slot >= 0 || c->classes[cls].is_singleton_of || cls >= c->cls_fact_ncls) return 1;
+  int nd = 0;
+  const int *ds = comp_descendants(c, cls, &nd);
+  for (int s = an_scopes_named_first(c, "initialize"); s >= 0; s = an_scopes_named_next(c, "initialize", s))
+    for (int i = 0; i < nd; i++) if (c->scopes[s].class_id == ds[i]) return 1;   /* (whose super passes on what it likes) */
+  /* (a `new` of a singleton class or of every object may be cls's, and an alias is a `new` of another name) */
+  for (int s = an_scopes_named_first(c, "new"); s >= 0; s = an_scopes_named_next(c, "new", s)) {
+    int k = c->scopes[s].class_id;
+    if (k < 0 || c->classes[k].is_singleton_of || c->classes[k].core_slot >= 0) return 1;
+  }
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, id) if (dsend_ends_makes(c, nt_ref(nt, id, "old_name"))) return 1;
+  for (int id = an_calls_named_first(c, "alias_method"); id >= 0; id = an_calls_named_next(id)) {
+    int an = 0;
+    const int *av = nt_call_args(nt, id, &an);
+    if (an != 2 || !nt_is_str_or_sym_kind(nt_kind(nt, av[1])) || dsend_ends_makes(c, av[1])) return 1;
+  }
+  int pn = nt_ref(nt, c->scopes[si].def_node, "parameters"), nreq = 0, no = 0, np = 0;
+  nt_arr(nt, pn, "requireds", &nreq); nt_arr(nt, pn, "optionals", &no); nt_arr(nt, pn, "posts", &np);
+  int fixed = no + np == 0 && nt_ref(nt, pn, "rest") < 0;
+  static const char *const names[] = { "new", "initialize", "method", "public_method", "send", "__send__", "public_send" };
+  for (size_t q = 0; q < sizeof names / sizeof *names; q++)
+    for (int id = an_calls_named_first(c, names[q]); id >= 0; id = an_calls_named_next(id)) {
+      const char *cn = nt_kind(nt, id) == NK_CallNode ? nt_str(nt, id, "name") : NULL;
+      if (id == e->send || !cn || !sp_streq(cn, names[q]) || dsend_ends_unrun(c, id)) continue;
+      /* (a `def self.new`, the class's own or an extended module's, hands its super what it likes) */
+      for (int i = -1; i < nd && q == 0; i++) if (cplan_user_new(c, id, i < 0 ? cls : ds[i]) >= 0) return 1;
+      int an = 0, recv = nt_ref(nt, id, "receiver"), first = q >= 4;   /* (a send's own arguments begin past its name) */
+      const int *av = nt_call_args(nt, id, &an);
+      if (q >= 2) {
+        /* a `new` some name of the run's makes, handed what no `new` spells: where it may be cls's */
+        int dn = 0;
+        nt_arr(nt, id, "dyn_send_arms", &dn);
+        if (dn > 0 || an <= (q < 4 ? 0 : 1)) continue;   /* (lowered: its arms are asked as calls) */
+        const char *ln = nt_is_str_or_sym_kind(nt_kind(nt, av[0])) ? sym_or_str_literal(nt, av[0]) : NULL;
+        if (ln && sp_streq(ln, "initialize")) return 1;
+        if (ln && !sp_streq(ln, "new")) continue;
+      }
+      int splat = 0, open = 0, kw = 0;
+      for (int k = 0; k < an; k++) {
+        if (nt_kind(nt, av[k]) == NK_KeywordHashNode) kw = 1;
+        else if (nt_kind(nt, av[k]) == NK_SplatNode || nt_is_nonpos_arg_kind(nt_kind(nt, av[k]))) { open = 1; splat |= k <= pi + first; }
+      }
+      /* (a count the initialize does not take is an ArgumentError, whose object no one sees; keywords may be a
+         parameter's own or its last Hash) */
+      if (!open && (q < 2 || first) && (an - first < nreq || (an - first - kw > nreq && fixed))) continue;
+      if (q == 1 ? !psb_call_may_reach(c, id, &c->scopes[si]) : !psb_new_may_run(c, id, cls)) continue;
+      if (q != 1 && recv >= 0 && nt_kind(nt, recv) != NK_SelfNode && !nt_is_const_ref_kind(nt_kind(nt, recv)) &&
+          !dsend_ends_may_be_class(c, recv, cls)) continue;
+      /* (keywords handed to it are a Hash, which names no method) */
+      if (splat || q >= 2 || (nt_kind(nt, av[pi]) != NK_KeywordHashNode && vo_walk_node(w, av[pi], depth + 1))) return 1;
+    }
+  return 0;
+}
+static VoAction dsend_ends_node(VoWalk *w, int node, int depth, void *ud) {
+  DsendEnds *e = ud;
+  Compiler *c = e->c;
+  const NodeTable *nt = c->nt;
+  NodeKind k = nt_kind(nt, node);
+  switch (k) {
+  case NK_NilNode: case NK_TrueNode: case NK_FalseNode: return VO_STOP_0;   /* (no name: a TypeError) */
+  case NK_SymbolNode: case NK_StringNode:
+    return dsend_ends_add(e, sym_or_str_literal(nt, node), NULL, 1) ? VO_STOP_0 : VO_STOP_1;
+  case NK_InterpolatedStringNode: case NK_InterpolatedSymbolNode: {
+    int n = 0;
+    const int *ps = nt_arr(nt, node, "parts", &n);
+    if (n < 2) return VO_STOP_1;
+    return dsend_ends_add(e, nt_kind(nt, ps[0]) == NK_StringNode ? sym_or_str_literal(nt, ps[0]) : NULL,
+                          nt_kind(nt, ps[n - 1]) == NK_StringNode ? sym_or_str_literal(nt, ps[n - 1]) : NULL, 0) ? VO_STOP_0 : VO_STOP_1;
+  }
+  case NK_CallNode: {
+    int recv = nt_ref(nt, node, "receiver"), tg[CPT_MAX], lv[64];
+    const char *nm = nt_str(nt, node, "name");
+    if (nm && recv >= 0 && nt_ref(nt, node, "arguments") < 0 && (sp_streq(nm, "to_sym") || sp_streq(nm, "to_s")) &&
+        an_reopen_owner(c, node, CORE_STRING) < 0 && an_reopen_owner(c, node, CORE_SYMBOL) < 0)
+      return vo_walk_node(w, recv, depth + 1) ? VO_STOP_1 : VO_STOP_0;
+    if (recv >= 0 && nt_kind(nt, recv) != NK_SelfNode) return VO_STOP_1;
+    int n = cplan_targets(c, node, tg, CPT_MAX);
+    if (n <= 0) return VO_STOP_1;
+    for (int i = 0; i < n; i++) {
+      int nl = method_value_leaves_or_nil(c, tg[i], lv, 64);
+      if (nl < 0) return VO_STOP_1;
+      for (int j = 0; j < nl; j++) if (vo_walk_node(w, lv[j], depth + 1)) return VO_STOP_1;
+    }
+    return VO_STOP_0;
+  }
+  case NK_LocalVariableReadNode: {
+    const char *vn = nt_str(nt, node, "name");
+    Scope *sc = comp_scope_of(c, node);
+    if (!vn || !sc) return VO_STOP_1;
+    LocalVar *lv = scope_local(sc, vn);
+    if (!lv || lv->is_block_param || !dsend_ends_reads(c, k, sc->idx, vn, 0)) return VO_STOP_1;
+    int nw = 0, si = sc->idx, pi = dsend_ends_param(c, si, vn);
+    for (int id = comp_lvw_first_sc(c, si, vn); id >= 0; id = comp_lvw_next_sc(c, id)) {
+      if (!dsend_writes_local(c, id, si, vn)) continue;
+      nw++;
+      if (nt_kind(nt, id) != NK_LocalVariableWriteNode || !dsend_ends_dropped(c, id) ||
+          vo_walk_node(w, nt_ref(nt, id, "value"), depth + 1)) return VO_STOP_1;
+    }
+    if (pi >= 0) return nw || dsend_ends_passed(w, e, si, pi, depth) ? VO_STOP_1 : VO_STOP_0;
+    return nw && !lv->is_param ? VO_STOP_0 : VO_STOP_1;
+  }
+  case NK_InstanceVariableReadNode: {
+    const char *vn = nt_str(nt, node, "name");
+    const Scope *sc = comp_scope_of(c, node);
+    int cls = sc && !sc->is_cmethod ? sc->class_id : -1, nw = 0;
+    if (!vn || cls < 0 || comp_class_is_module(c, &c->classes[cls]) || psb_ivar_untraced(c, vn, cls)) return VO_STOP_1;
+    for (int q = 0; q < c->nclasses; q++) if (comp_is_reader(&c->classes[q], vn + 1)) return VO_STOP_1;
+    static const NodeKind ops[] = { NK_InstanceVariableOrWriteNode, NK_InstanceVariableAndWriteNode, NK_InstanceVariableOperatorWriteNode };
+    for (int o = 0; o < 3; o++) NT_FOREACH_KIND(nt, ops[o], id) if (sp_streq(nt_str(nt, id, "name"), vn)) return VO_STOP_1;
+    if (dsend_ends_read_by_name(c, vn) || !dsend_ends_reads(c, k, -1, vn, 0)) return VO_STOP_1;
+    for (int r = ivw_shared_first(c, vn); r >= 0; r = ivw_shared_next(r)) {
+      int id = ivw_shared_node(r);
+      const Scope *ws = comp_scope_of(c, id);
+      if (nt_kind(nt, id) != NK_InstanceVariableWriteNode || !sp_streq(nt_str(nt, id, "name"), vn)) continue;
+      /* (a module's methods run for its includers) */
+      if (!ws || (ws->class_id >= 0 && ws->class_id != cls && (comp_class_is_module(c, &c->classes[ws->class_id]) ||
+           c->classes[ws->class_id].core_slot >= 0 || c->classes[ws->class_id].is_singleton_of))) return VO_STOP_1;
+      if (ws->class_id != cls) continue;
+      nw++;
+      if (!dsend_ends_dropped(c, id) || vo_walk_node(w, nt_ref(nt, id, "value"), depth + 1)) return VO_STOP_1;
+    }
+    return nw ? VO_STOP_0 : VO_STOP_1;
+  }
+  case NK_IfNode: case NK_UnlessNode: case NK_ElseNode: case NK_CaseNode: case NK_ParenthesesNode: case NK_StatementsNode:
+    return VO_CONT;
+  default: return VO_STOP_1;
+  }
+}
+static int dsend_ends_special(VoWalk *w, const VpLeaf *leaf, int depth, void *ud) {
+  (void)w; (void)depth; (void)ud;
+  return leaf->kind == VPK_GAVE_UP;
+}
+/* The ends of send id's name arg into e; 0 where they are not known, or let the send itself be the `new` that made
+   the name */
+static int dsend_ends(Compiler *c, int id, int arg, DsendEnds *e) {
+  static const VoConfig cfg = { .flags = VO_FOLLOW_VP, .max_depth = 12, .is_pred = 1, .absorb = 1, .capped_val = 1,
+                                .on_node = dsend_ends_node, .on_vp_special = dsend_ends_special };
+  *e = (DsendEnds){ .c = c, .send = id };
+  if (vo_walk_run(c, &cfg, arg, e) || e->n == 0) return 0;
+  return !dsend_ends_fit(e, "new") && !dsend_ends_fit(e, "initialize");
+}
+/* Keep the names of own[0..*nown) (the first *nprog the program's own, or -1) that the literal ends of send id's name
+   can spell; 0, and every name kept, where they fix nothing or none of the names has them (the dispatch then raises
+   NoMethodError for the name, as CRuby does). An interpolated name fixes part of itself: `"#{name}="` ends in "=". */
+static int dsend_shape_names(Compiler *c, int id, int source, int class_recv, char **own, int *nown, int *nprog, const char **pre, const char **suf) {
+  const NodeTable *nt = c->nt;
+  NodeKind ak = nt_kind(nt, source);
+  int pn = 0, kept = 0, w = 0, wprog = 0;
+  const int *ps = ak == NK_InterpolatedStringNode || ak == NK_InterpolatedSymbolNode ? nt_arr(nt, source, "parts", &pn) : NULL;
+  *pre = pn > 1 && nt_kind(nt, ps[0]) == NK_StringNode ? nt_str(nt, ps[0], "content") : NULL;
+  *suf = pn > 1 && nt_kind(nt, ps[pn - 1]) == NK_StringNode ? nt_str(nt, ps[pn - 1], "content") : NULL;
+  DsendEnds e = { .c = c, .send = id };
+  if ((*pre && **pre) || (*suf && **suf)) dsend_ends_add(&e, *pre, *suf, 0);
+  else if (ps || class_recv >= 0 || !dsend_ends(c, id, source, &e)) return 0;
+  for (int k = 0; k < *nown && !kept; k++) kept = dsend_ends_fit(&e, own[k]);
+  if (!kept) return 0;
+  for (int k = 0; k < *nown; k++) {
+    if (dsend_ends_fit(&e, own[k])) { own[w++] = own[k]; if (k < *nprog) wprog++; }
+    else free(own[k]);
+  }
+  *nown = w;
+  if (*nprog >= 0) *nprog = wprog;
+  return 1;
+}
+
 static int desugar_dynamic_send_inner(Compiler *c) {
   NodeTable *nt = (NodeTable *)c->nt;
   int n0 = nt->count;
@@ -16211,28 +16508,10 @@ static int desugar_dynamic_send_inner(Compiler *c) {
          whose class is not known, the candidates are every class's methods,
          which in a program as large as activesupport passed the cap below
          and the send was refused (Deprecators#set_option). */
-      int shaped = 0;   /* the shape kept some of the program's methods */
-      { int an = source;
-        NodeKind ak = nt_kind(nt, an);
-        int pn = 0; const int *ps = (ak == NK_InterpolatedStringNode || ak == NK_InterpolatedSymbolNode)
-                                    ? nt_arr(nt, an, "parts", &pn) : NULL;
-        const char *pre = pn > 1 && nt_kind(nt, ps[0]) == NK_StringNode ? nt_str(nt, ps[0], "content") : NULL;
-        const char *suf = pn > 1 && nt_kind(nt, ps[pn - 1]) == NK_StringNode ? nt_str(nt, ps[pn - 1], "content") : NULL;
+      int shaped;   /* the shape kept some of the program's methods */
+      { const char *pre, *suf;
+        shaped = dsend_shape_names(c, id, source, class_recv, own, &nown, &nprog, &pre, &suf);
         if ((pre && *pre) || (suf && *suf)) {
-          int kept = 0;
-          for (int k = 0; k < nown && !kept; k++) kept = dsend_name_fits(own[k], pre, suf);
-          /* none of that shape: the dispatch keeps its arms and raises
-             NoMethodError for the name, as CRuby does */
-          if (kept > 0) {
-            int w = 0, wprog = 0;
-            for (int k = 0; k < nown; k++) {
-              if (dsend_name_fits(own[k], pre, suf)) { own[w++] = own[k]; if (k < nprog) wprog++; }
-              else free(own[k]);
-            }
-            nown = w;
-            if (nprog >= 0) nprog = wprog;
-            shaped = 1;
-          }
           /* a class's arms are the program's `def self.`s alone, so a
              shape a builtin Class or Module method fits too
              (`send("attr_#{kind}", :x)`) is not one of them */
