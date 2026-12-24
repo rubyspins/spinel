@@ -11376,6 +11376,10 @@ void poly_arm_layout(Compiler *c, Scope *ms, const PolyArgs *A, ArgLayout *L) {
 
 /* Temp `tmp` of type `at` as a parameter of type `pt`. */
 static void emit_poly_temp_as(Compiler *c, TyKind pt, int pt_h, const LocalVar *pv, int tmp, TyKind at, int at_h, int root, Buf *pa) {
+  if (at == TY_POLY && pt == TY_INT && pv && pv->rbs_seeded) {
+    buf_printf(pa, "%s(sp_rbs_int_arg(_t%d))", slot_is_oint(pv) ? "sp_unbox_oint" : "sp_poly_opnd_i", tmp);
+    return;
+  }
   if (pv && pt == pv->type) { Repr pr = repr_of_slot(c, pv); pt = pr.as_ty; pt_h = pr.handle; }
   char tn[32]; snprintf(tn, sizeof tn, "_t%d", tmp);
   if (pt == TY_POLY && at != TY_POLY) emit_boxed_repr(c, repr_rendered(c, at, at_h), tn, pa);

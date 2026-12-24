@@ -9911,6 +9911,28 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
           else emit_expr(c, provided, out);
         }
 
+        /* a box into a declared Integer (--rbs-int64): checked, for the
+           signature kept the word where a box was handed to it */
+        else if (at == TY_POLY && pt == TY_INT && p && p->rbs_seeded) {
+          buf_printf(out, "%s(sp_rbs_int_arg(", slot_is_oint(p) ? "sp_unbox_oint" : "sp_poly_opnd_i");
+          emit_expr(c, provided, out);
+          buf_puts(out, "))");
+        }
+        /* A declared Integer or Float handed what is no number: the TypeError
+           of the arm below, which names the classes conv_cls_name_of knows.
+           The parameter kept its declaration, so this method is one the run
+           may never take (`x.of(hand)` over modules whose `of` take an object
+           and an Integer). */
+        else if (p && p->rbs_seeded && (pt == TY_INT || pt == TY_FLOAT) &&
+                 (ty_is_object(at) || ty_is_string(at) || ty_is_array(at) || ty_is_hash(at) ||
+                  at == TY_SYMBOL || at == TY_BOOL)) {
+          int tv = ++g_tmp;
+          buf_printf(out, "({ sp_RbVal _t%d = ", tv);
+          emit_boxed(c, provided, out);
+          buf_printf(out, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"wrong argument type %%s (expected %s)\", "
+                          "sp_poly_class_name(_t%d))); %s; })", pt == TY_INT ? "Integer" : "Float", tv,
+                     slot_is_oint(p) ? oint_nil(pt) : raise_tail_value_c(c, pt));
+        }
         else if (oint_kind(pt) && slot_is_oint(p))
           emit_oint_expr(c, provided, pt, out);
         /* a Method's wrapper (`10.method(:+)`, `__bam_N`) takes what its

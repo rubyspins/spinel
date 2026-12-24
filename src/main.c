@@ -659,6 +659,9 @@ static void usage(void) {
     "  --strict-rbs  Refuse at compile time any call site, assignment, return, or\n"
     "              inherited layout that drops, widens, or contradicts an RBS\n"
     "              signature pin instead of degrading or raising TypeError at run time\n"
+    "  --rbs-int64 An Integer in a signature is a machine word: a boxed value\n"
+    "              reaching the parameter or return is checked and unboxed there\n"
+    "              (TypeError, or RangeError for a Bignum) instead of boxing it\n"
     "  --int-overflow=MODE  Int +/-/* overflow handling (default: raise)\n"
     "  --no-bigint No value may be a Bignum: loop accumulators stay Integer and\n"
     "              raise on overflow, a value that could only be a Bignum is a\n"
@@ -1461,6 +1464,7 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "--rbs"))         { if (++i < argc) o->rbs_dirs[o->n_rbs_dirs++] = argv[i]; i++; }
     else if (sp_streq(a, "--no-inline-rbs")) { sp_inline_rbs_enabled = 0; i++; }
     else if (sp_streq(a, "--strict-rbs"))  { g_opt_strict_rbs = 1; i++; }
+    else if (sp_streq(a, "--rbs-int64"))   { g_opt_rbs_int64 = 1; i++; }
     else if (sp_streq(a, "--disable=frozen-string-literal") ||
              sp_streq(a, "--disable-frozen-string-literal")) {
       fprintf(stderr, "spinel: --disable=frozen-string-literal is not "

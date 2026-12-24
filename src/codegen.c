@@ -32671,6 +32671,9 @@ static void emit_runtime_include(Compiler *c, Buf *b, int blank) {
   if (sp_feature_required("io/console"))
     buf_puts(b, "#define SP_FEATURE_IO_CONSOLE 1\n");
   buf_puts(b, "#include \"spinel_rt.h\"\n");
+  /* --rbs-int64: a box read into an Integer slot must hold an Integer */
+  if (g_opt_rbs_int64)
+    buf_puts(b, "#define sp_poly_opnd_i sp_poly_opnd_i_checked\n#define sp_unbox_oint sp_unbox_oint_checked\n");
   if (blank) buf_puts(b, "\n");
 }
 
