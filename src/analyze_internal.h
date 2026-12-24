@@ -690,6 +690,10 @@ void register_module_functions(Compiler *c);
 void register_method_visibility(Compiler *c);
 void register_locals(Compiler *c);
 int new_recv_classes(Compiler *c, int recv, int *out, int cap);
+int cr_class_is_ancestor(Compiler *c, int sup, int cls);   /* is class sup class cls or one it is under? */
+int psb_ivar_untraced(Compiler *c, const char *vn, int cls);   /* is class cls's variable written where a walk of its methods does not see? */
+int psb_new_may_run(Compiler *c, int call, int cls);   /* can the `new` at call run an initialize of class cls? */
+int psb_call_may_reach(Compiler *c, int call, const Scope *sc);   /* can a call of method sc's name run it? */
 int new_recv_every_class(Compiler *c, int recv);
 int dm_each_inner(const NodeTable *nt, int call);   /* the define_method call of `[...].each { |v| define_method(...) { } }`, else -1 */
 void register_struct_members(Compiler *c, ClassInfo *cls, int val);
