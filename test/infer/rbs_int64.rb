@@ -31,7 +31,7 @@ def low(n) = n & 7
 
 def told
   yield.to_s
-rescue TypeError, RangeError => e
+rescue NoMethodError, TypeError, RangeError => e
   e.class.name
 end
 
