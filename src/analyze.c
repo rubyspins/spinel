@@ -591,7 +591,7 @@ int an_prog_meta_by_value(void) {
   return g_meta_by_value;
 }
 
-static int cr_class_is_ancestor(Compiler *c, int sup, int cls) {
+int cr_class_is_ancestor(Compiler *c, int sup, int cls) {
   for (int k = cls, hops = 0; k >= 0 && k < c->nclasses && hops < c->nclasses; k = c->classes[k].parent, hops++)
     if (k == sup) return 1;
   return 0;
@@ -46656,6 +46656,7 @@ struct PsbIndex {
   int pmu_built;
   int untraced_built;
   int any_dyn_ivar_set;
+  int *dyn_set_cls, ndyn_set_cls, cdyn_set_cls;   /* the classes whose objects alone a run-time name's instance_variable_set writes */
   ANameHash untraced_ivars;   /* "@x" from InstanceVariableTargetNode / instance_variable_set */
   ANameHash untraced_attrs;   /* "x" from attr_accessor / attr_writer */
 };
@@ -46688,6 +46689,7 @@ static void psb_idx_clear(struct PsbIndex *ix) {
   free(ix->pip);
   free(ix->pmu);
   anh_free(&ix->untraced_ivars);
+  free(ix->dyn_set_cls);
   anh_free(&ix->untraced_attrs);
   memset(ix, 0, sizeof *ix);
 }
@@ -46790,6 +46792,37 @@ static struct PsbIndex *psb_mutation_calls(Compiler *c) {
   if (ix->pmu_n > 1) qsort(ix->pmu, (size_t)ix->pmu_n, sizeof *ix->pmu, psb_mut_cmp);
   return ix;
 }
+/* Is cls no class whose methods run for its own instances alone: none, a module, a reopened builtin (Object), an
+   object's singleton? */
+static int psb_any_class(Compiler *c, int cls) {
+  return cls < 0 || comp_class_is_module(c, &c->classes[cls]) || c->classes[cls].core_slot >= 0 ||
+         c->classes[cls].is_singleton_of;
+}
+/* The class of the object that call runs on, or one its class is under: a receiver typed as an object, or self in an
+   instance method. -1 where it may be any object (a block's self may be another: `other.instance_eval { }`). */
+static int psb_call_self_class(Compiler *c, int call) {
+  int rv = nt_ref(c->nt, call, "receiver"), k = -1;
+  if (rv >= 0 && nt_kind(c->nt, rv) != NK_SelfNode) {
+    TyKind rt = infer_type(c, rv);
+    if (ty_is_object(rt)) k = ty_object_class(rt);
+  }
+  else {
+    const Scope *s = comp_scope_of(c, call);
+    if (s && !s->is_cmethod && !ie_rebound_node(c, call) && ie_class_of(c, call) == -1 &&
+        ie_class_eval_target(c, call) == -2) k = s->class_id;
+  }
+  return psb_any_class(c, k) ? -1 : k;
+}
+/* An instance_variable_set of a run-time name writes any variable, but of its receiver alone. Taken for every class's,
+   one copy of a test example's state (`instance_variable_set(name, other.instance_variable_get(name))`) made each
+   `&hook` read out of an attribute a send of every method name in the program. */
+static void psb_dyn_set_add(Compiler *c, struct PsbIndex *ix, int call) {
+  int k = psb_call_self_class(c, call);
+  if (k < 0) { ix->any_dyn_ivar_set = 1; return; }
+  for (int i = 0; i < ix->ndyn_set_cls; i++) if (ix->dyn_set_cls[i] == k) return;
+  SP_VEC_ENSURE(ix->dyn_set_cls, ix->cdyn_set_cls, ix->ndyn_set_cls + 1, 8);
+  ix->dyn_set_cls[ix->ndyn_set_cls++] = k;
+}
 static struct PsbIndex *psb_untraced_index(Compiler *c) {
   struct PsbIndex *ix = psb_idx(c);
   if (ix->untraced_built) return ix;
@@ -46806,7 +46839,7 @@ static struct PsbIndex *psb_untraced_index(Compiler *c) {
     int ac = 0; const int *av = call_args(nt, call, &ac);
     int kk = ac > 0 ? (int)nt_kind(nt, av[0]) : -1;
     const char *an = kk == NK_SymbolNode || kk == NK_StringNode ? nt_str(nt, av[0], "value") : NULL;
-    if (!an) ix->any_dyn_ivar_set = 1;
+    if (!an) psb_dyn_set_add(c, ix, call);
     else if (!anh_has(&ix->untraced_ivars, an)) anh_add(&ix->untraced_ivars, an);
   }
   static const char *const attr_names[2] = { "attr_accessor", "attr_writer" };
@@ -46830,7 +46863,7 @@ static struct PsbIndex *psb_untraced_index(Compiler *c) {
    method (`def self.make = new(:a)`), the method's class or one under it, where the two classes are unrelated. An
    initialize in a module or a reopened builtin (Object) may run for any class, and any other receiver may be any
    class. */
-static int psb_new_may_run(Compiler *c, int call, int cls) {
+int psb_new_may_run(Compiler *c, int call, int cls) {
   int rv = nt_ref(c->nt, call, "receiver");
   if (cls < 0 || comp_class_is_module(c, &c->classes[cls]) || c->classes[cls].core_slot >= 0) return 1;
   if (rv < 0 || nt_kind(c->nt, rv) == NK_SelfNode) {
@@ -46856,11 +46889,7 @@ static int psb_new_may_run(Compiler *c, int call, int cls) {
    an instance of one under it, a def in a module or a reopened builtin
    (Object) may run for any class, and a block's self may be another object
    (`other.instance_eval { f(:a) }`). */
-static int psb_any_class(Compiler *c, int cls) {
-  return cls < 0 || comp_class_is_module(c, &c->classes[cls]) || c->classes[cls].core_slot >= 0 ||
-         c->classes[cls].is_singleton_of;
-}
-static int psb_call_may_reach(Compiler *c, int call, const Scope *sc) {
+int psb_call_may_reach(Compiler *c, int call, const Scope *sc) {
   int cls = sc->class_id, rv = nt_ref(c->nt, call, "receiver"), k;
   if (psb_any_class(c, cls)) return 1;
   /* A call on a class or module a constant names (`Views.configure(root)`) runs a method of that object, never an
@@ -47060,19 +47089,26 @@ static void psb_mutations(Compiler *c, int recv_kind, const char *vn, int key, i
 }
 
 /* An instance variable is written where psb_collect does not look: another class's methods, an attribute writer,
-   instance_variable_set or a multiple assignment. */
-static int psb_ivar_untraced(Compiler *c, const char *vn, int cls) {
+   instance_variable_set, a multiple assignment or a block run on another
+   object. */
+int psb_ivar_untraced(Compiler *c, const char *vn, int cls) {
   const NodeTable *nt = c->nt;
   const char *bare = vn[0] == '@' ? vn + 1 : vn;
   struct PsbIndex *ix = psb_untraced_index(c);
   if (ix->any_dyn_ivar_set || anh_has(&ix->untraced_ivars, vn) || anh_has(&ix->untraced_attrs, bare)) return 1;
+  if (ix->ndyn_set_cls && psb_any_class(c, cls)) return 1;
+  for (int i = 0; i < ix->ndyn_set_cls; i++)
+    if (cr_class_is_ancestor(c, cls, ix->dyn_set_cls[i]) || cr_class_is_ancestor(c, ix->dyn_set_cls[i], cls)) return 1;
   for (int r = ivw_shared_first(c, vn); r >= 0; r = ivw_shared_next(r)) {
     int w = ivw_shared_node(r);
     if (nt_kind(nt, w) != NK_InstanceVariableWriteNode) continue;
     const char *wn = nt_str(nt, w, "name");
     int ws = psb_node_scope(c, w);
     int wc = ws >= 0 && ws < c->nscopes ? c->scopes[ws].class_id : -1;
-    if (!wn || !sp_streq(wn, vn) || wc < 0 || wc == cls) continue;
+    if (!wn || !sp_streq(wn, vn)) continue;
+    /* (a block whose self may be any object, `other.instance_eval { @x = :a }`) */
+    if (ie_rebound_node(c, w) || ie_class_of(c, w) != -1 || ie_class_eval_target(c, w) != -2) return 1;
+    if (wc < 0 || wc == cls) continue;
     int related = 0;
     for (int k = wc, n = 0; k >= 0 && n < 64 && !related; k = c->classes[k].parent, n++) related = k == cls;
     for (int k = cls, n = 0; k >= 0 && n < 64 && !related; k = c->classes[k].parent, n++) related = k == wc;
