@@ -2358,11 +2358,18 @@ static int ie_scope_answers(const Compiler *c, int s, const char *nm) {
         sp_streq(ci->alias_old[i], sc->name) && !!(ci->alias_sg && ci->alias_sg[i]) == !!sc->is_cmethod) return 1;
   return 0;
 }
-/* Does a method of the program take a block under the name? */
+/* Does a method of the program take a block under the name: by a `&block` parameter, or by yielding to it? One that
+   only yields keeps nothing of it, but for a `super` that hands it on: 0 where a method of the name may. */
 static int ie_blk_user_named(Compiler *c, const char *nm) {
-  for (int s = 0; s < c->nscopes; s++)
-    if (c->scopes[s].blk_param && ie_scope_answers(c, s, nm)) return 1;
-  return 0;
+  int named = 0;
+  for (int s = 0; s < c->nscopes; s++) {
+    const Scope *sc = &c->scopes[s];
+    if ((!sc->blk_param && !sc->yields) || !ie_scope_answers(c, s, nm)) continue;
+    if (!sc->blk_param && (nt_subtree_has_kind(c->nt, sc->body, NK_ForwardingSuperNode) ||
+                           nt_subtree_has_kind(c->nt, sc->body, NK_SuperNode))) return 0;
+    named = 1;
+  }
+  return named;
 }
 /* The uses of method si's `&block` parameter in node n (parent p, its
    parent gp): 1 where it may leave as a value -- kept, returned, handed to
