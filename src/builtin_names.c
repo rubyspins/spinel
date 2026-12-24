@@ -215,7 +215,7 @@ static void bn_trait_init(void) {
     "define_method", "define_singleton_method", "alias_method", "remove_method", "undef_method", "attr",
     "attr_accessor", "attr_reader", "attr_writer");
   BN_ADD(BN_CODEGEN_INTRINSIC_NAME,
-    "__exc_class", "__rself_bound", "__ie_bind", "__enum_chain", "__enum_chain_of", "__aseq_step", "__enum_pairs",
+    "__exc_class", "__rself_bound", "__cext_share_new_array", "__ie_bind", "__enum_chain", "__enum_chain_of", "__aseq_step", "__enum_pairs", "__enum_item",
     "__enum_count_int", "__enum_named", "__enum_sizeless", "__enum_each_answer");
   BN_ADD(BN_CLASS_ONLY_METHOD, "new", "allocate", "attached_object", "subclasses", "superclass");
   BN_ADD(BN_FRESH_ARRAY_BUILTIN_NAME,
