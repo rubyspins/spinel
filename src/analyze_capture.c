@@ -639,9 +639,12 @@ int a_call_lifts_block(Compiler *c, int id) {
            a spurious cell is only a missed optimization */
         /* a Class in the union reaches its class method the same way */
         if (a_any_cmethod_takes_block(c, id, name)) return 1;
-        int bargs = nt_ref(nt, id, "arguments"), bn2 = 0;
-        if (bargs >= 0) nt_arr(nt, bargs, "arguments", &bn2);
-        int prearm = bn2 == 0 && poly_blk_prearm_name(name);
+        int bn2 = 0;
+        const int *bargv = nt_call_args(nt, id, &bn2);
+        /* (sum(init) { } and fetch(key) { }, whose builtin arm walks with the block as a proc:
+           emit_poly_default_blk_arm) */
+        int prearm = bn2 == 0 ? poly_blk_prearm_name(name)
+                              : bn2 == 1 && (is_sum_name(name) || sp_streq(name, "fetch")) && !nt_argv_has_splat(nt, bargv, 1);
         int nim = -1;
         const int *rim = !a_node_has_ver_pin(c, id) ? comp_name_responders_nodep(c, name, 0, &nim) : NULL;
         if (nim >= 0) {
