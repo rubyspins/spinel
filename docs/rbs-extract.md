@@ -124,6 +124,32 @@ object classes, container pins dropped to boxed/untyped representations,
 and inherited instance-variable pins dropped for ancestor layout
 compatibility. Default behavior without `--strict-rbs` is unchanged.
 
+### Integers that fit a machine word (`--rbs-int64`)
+
+A boxed value may hold an Integer of any size. When one reaches a
+parameter or a return declared `Integer`, that slot is boxed too, so that
+`2**70` goes on as it does in CRuby. One such call boxes the slot for
+every caller, and what is computed from it, which can make number code
+several times slower.
+
+`--rbs-int64` says that an `Integer` in the program's signatures always
+fits 64 bits. The slot stays a machine word, and a boxed value is checked
+where it is read into one:
+
+| The box holds            | Result       |
+|--------------------------|--------------|
+| an Integer of 64 bits    | the Integer  |
+| a larger Integer         | `RangeError` |
+| a Float, String, object… | `TypeError`  |
+
+`nil` raises where the program first uses it as a number. Integers outside
+the signatures keep any size, unlike with `--no-bigint`. A server that
+passes numbers from a request to a declared parameter should answer
+`RangeError` and `TypeError` as a bad request.
+
+An operator (`def +(other)`) called with such a value may raise
+`NoMethodError` instead, since the call finds no method for that operand.
+
 ## Checking seeds
 
 Building the generated C with **`-DSP_RBS_CHECK`** turns that silence into

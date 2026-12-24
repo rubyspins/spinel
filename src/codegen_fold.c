@@ -9028,6 +9028,14 @@ static void emit_arg_provided_fill(Compiler *c, Scope *m, int idx, LocalVar *p, 
     return;
   }
   if (at == TY_POLY) {
+    /* a box into a declared Integer (--rbs-int64): checked, for the
+       signature kept the word where a box was handed to it */
+    if (pt == TY_INT && p && p->rbs_seeded) {
+      buf_printf(out, "%s(sp_rbs_int_arg(", slot_is_oint(p) ? "sp_unbox_oint" : "sp_poly_opnd_i");
+      emit_expr(c, provided, out);
+      buf_puts(out, "))");
+      return;
+    }
     if (pt == TY_STRING || pt == TY_FLOAT || pt == TY_SYMBOL || pt == TY_INT || pt == TY_BOOL) {
       Buf ab = {0};
       emit_expr(c, provided, &ab);
