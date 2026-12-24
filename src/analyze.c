@@ -38755,6 +38755,7 @@ static const AnFixpointPass an_fp_passes[] = {
   FP_MUT(desugar_reopen_implicit_self, ANPF_NONE),  /* `last` in `class Range; def m` -> self.last */
   FP_MUT(desugar_const_fall_out, ANPF_NONE),  /* a constant written under a condition: the outer one where it was not */
   FP_TREE(desugar_include_math),  /* include Math: sqrt(x) -> Math.sqrt(x) */
+  FP_MUT(desugar_json_unused_decimal_class, ANPF_NONE),  /* dc.new(v) -> raise(v) */
   FP_MUT(desugar_json_state_to_json, ANPF_NONE),  /* x.to_json(st) -> JSON.__to_json_call(x, own, st) */
   FP_TREE(desugar_copy_hook_supers),  /* super in initialize_dup -> initialize_copy(o) */
   FP_MUT(desugar_kw_init_zsuper, ANPF_NONE),  /* Data initialize(**kw): super -> super(**kw) */
