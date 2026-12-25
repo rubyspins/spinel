@@ -604,6 +604,37 @@ static int json_reopened_core_to_json(const NodeTable *nt, const char **out) {
   }
   return n;
 }
+/* json's `dc.new(v)` makes a value of the class given as the option
+   decimal_class, which may be any: its text went to every one-argument
+   initialize of the program and boxed its parameter, so that requiring json
+   cost a program the types of its own classes. A program that never writes the
+   option's name gives no such class, and the call becomes a raise that
+   nothing reaches. */
+int desugar_json_unused_decimal_class(Compiler *c) {
+  if (!sp_feature_required("json")) return 0;
+  NodeTable *nt = (NodeTable *)c->nt;
+  static const char option[] = "decimal_class";
+  NT_FOREACH_KIND(nt, NK_SymbolNode, y) {
+    if (sp_streq(nt_str(nt, y, "value"), option) &&
+        !json_package_main(nt_file_path(nt, (int)nt_int(nt, y, "node_file", 0)))) return 0;
+  }
+  /* (as text, for a `to_sym`) */
+  NT_FOREACH_KIND(nt, NK_StringNode, t) {
+    const char *text = nt_str(nt, t, "content");
+    if (text && strstr(text, option) &&
+        !json_package_main(nt_file_path(nt, (int)nt_int(nt, t, "node_file", 0)))) return 0;
+  }
+  int changed = 0;
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    if (!nt_name_is(nt, id, SYM_NEW) || !json_package_main(nt_file_path(nt, (int)nt_int(nt, id, "node_file", 0)))) continue;
+    int recv = nt_ref(nt, id, "receiver");
+    if (recv < 0 || nt_kind(nt, recv) != NK_LocalVariableReadNode || !sp_streq(nt_str(nt, recv, "name"), "dc")) continue;
+    nt_node_set_ref(nt, id, "receiver", -1);
+    nt_node_set_str(nt, id, "name", "raise");
+    changed = 1;
+  }
+  return changed;
+}
 int desugar_json_state_to_json(Compiler *c) {
   if (!sp_feature_required("json")) return 0;
   NodeTable *nt = (NodeTable *)c->nt;

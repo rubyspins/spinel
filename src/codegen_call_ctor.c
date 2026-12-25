@@ -752,6 +752,8 @@ void emit_ctor_arm_param(Compiler *c, Scope *is, int j, const ArgLayout *L, cons
   }
   char at[24]; snprintf(at, sizeof at, "_t%d", atmp[L->arg[j]]);
   if (pt == TY_POLY) buf_puts(out, at);
+  else if (pt == TY_INT && pp && pp->rbs_seeded)
+    buf_printf(out, "%s(sp_rbs_int_arg(%s))", slot_is_oint(pp) ? "sp_unbox_oint" : "sp_poly_opnd_i", at);
   /* a parameter slot that holds its nil takes the box with it */
   else if (oint_kind(pt) && pp && slot_is_oint(pp)) buf_printf(out, "%s(%s)", oint_unbox(pt), at);
   else emit_unbox_repr(c, repr_rendered(c, pt, pt_h), at, out);

@@ -466,8 +466,12 @@ static int seed_symkey_box_gives_way(TyKind seed, TyKind val) {
    slot takes the box. (An ivar's pin keeps its checked store, and so does
    a method a host calls through its C signature, an --ext-entry or an
    --ext-class method: the body boxes, and the value is converted at the
-   boundary, raising as CRuby's conversion does.) */
+   boundary, raising as CRuby's conversion does.)
+   Under --rbs-int64 a declared Integer is a machine word: the declaration
+   stands, and the box is checked where it is unboxed (sp_rbs_int_arg), a
+   Bignum raising RangeError. */
 static int seed_int_box_gives_way(TyKind seed, TyKind val) {
+  if (g_opt_rbs_int64) return 0;
   /* (the Bignum slot an Integer seed took, param_seed_takes_bigint, too: the box may hold no Integer) */
   return (seed == TY_INT || seed == TY_BIGINT) && val == TY_POLY;
 }

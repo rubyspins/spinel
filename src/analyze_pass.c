@@ -22250,8 +22250,28 @@ static int widen_seeded_array_arg(Compiler *c, const LocalVar *p, int arg) {
   return ty_is_prim_array(infer_type(c, arg)) && widen_arg_array(c, arg);
 }
 
+/* Is this a `new` on a class the program does not name (`k.new`,
+   `response_class(code).new`), into an initialize whose signature (--rbs, or
+   an inline one) says what it takes? The call may build any class with room
+   for its arguments, and mostly builds others: net/http's exceptions and
+   responses boxed the parameters of every class of a program that takes as
+   many. The signature stands, and an argument it does not allow raises where
+   the call runs. One seeded parameter is a signature: a type it cannot
+   represent (a union, say) is no seed. */
+static int new_of_unnamed_class_into_declared(Compiler *c, int call_id, int mi) {
+  Scope *m = &c->scopes[mi];
+  if (!nt_name_is(c->nt, call_id, SYM_NEW) || !m->name || !sp_streq(m->name, "initialize")) return 0;
+  int recv = nt_ref(c->nt, call_id, "receiver");
+  if (recv < 0 || nt_kind(c->nt, recv) == NK_SelfNode || nt_is_const_ref_kind(nt_kind(c->nt, recv))) return 0;
+  for (int i = 0; i < m->nparams; i++) {
+    LocalVar *lv = m->pnames[i] ? scope_local(m, m->pnames[i]) : NULL;
+    if (lv && lv->rbs_seeded) { m->cand_bound = 1; return 1; }
+  }
+  return 0;
+}
 static int bind_args_params(Compiler *c, int call_id, int mi, const int *argv, int argc) {
   if (mi < 0) return 0;
+  if (new_of_unnamed_class_into_declared(c, call_id, mi)) return 0;
   const NodeTable *nt = c->nt;
   Scope *m = &c->scopes[mi];
   int changed = 0, any_changed = 0;  /* any_changed: what wbas_share_step took out of changed */

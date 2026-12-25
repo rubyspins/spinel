@@ -6006,6 +6006,15 @@ static void emit_block_value_into_inner(Compiler *c, int block, const char *dest
       else if (g_cg.loop.next_ty == TY_STRING && tr.kind == RK_BOXED) { buf_puts(&vb, "sp_strface_b_box("); emit_expr(c, tail, &vb); buf_puts(&vb, ")"); }
       else if (apf) { buf_printf(&vb, "%s(", apf); emit_expr(c, tail, &vb); buf_puts(&vb, ")"); }
       else if (dest_oint && oint_kind(g_cg.loop.next_ty)) emit_oint_expr(c, tail, g_cg.loop.next_ty, &vb);
+      /* a boxed value into a slot of one class: a call whose receiver may
+         also be a builtin (an IO's `read`) answers a box, where the list was
+         typed by the program's own classes */
+      else if (tr.kind == RK_BOXED && ty_is_object(dest_ty)) {
+        Buf held; memset(&held, 0, sizeof held);
+        emit_expr(c, tail, &held);
+        emit_unbox_text(c, dest_ty, held.p ? held.p : "sp_box_nil()", &vb);
+        free(held.p);
+      }
       else emit_expr(c, tail, &vb);
       emit_indent(g_pre, bi);
       buf_printf(g_pre, "%s = %s;\n", dest, vb.p ? vb.p : "");
@@ -6924,7 +6933,8 @@ int emit_collect_expr(Compiler *c, int id, Buf *b) {
     /* (one representation: a String value of either face is collected as
        the handle, which the String Array holds) */
     else if (elem == TY_STRING) { buf_printf(g_pre, "sp_String *_t%d = NULL;", tv); bv_root_tmp_h(c, block, TY_STRING, 1, tv, g_pre); bv = (BvDest){ .ty = TY_STRING, .handle = 1 }; }
-    else { emit_ctype(c, elem, g_pre); buf_printf(g_pre, " _t%d = %s;", tv, default_value_from_compiler(c, elem)); bv_root_tmp(c, block, elem, tv, g_pre); }
+    else { emit_ctype(c, elem, g_pre); buf_printf(g_pre, " _t%d = %s;", tv, default_value_from_compiler(c, elem)); bv_root_tmp(c, block, elem, tv, g_pre);
+           if (ty_is_object(elem)) bv.ty = elem; }
     emit_block_value_into(c, block, tvbuf, res_poly, bv, innerIndent);
     emit_indent(g_pre, innerIndent);
     if (vo) buf_printf(g_pre, "sp_%sArray_push_nilable(_t%d, _t%d);\n", rk, tres, tv);
@@ -9911,6 +9921,28 @@ static void emit_arg_or_default_fill(Compiler *c, Scope *m, int idx, int provide
           else emit_expr(c, provided, out);
         }
 
+        /* a box into a declared Integer (--rbs-int64): checked, for the
+           signature kept the word where a box was handed to it */
+        else if (at == TY_POLY && pt == TY_INT && p && p->rbs_seeded) {
+          buf_printf(out, "%s(sp_rbs_int_arg(", slot_is_oint(p) ? "sp_unbox_oint" : "sp_poly_opnd_i");
+          emit_expr(c, provided, out);
+          buf_puts(out, "))");
+        }
+        /* A declared Integer or Float handed what is no number: the TypeError
+           of the arm below, which names the classes conv_cls_name_of knows.
+           The parameter kept its declaration, so this method is one the run
+           may never take (`x.of(hand)` over modules whose `of` take an object
+           and an Integer). */
+        else if (p && p->rbs_seeded && (pt == TY_INT || pt == TY_FLOAT) &&
+                 (ty_is_object(at) || ty_is_string(at) || ty_is_array(at) || ty_is_hash(at) ||
+                  at == TY_SYMBOL || at == TY_BOOL)) {
+          int tv = ++g_tmp;
+          buf_printf(out, "({ sp_RbVal _t%d = ", tv);
+          emit_boxed(c, provided, out);
+          buf_printf(out, "; sp_raise_cls(\"TypeError\", sp_sprintf(\"wrong argument type %%s (expected %s)\", "
+                          "sp_poly_class_name(_t%d))); %s; })", pt == TY_INT ? "Integer" : "Float", tv,
+                     slot_is_oint(p) ? oint_nil(pt) : raise_tail_value_c(c, pt));
+        }
         else if (oint_kind(pt) && slot_is_oint(p))
           emit_oint_expr(c, provided, pt, out);
         /* a Method's wrapper (`10.method(:+)`, `__bam_N`) takes what its

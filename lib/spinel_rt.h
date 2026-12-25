@@ -3900,10 +3900,25 @@ static SP_O0_INLINE SP_NOINLINE SP_COLD void sp_ffi_nil_dbl_raise(void) { sp_rai
 static SP_O0_INLINE SP_UNUSED sp_int sp_poly_arg_i(sp_RbVal v) { if (SP_UNLIKELY(v.tag == SP_TAG_NIL)) sp_raise_nil_to_int(0); return sp_poly_to_i(v); }
 static SP_O0_INLINE SP_UNUSED sp_int sp_poly_arg_i_msg(sp_RbVal v, const char *msg) { if (SP_UNLIKELY(v.tag == SP_TAG_NIL)) sp_raise_cls("TypeError", msg); return sp_poly_to_i(v); }
 static SP_O0_INLINE SP_UNUSED int sp_poly_exit_status(sp_RbVal v) { return v.tag == SP_TAG_BOOL ? !v.v.b : (int)sp_poly_arg_int_chk(v); }
+/* A box handed to a parameter its signature declares Integer: an Integer
+   goes on to the slot's own unboxing, which raises for a Bignum past the word
+   and for a nil the slot cannot hold; anything else is a TypeError here,
+   rather than read as a number. */
+static SP_NOINLINE SP_COLD SP_UNUSED void sp_rbs_int_fail(sp_RbVal v) {
+  sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected Integer)", sp_poly_class_name(v)));
+}
+static SP_O0_INLINE SP_UNUSED sp_RbVal sp_rbs_int_arg(sp_RbVal v) {
+  if (SP_UNLIKELY(v.tag != SP_TAG_INT && v.tag != SP_TAG_NIL && v.tag != SP_TAG_BIGINT)) sp_rbs_int_fail(v);
+  return v;
+}
 /* The right operand of an Integer or Float op-assign read out of a box:
    `x += nil` is the coercion TypeError ("nil can't be coerced into
    Integer"), and a shift count the conversion one, as CRuby raises. */
 static SP_O0_INLINE SP_UNUSED sp_int sp_poly_opnd_i(sp_RbVal v) { if (SP_UNLIKELY(v.tag == SP_TAG_NIL)) sp_raise_nil_opnd("Integer"); if (SP_UNLIKELY(v.tag == SP_TAG_BIGINT)) return sp_unbox_big_i(v); return sp_poly_to_i(v); }
+/* --rbs-int64: every box read into an Integer slot is checked this way. The
+   generated C names these in place of the lenient pair (emit_runtime_include). */
+static SP_O0_INLINE SP_UNUSED sp_int sp_poly_opnd_i_checked(sp_RbVal v) { return sp_poly_opnd_i(sp_rbs_int_arg(v)); }
+static SP_O0_INLINE SP_UNUSED sp_oint sp_unbox_oint_checked(sp_RbVal v) { return sp_unbox_oint(sp_rbs_int_arg(v)); }
 static SP_O0_INLINE SP_UNUSED sp_float sp_poly_opnd_f(sp_RbVal v) { if (SP_UNLIKELY(v.tag == SP_TAG_NIL)) sp_raise_nil_float_op(0, ""); if (SP_UNLIKELY(v.tag == SP_TAG_BIGINT)) return (sp_float)sp_unbox_big_i(v); return sp_poly_to_f(v); }
 static SP_O0_INLINE SP_UNUSED sp_int sp_poly_arg_i_of(sp_RbVal v) { if (SP_UNLIKELY(v.tag == SP_TAG_NIL)) sp_raise_nil_to_int(1); return sp_poly_to_i(v); }
 /* A sort / min / max block's boxed answer: a nil one says the two elements
@@ -15114,8 +15129,11 @@ static SP_O0_INLINE SP_NOINLINE SP_COLD SP_UNUSED void sp_rbs_tag_fail(sp_RbVal 
   sp_raise_cls("TypeError", sp_sprintf("wrong argument type %s (expected %s)", sp_poly_class_name(v), wantname));
 }
 static SP_INLINE SP_UNUSED sp_RbVal sp_rbs_need_tag(sp_RbVal v, int want, const char *wantname) {
-  if (SP_UNLIKELY(!(v.tag == want || v.tag == SP_TAG_NIL)))
+  if (SP_UNLIKELY(!(v.tag == want || v.tag == SP_TAG_NIL))) {
+    /* a Bignum is an Integer: one past the word is RangeError, not a wrong type */
+    if (want == SP_TAG_INT && v.tag == SP_TAG_BIGINT) return sp_box_int(sp_unbox_big_i(v));
     sp_rbs_tag_fail(v, wantname);
+  }
   return v;
 }
 #define SP_RBS_CHECK_TAG(v, want, slot, wantname) sp_rbs_need_tag((v), (want), (wantname))
