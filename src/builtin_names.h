@@ -992,7 +992,8 @@ enum {
   LR_TO_SET,           /* to_set -> Set.new(recv.to_a) */
   LR_BT_LOCATIONS,     /* desugar_backtrace_locations */
   LR_GETIFADDRS,       /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
-  LR_SOCKET_OPEN       /* desugar_socket_open, for the block form */
+  LR_SOCKET_OPEN,      /* desugar_socket_open, for the block form */
+  LR_RANDOM_DRAWS      /* desugar_random_draws */
 };
 /* the receiver: no condition, none, one, the constant recv_name, or a call
    named recv_name (on the constant recv_const when that is not NULL) */

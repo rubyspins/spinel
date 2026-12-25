@@ -3539,6 +3539,13 @@ static const LowerRow lower_rows[] = {
     "__sp_socket_open", "builtins/socket_open" },
   { LR_SOCKET_OPEN, "open", LR_RECV_CONST, "UNIXSocket", NULL, NULL, 0, -1, LR_BLOCK, 0, 0, 0,
     "__sp_socket_open", "builtins/socket_open" },
+  /* sample(random: g), shuffle(random: g): the draws of a generator that is no Random */
+  { LR_RANDOM_DRAWS, "sample", LR_RECV_ANY, NULL, NULL, NULL, 1, 2, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
+  { LR_RANDOM_DRAWS, "shuffle", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
+  { LR_RANDOM_DRAWS, "shuffle!", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
 };
 #define LOWER_ROW_N ((int)(sizeof lower_rows / sizeof lower_rows[0]))
 
