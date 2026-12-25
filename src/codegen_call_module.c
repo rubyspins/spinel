@@ -1409,9 +1409,10 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         if (argc >= 2 && nt_argv_kwh(nt, argv, argc) >= 0 &&
             struct_kwarg_value(c, argv[argc - 1], "in") >= 0) {
           int inv = struct_kwarg_value(c, argv[argc - 1], "in");
+          if (argc >= 3 && emit_time_at_time_sub(c, argv, -1, inv, b)) return 1;
           int ts = ++g_tmp;
           buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
-          emit_time_at_sec(c, argv[0], b);
+          emit_time_at_sec(c, argv[0], argc >= 3, b);
           buf_puts(b, ";");
           /* a second positional argument is microseconds */
           if (argc >= 3 && time_num_boxed(c, argv[1])) {
@@ -1444,9 +1445,10 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
             return 1;
           }
           if (mult > 0) {
+            if (emit_time_at_time_sub(c, argv, -1, -1, b)) return 1;
             int ts = ++g_tmp;
             buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
-            emit_time_at_sec(c, argv[0], b);
+            emit_time_at_sec(c, argv[0], 1, b);
             TyKind ut = repr_as_ty(c, argv[1]);
             if (ut == TY_FLOAT || ut == TY_RATIONAL || time_num_boxed(c, argv[1])) {
               /* a Float, Rational or boxed count of the unit, exactly (sp_timev_add_sub_unit) */
@@ -1469,6 +1471,7 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         if (argc == 3 && nt_kind(nt, argv[2]) != NK_SymbolNode &&
             !nt_is_hash_kind(nt_kind(nt, argv[2])) && nt_argv_kwh(nt, argv, argc) < 0 &&
             !nt_argv_has_splat(nt, argv, argc)) {
+          if (emit_time_at_time_sub(c, argv, argv[2], -1, b)) return 1;
           Repr sr = repr_of(c, argv[0]), ur = repr_of(c, argv[1]);
           int ts = ++g_tmp, tn = ++g_tmp, tm = ++g_tmp;
           int num_f = ur.as_ty == TY_FLOAT || ur.as_ty == TY_RATIONAL || ur.kind == RK_BOXED || ur.as_ty == TY_UNKNOWN;
@@ -1490,9 +1493,10 @@ static int emit_time_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         /* Time.at(sec, usec): the second positional argument is microseconds
            (no unit keyword). tv_nsec = usec * 1000. (#2646) */
         if (argc == 2 && !(nt_is_hash_kind(nt_kind(nt, argv[1])))) {
+          if (emit_time_at_time_sub(c, argv, -1, -1, b)) return 1;
           int ts = ++g_tmp;
           buf_printf(b, "({ SP_TIME_TMP(_t%d) = ", ts);
-          emit_time_at_sec(c, argv[0], b);
+          emit_time_at_sec(c, argv[0], 1, b);
           TyKind ut = repr_as_ty(c, argv[1]);
           if (ut == TY_FLOAT || ut == TY_RATIONAL || time_num_boxed(c, argv[1])) {
             buf_printf(b, "; _t%d = sp_time_add_sub_unit(_t%d, ", ts, ts);
