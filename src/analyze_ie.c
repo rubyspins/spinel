@@ -1813,6 +1813,7 @@ static void ie_rself_give_self(Compiler *c, int n, int bound) {
 static int ie_rself_op_write(NodeKind k) {
   return k == NK_InstanceVariableOperatorWriteNode || k == NK_InstanceVariableOrWriteNode || k == NK_InstanceVariableAndWriteNode;
 }
+static int ie_new_takes_block(Compiler *c, int id, int recv);
 /* Is call's block one that runs on the self of the code around it, as an
    iterator's does: no instance_eval or instance_exec, no lambda or proc
    literal, and no method of the name that takes a block, which may keep it
@@ -1820,6 +1821,10 @@ static int ie_rself_op_write(NodeKind k) {
 static int ie_rself_plain_block_call(Compiler *c, int call) {
   const NodeTable *nt = c->nt;
   const char *nm = nt_str(nt, call, "name");
+  /* (`Array.new(n) { }` runs its block at once, where no initialize or self.new of the program's takes it) */
+  int r = nt_ref(nt, call, "receiver");
+  if (r >= 0 && nt_kind(nt, r) == NK_ConstantReadNode && is_array_new(nt_str(nt, r, "name"), nm) &&
+      ie_new_takes_block(c, call, r) <= 0) return 1;
   if (!nm || is_instance_eval_family(nm) || sp_streq(nm, "lambda") || sp_streq(nm, "proc") || sp_streq(nm, "new") ||
       sp_streq(nm, "define_method") || sp_streq(nm, "define_singleton_method") || sp_streq(nm, "method_missing") ||
       sp_streq(nm, "send") || sp_streq(nm, "__send__") || sp_streq(nm, "public_send"))
@@ -1890,8 +1895,10 @@ static int ie_rself_use(Compiler *c, int n, int nested) {
              nt_kind(nt, nt_ref(nt, n, "receiver")) != NK_SelfNode && nt_str(nt, n, "name") &&
              elab_method_may_be_protected(c, nt_str(nt, n, "name"));
   /* A method of the rebound object called in an iterator's block goes through the holder too. (`binding` is the
-     block's own and takes no receiver; a name a top-level def answers too asks the object first, ie_rself_nested_ask) */
-  int held = selfish && nested == IE_IN_ITERATOR && !ie_rself_cmethod_call(c, n) && !nt_int(nt, n, "rself_maker", 0) &&
+     block's own and takes no receiver; a name a top-level def answers too asks the object first, ie_rself_nested_ask;
+     one that only class methods have is not held, one that a class method has beside an object's is) */
+  int held = selfish && nested == IE_IN_ITERATOR && !nt_int(nt, n, "rself_maker", 0) &&
+             (!ie_rself_cmethod_call(c, n) || (nt_ref(nt, n, "receiver") < 0 && ie_rself_name_selfish(c, nt_str(nt, n, "name")))) &&
              !sp_streq(nt_str(nt, n, "name"), "binding");
   int held_top = held && ie_rself_top_only(c, n);
   if (held_top && (ie_rself_name_hidden(c, nt_str(nt, n, "name")) || ie_rself_has_block(nt, n))) held = 0;
