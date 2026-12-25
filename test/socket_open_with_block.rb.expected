@@ -1,15 +1,32 @@
-"ping\n"
-TCPSocket
-true
-:left
-true
-"inside"
-true
-:closed_in_block
-false
 TCPSocket
 false
+42
+true
+"hello\n"
+nil
+:broke
+true
+:nexted
+true
+"from the block"
+true
+:closed_twice
+"returned"
+true
+"127.0.0.1"
+TCPSocket
+false
+false
+TCPSocket
+5
+[false, false, false]
+Errno::ECONNREFUSED
+[TCPServer, "127.0.0.1"]
 true
 UDPSocket
+true
 Socket
-"over unix\n"
+true
+UNIXServer
+UNIXSocket
+"x"
