@@ -1,0 +1,20 @@
+fed 50
+fed 61
+fed "a0"
+fed :odd
+fed 2
+fed :odd
+pair [[1, 2], 0]
+pair [[3, 4], 1]
+got 7
+got 9
+[1, 0]
+fed nil
+[2, 1]
+fed "last"
+[3, 0]
+[4, 1]
+[[:k, 1], 0]
+[5, 0]
+[6, 1]
+[0, 5]

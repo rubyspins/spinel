@@ -520,10 +520,12 @@ module Enumerable
   def each_with_index
     if block_given?
       i = 0
+      # (an #each of the program's gets the block's answer from its yield: a
+      # copy whose receiver may have one ends the walk's block with it,
+      # desugar_ewi_block_answer)
       each do |x|
-        r = yield x, i
+        yield x, i
         i += 1
-        r
       end
       # (an Enumerator's answers what its each answers, Enumerator#each_with_index)
       __enum_each_answer
