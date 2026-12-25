@@ -7808,7 +7808,7 @@ int desugar_hash_iter_with_index(Compiler *c) {
     int items[3], ni = 0;
     if (wn == 1 && nt_kind(nt, wv[0]) != NK_IntegerNode) {
       char rn[64]; snprintf(rn, sizeof rn, "_spwr%s", comp_node_tag(c, id));
-      scope_local_intern(&c->scopes[encl], rn)->type = st;   /* (the passes before the next inference read it) */
+      lv_set_type(scope_local_intern(&c->scopes[encl], rn), st);   /* (the passes before the next inference read it) */
       items[ni++] = hwi_lwrite(nt, rn, src, -1);
       nt_node_set_ref(nt, recv, "receiver", hwi_lread(nt, rn));
     }
@@ -11451,6 +11451,20 @@ static int arm_after_args(Compiler *c, int args, int arm) {
   free(pre);
   return arm;
 }
+/* Does builtin bn's class method m leave call id's `&b` unused, b the method's own block parameter, a Proc or nil
+   (`k.new(*args, &blk)` on File)? The spread of a splat over the builtin's counts takes a call without a block. */
+static int cvb_block_unused(Compiler *c, int id, const char *bn, const char *m) {
+  const NodeTable *nt = c->nt;
+  int blk = nt_ref(nt, id, "block");
+  if (blk < 0 || nt_kind(nt, blk) != NK_BlockArgumentNode) return 0;
+  int use = builtin_cmethod_block_use(bn, m, NULL, NULL);
+  if (use != BU_IGNORES && use != BU_IGNORES_WARNS) return 0;
+  int ex = nt_ref(nt, blk, "expression");
+  if (ex < 0 || nt_kind(nt, ex) != NK_LocalVariableReadNode) return 0;
+  const Scope *s = comp_scope_of(c, ex);
+  const char *n = nt_str(nt, ex, "name");
+  return s && s->blk_param && n && sp_streq(s->blk_param, n) && !an_block_param_written(c, s, n);
+}
 static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int nb) {
   NodeTable *nt = (NodeTable *)c->nt;
   int recv = nt_ref(nt, id, "receiver");
@@ -11771,6 +11785,7 @@ static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int n
       arm = nt_clone_subtree(nt, id);
       nt_node_set_ref(nt, arm, "receiver", kc2);
       nt_node_set_int(nt, arm, "cvb_split", 1);
+      if (splat && armk[i] == -1 && cvb_block_unused(c, id, arms[i], nm)) nt_node_set_ref(nt, arm, "block", -1);
       if (spl_arms) spl_arms[nspl++] = arm;
     }
     /* the pass that makes `K.now` a K ran before this arm existed */

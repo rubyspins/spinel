@@ -30,3 +30,17 @@ try { make(makers[ARGV.size + 1]) { |x| p x }.class }
 
 blk = proc { |x| x }
 try { File.new(&blk) }
+
+# ...and a splat with the method's own block, which File.new leaves unused
+def spread(k, args, &blk)
+  k.new(*args, &blk).class
+end
+class Any
+  def initialize(*args)
+    p args
+  end
+end
+kinds = [Any, File]
+try { spread(kinds[ARGV.size], [1, 2]) }
+try { spread(kinds[ARGV.size + 1], ["/dev/null", "r"]) }
+try { spread(kinds[ARGV.size + 1], []) }
