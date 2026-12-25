@@ -1,0 +1,24 @@
+5.0
+5.0
+TypeError: can't convert Time into an exact number
+TypeError: can't convert Time into an exact number
+TypeError: can't convert Time into an exact number
+TypeError: can't convert Time into an exact number
+ArgumentError: unexpected unit: fortnight
+TypeError: can't convert Time into an exact number
+5.5
+5.5
+5.5
+TypeError: can't convert Time into an exact number
+5.5
+TypeError: can't convert NilClass into an exact number
+TypeError: can't convert String into an exact number
+2.0
+5.0
+5.0
+TypeError: can't convert NilClass into an exact number
+TypeError: can't convert String into an exact number
+1.5
+a
+b
+TypeError: can't convert Time into an exact number

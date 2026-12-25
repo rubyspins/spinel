@@ -300,9 +300,28 @@ void emit_time_num_boxed(Compiler *c, int node, Buf *b) {
   emit_boxed(c, node, b);
   if (c->uses_time_conv) buf_puts(b, ")");
 }
-/* Time.at's seconds beside another argument, as a Time */
-void emit_time_at_sec(Compiler *c, int node, Buf *b) {
+/* Time.at(t, sub), t a Time: CRuby adds the part of a second to a number, and
+   a Time is its TypeError there, once the arguments ran (`unit` and `in`: the
+   third one's node and the in: value's, or -1; a unit no name of CRuby's is
+   the ArgumentError first). 0: the seconds are no Time. */
+int emit_time_at_time_sub(Compiler *c, const int *argv, int unit, int in, Buf *b) {
+  if (repr_as_ty(c, argv[0]) != TY_TIME) return 0;
+  buf_puts(b, "({ (void)("); emit_expr_for_effect(c, argv[0], b);
+  buf_puts(b, "); (void)("); emit_expr_for_effect(c, argv[1], b);
+  buf_puts(b, "); ");
+  if (unit >= 0) { buf_puts(b, "(void)sp_time_unit_nsec("); emit_boxed(c, unit, b); buf_puts(b, "); "); }
+  if (in >= 0) { buf_puts(b, "(void)("); emit_expr_for_effect(c, in, b); buf_puts(b, "); "); }
+  buf_puts(b, "sp_raise_cls(\"TypeError\", \"can't convert Time into an exact number\"); (sp_Time *)NULL; })");
+  return 1;
+}
+/* Time.at's seconds beside another argument, as a Time; `sub`: a part of a
+   second is given with them, and a boxed Time is no number then either */
+void emit_time_at_sec(Compiler *c, int node, int sub, Buf *b) {
   TyKind st = repr_as_ty(c, node);
+  if (sub && time_num_boxed(c, node)) {
+    buf_puts(b, "sp_time_at_num("); emit_time_num_boxed(c, node, b); buf_puts(b, ")");
+    return;
+  }
   if (st == TY_TIME) { emit_expr(c, node, b); return; }
   if (st == TY_FLOAT) { buf_puts(b, "sp_time_at_float("); emit_expr(c, node, b); }
   else if (time_num_boxed(c, node) || st == TY_RATIONAL || st == TY_UNKNOWN) { buf_puts(b, "sp_time_at_poly("); emit_time_num_boxed(c, node, b); }

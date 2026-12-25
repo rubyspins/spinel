@@ -11330,6 +11330,9 @@ sp_Time sp_timev_at_sec(sp_RbVal sec);
 sp_RbVal sp_time_num_v(sp_RbVal v);   /* sp_poly_cold.c: an object as the number of seconds a Time takes */
 sp_Time sp_timev_shift_obj(sp_Time t, sp_RbVal offset, int neg);
 static SP_O0_INLINE SP_UNUSED sp_Time *sp_time_at_poly(sp_RbVal sec) { return sp_time_ref(sp_timev_at_sec(sec)); }
+/* ...beside a part of a second, where a Time is no number of seconds */
+sp_Time sp_timev_at_num(sp_RbVal sec);
+static SP_O0_INLINE SP_UNUSED sp_Time *sp_time_at_num(sp_RbVal sec) { return sp_time_ref(sp_timev_at_num(sec)); }
 static sp_Time *sp_time_at_args(sp_RbVal args) SP_UNUSED;
 static SP_O0_INLINE sp_Time *sp_time_at_args(sp_RbVal args) { return sp_time_ref(sp_timev_at_args(args)); }
 /* Time.at(*args, **kw) with its keywords boxed (sp_poly_cold.c) */
