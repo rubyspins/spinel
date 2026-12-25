@@ -1,13 +1,14 @@
 true
 true
+["constant", "constant", nil]
 true
 true
-"constant"
-Float
 true
-"yes"
-"no"
-7
-3000
-"mine"
-8
+true
+:lock
+:other
+true
+Errno::ENOENT
+71
+[71, 75, 78]
+:inner
