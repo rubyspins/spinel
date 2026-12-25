@@ -3698,6 +3698,13 @@ static const LowerRow lower_rows[] = {
     "__enumw_sort_by", "builtins/enumerator" },
   { LR_ENUM_WALK, "zip", LR_RECV_SOME, NULL, NULL, NULL, 1, 1, LR_BLOCK_LITERAL | LR_BREAKS, 0, 0, 0,
     "__enumw_zip1", "builtins/enumerator" },
+  /* sample(random: g), shuffle(random: g): the draws of a generator that is no Random */
+  { LR_RANDOM_DRAWS, "sample", LR_RECV_ANY, NULL, NULL, NULL, 1, 2, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
+  { LR_RANDOM_DRAWS, "shuffle", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
+  { LR_RANDOM_DRAWS, "shuffle!", LR_RECV_ANY, NULL, NULL, NULL, 1, 1, LR_NO_BLOCK | LR_KWHASH, 0, 0, 0,
+    "__sp_random_draws", "builtins/random_draws" },
 };
 #define LOWER_ROW_N ((int)(sizeof lower_rows / sizeof lower_rows[0]))
 
