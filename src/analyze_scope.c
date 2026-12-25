@@ -1824,6 +1824,12 @@ int module_reopen_class(Compiler *c) {
   int k = comp_core_class(c, CORE_MODULE);
   return k >= 0 && sp_streq(c->classes[k].name, "Module") && c->classes[k].enclosing_class < 0 ? k : -1;
 }
+/* Does the program's reopening of Class or of Module define instance method name, which every class value answers by? */
+int class_value_reopened(Compiler *c, const char *name) {
+  int r[2] = { comp_core_class(c, CORE_CLASS_REOPEN), module_reopen_class(c) };
+  for (int i = 0; i < 2; i++) if (r[i] >= 0 && call_target(c, -1, r[i], name, 0, NULL) >= 0) return 1;
+  return 0;
+}
 /* ...the class-side copy reopening k (the Class one or the Module one) holds of
    an instance method of Class, or of Module, which register_extends makes on it
    as on every class and module: name's, or -1. Not a `def self.x` of the
@@ -2516,11 +2522,8 @@ int an_user_method_reaches(Compiler *c, const char *name, int class_self) {
   int kinds = an_user_method_kinds(c, name);
   return (kinds & UDM_ANY_SELF) || (kinds & (class_self ? UDM_CLASS_SELF : UDM_INSTANCE_SELF));
 }
-/* Can an instance of program class cid be no module or class: cid is no
-   module, no reopened Object or BasicObject (whose methods every object,
-   a class too, has), and neither Module nor Class is on its chain, as a
-   class of it or as the superclass its root names? */
-static int an_instances_plain(Compiler *c, int cid) {
+/* See compiler.h. */
+int an_instances_plain(Compiler *c, int cid) {
   if (cid < 0 || cid >= c->nclasses || comp_class_is_module(c, &c->classes[cid]) ||
       (c->classes[cid].name && is_object_base_name(c->classes[cid].name)))
     return 0;
@@ -3471,6 +3474,80 @@ static void dm_keywords_to_def(Compiler *c, int id, const WalkCtx *w) {
   free(mname);
 }
 
+static int is_method_hook_name(const char *n) {
+  return n && (sp_streq(n, "method_added") || sp_streq(n, "singleton_method_added"));
+}
+/* "<class> <name>" where node n, a def or an alias, gives the class's singleton method `name`, from the class and
+   module headers around it; 0 where it gives none, or one of an object no header names */
+static int singleton_method_key(Compiler *c, const NodeTable *nt, const int *par, int n, const char *name, char *out, size_t cap) {
+  int on = nt_kind(nt, n) == NK_DefNode ? nt_ref(nt, n, "receiver") : -1, h = par[n], parts = 0;
+  const char *part[32];
+  while (h >= 0 && !nt_is_module_body_kind(nt_kind(nt, h))) {
+    if (nt_kind(nt, h) == NK_DefNode || nt_is_block_kind(nt_kind(nt, h))) return 0;
+    h = par[h];
+  }
+  if (h >= 0 && nt_kind(nt, h) == NK_SingletonClassNode) {
+    if (on >= 0) return 0;
+    on = nt_ref(nt, h, "expression");
+    h = par[h];
+  }
+  if (on < 0) return 0;
+  const char *k = nt_is_const_ref_kind(nt_kind(nt, on)) ? const_key_at(c, on) : NULL;
+  if (!k && nt_kind(nt, on) != NK_SelfNode) return 0;
+  for (; h >= 0; h = par[h]) {
+    NodeKind hk = nt_kind(nt, h);
+    if (hk == NK_DefNode || hk == NK_SingletonClassNode || nt_is_block_kind(hk)) return 0;
+    if (hk != NK_ClassNode && hk != NK_ModuleNode) continue;
+    const char *hn = const_key_at(c, nt_ref(nt, h, "constant_path"));
+    if (!hn || parts >= 31) return 0;
+    if (!parts && k && !sp_streq(k, hn)) part[parts++] = k;
+    part[parts++] = hn;
+  }
+  if (!parts && k) part[parts++] = k;
+  size_t at = 0;
+  for (int i = parts - 1; i >= 0; i--) {
+    int w = snprintf(out + at, cap - at, "%s%s", part[i], i ? "::" : " ");
+    if (w < 0 || (size_t)w >= cap - at) return 0;
+    at += (size_t)w;
+  }
+  return parts && (size_t)snprintf(out + at, cap - at, "%s", name) < cap - at;
+}
+/* The defs a class aliases as its method_added or singleton_method_added hook, by node (Compiler.hook_defs), filed
+   once, ahead of the clones the walk makes: a clone's calls were read in its original */
+static void hook_defs_build(Compiler *c) {
+  const NodeTable *nt = c->nt;
+  c->hook_ndefs = nt->count;
+  SpStrIntMap hooks = { 0 };
+  const int *par = NULL;
+  char key[512];
+  NT_FOREACH_KIND(nt, NK_AliasMethodNode, a) {
+    int to = nt_ref(nt, a, "new_name"), from = nt_ref(nt, a, "old_name");
+    const char *o = to >= 0 && from >= 0 && is_method_hook_name(nt_str(nt, to, "value")) ? nt_str(nt, from, "value") : NULL;
+    if (!o) continue;
+    if (!par) par = comp_parent_map(c);
+    if (singleton_method_key(c, nt, par, a, o, key, sizeof key)) sp_strint_put_copy(&hooks, key, 1, 64);
+  }
+  if (par) {
+    c->hook_defs = sp_xcalloc((size_t)nt->count + 1, 1);
+    NT_FOREACH_KIND(nt, NK_DefNode, d) {
+      const char *dn = nt_str(nt, d, "name");
+      if (dn && singleton_method_key(c, nt, par, d, dn, key, sizeof key) && sp_strint_get(&hooks, key, 0)) c->hook_defs[d] = 1;
+    }
+  }
+  sp_strint_free_owned(&hooks);
+}
+
+/* Is scope sc a method_added or singleton_method_added hook, by its name or by an alias in its class? The hook runs
+   on each def, and one that returns ahead of a define_method it cannot lower defines nothing */
+static int in_method_hook(Compiler *c, int sc) {
+  if (sc <= 0) return 0;
+  int d = c->scopes[sc].def_node, def = d >= 0 && nt_kind(c->nt, d) == NK_DefNode;
+  if ((c->scopes[sc].is_cmethod || (def && nt_ref(c->nt, d, "receiver") >= 0)) &&
+      is_method_hook_name(def ? nt_str(c->nt, d, "name") : c->scopes[sc].name)) return 1;
+  if (!def) return 0;
+  if (!c->hook_ndefs) hook_defs_build(c);
+  return c->hook_defs && d < c->hook_ndefs && c->hook_defs[d];
+}
 /* A define_method block that takes keywords and stays a block (one that reads a local of the code around it,
    which a def would not see, dm_keywords_to_def): its method scope takes positional parameters only, and the call
    sites bind keywords from a def's parameters, which it has not. Its keywords become a **rest of its own, and the
@@ -3890,10 +3967,15 @@ __attribute__((noinline)) static int walk_scope_enter(Compiler *c, int id, WalkC
       if (ac > 0 && (proc_ref || (nt_kind(c->nt, av[0]) != NK_SymbolNode && nt_kind(c->nt, av[0]) != NK_StringNode)) &&
           !an_user_method_reaches(c, dm_cn, scope_idx == 0 || c->scopes[scope_idx].is_cmethod)) {
         NodeTable *nt = (NodeTable *)c->nt;
-        int umk_kept = umk_edit_begin(c, id);
+        int hook = !proc_ref && in_method_hook(c, scope_idx), umk_kept = umk_edit_begin(c, id);
         int ds = detached_scope(c);
         file_detached(c, nt_ref(nt, id, "block"), ds, 0);
-        file_detached(c, an, ds, 0);
+        /* (in a method hook the call raises where it runs, after its arguments: they stay the method's) */
+        if (hook) {
+          nt_node_set_int(nt, id, "dm_hook", 1);
+          nt_node_set_ref(nt, id, "dm_held", an);
+        }
+        else file_detached(c, an, ds, 0);
         nt_node_set_int(nt, id, "define_method_name", proc_ref ? 2 : 1);
         /* what the call was, for a class-body macro whose body it is
            (ct_macro_form): its name, arguments and block */
