@@ -1537,6 +1537,15 @@ int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *n
     free(pb.p); free(ab.p);
     if (r || ign) return r;
   }
+  /* (a `&` argument leaves the count to the callee, emit_builtin_arity_guard: File.new takes no block, so with no
+     path it is the plain call's ArgumentError) */
+  if (rcore == CORE_FILE && argc == 0 && is_new_name(name) && blk >= 0) {
+    Buf pb = {0};
+    emit_ignored_block_arg(c, id, &pb);
+    emit_wrong_count(c, id, "1..3", 0, 0, pb.p, b);
+    free(pb.p);
+    return 1;
+  }
   if (rcore == CORE_FILE || rcore == CORE_FILETEST)
     return emit_file_class_arms(c, id, b, nt, name, rcore, argc, argv);
   if (rcore == CORE_DIR)

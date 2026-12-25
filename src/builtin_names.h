@@ -840,6 +840,7 @@ int builtin_every_object_answers(const char *m, int cmeth); /* Object's own, Ker
 const char *builtin_class_name_of_id(int id);   /* the builtin class of cls_id id, NULL for none */
 int builtin_class_id_answers(int id, const char *m, int cmeth); /* the builtin class of cls_id id, or one above it, has m (cmeth: a class method) */
 int core_class_value_answers(const char *cls, const char *m); /* CRuby's core class or module cls (or "Class#"/"Module#": every one) answers m as a value */
+int core_class_value_miscounted(const char *cls, const char *m, int argc, char *exp, size_t n); /* cls.m, which the arity rows lack, given a count CRuby refuses: exp gets its wording of the range */
 const char *core_class_value_name_next(const char *cls, int *it); /* those names of cls, one at each ask, from *it = 0; NULL after the last */
 int core_class_value_name_any(const char *m); /* some core class or module answers m as a value */
 /* One builtin class or module's row of CRuby's own method tables

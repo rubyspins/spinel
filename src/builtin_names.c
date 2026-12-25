@@ -1597,6 +1597,23 @@ int core_class_value_answers(const char *cls, const char *m) {
   CoreSingletonRow key = { cls, m };
   return bsearch(&key, rows, N, sizeof rows[0], csm_cmp) != NULL;
 }
+/* See builtin_names.h. The counts CRuby's Method#arity gives (core_singleton_counts.inc, written by
+   tools/gen_method_names.rb): a method with a row of builtin_arity.inc keeps that one, which was probed. */
+int core_class_value_miscounted(const char *cls, const char *m, int argc, char *exp, size_t n) {
+#define CSC(k, m, min, max) { k, m, min, max },
+  static const struct { const char *cls, *m; int min, max; } rows[] = {
+#include "core_singleton_counts.inc"
+  };
+#undef CSC
+  if (!cls || !m || builtin_cmethod_known(cls, m)) return 0;
+  for (size_t i = 0; i < sizeof rows / sizeof rows[0]; i++) {
+    if (!sp_streq(rows[i].m, m) || !sp_streq(rows[i].cls, cls)) continue;
+    if (argc >= rows[i].min && (rows[i].max < 0 || argc <= rows[i].max)) return 0;
+    snprintf(exp, n, rows[i].max < 0 ? "%d+" : "%d", rows[i].min);
+    return 1;
+  }
+  return 0;
+}
 /* See builtin_names.h. */
 const char *core_class_value_name_next(const char *cls, int *it) {
   while (cls && core_singleton_methods[*it].cls) {

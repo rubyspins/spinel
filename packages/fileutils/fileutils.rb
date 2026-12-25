@@ -20,9 +20,9 @@
 module FileUtils
   # The user and group databases, for a name given to chown. Bound here from
   # etc's C, since requiring etc itself would drag all of Etc into every
-  # program that requires this package.
+  # program that requires this package. No native_lib: --strict-require would
+  # hold the calls back until the program requires etc.
   module Names
-    native_lib "etc"
     native_obj "packages/etc/sp_etc.o"
     native_func :getpwnam, [:string], :nstring, "sp_etc_getpwnam"
     native_func :getgrnam, [:string], :nstring, "sp_etc_getgrnam"

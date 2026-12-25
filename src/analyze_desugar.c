@@ -11737,8 +11737,13 @@ static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int n
     int kc2 = nt_clone_subtree(nt, kc);
     if (kref != CLASS_REF_NONE) comp_node_set_class(c, kc2, kref);
     int arm;
+    char expect[32];
     if (kernel_count && armk[i] < 0 && sp_streq(arms[i], "Kernel"))
       arm = arm_after_args(c, nt_ref(nt, id, "arguments"), cvb_argument_error(c, argc, kernel_count));
+    /* (nor one of another builtin's the arity rows lack, whose call no lowering takes: `list.find { }` on a boxed
+       value, beside Encoding.find) */
+    else if (!splat && kwh < 0 && armk[i] == -1 && core_class_value_miscounted(arms[i], nm, argc, expect, sizeof expect))
+      arm = arm_after_args(c, nt_ref(nt, id, "arguments"), cvb_argument_error(c, argc, expect));
     else if (kwh >= 0 && armk[i] < 0 && cvb_keywords_unsupported(nt, arms[i], nm, kwh, cls_typed)) {
       char msg[160];
       snprintf(msg, sizeof msg, "spinel: %s.%s with these keywords is not supported", arms[i], nm);
