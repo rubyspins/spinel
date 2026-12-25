@@ -61416,6 +61416,7 @@ static int an_phase_enum_late(Compiler *c, int first) {
   if (first) refuse_deferred_splat_forwards(c);
   int any = AN_PASS("desugar_poly_to_h_block_late", desugar_poly_to_h_block_late(c));
   any |= AN_PASS("desugar_builtin_enum_calls_late", desugar_builtin_enum_calls(c));
+  any |= AN_PASS("undo_env_enum", undo_env_enum(c));   /* (on a variable the backstops widened since the first run) */
   any |= AN_PASS("desugar_env_call_recv_hold", desugar_env_call_recv_hold(c));   /* (ahead of the enumeration: the call it holds is then one on a variable) */
   any |= AN_PASS("desugar_env_enum_late", desugar_env_enum(c));   /* a variable holding ENV, its type settled */
   if (!any) { g_enum_late = 0; return 0; }
@@ -61444,6 +61445,7 @@ static int an_phase_enum_late(Compiler *c, int first) {
       break;
     }
     int more = AN_STEP("desugar_builtin_enum_calls", desugar_builtin_enum_calls(c));
+    more |= AN_STEP("undo_env_enum", undo_env_enum(c));
     /* (and ENV's, on a local a held receiver made, typed now: desugar_env_call_recv_hold) */
     more |= AN_STEP("desugar_env_enum", desugar_env_enum(c));
     if (!more) break;
