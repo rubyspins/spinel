@@ -1,0 +1,12 @@
+[]
+["a", "b"]
+["1", "2", "", "3"]
+["1", "2", "", "3"]
+["a", "b"]
+["a", "x", "b"]
+["x"]
+"a-b"
+"a-b-"
+true
+"x"
+wrong argument type Plain (expected Regexp)
