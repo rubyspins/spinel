@@ -12450,6 +12450,13 @@ sp_Time sp_timev_at_sec(sp_RbVal sec) {
   return t;
 }
 
+/* ...beside a count of a smaller unit: a Time is taken alone only */
+sp_Time sp_timev_at_sec_sub(sp_RbVal sec) {
+  if (sec.tag == SP_TAG_OBJ && sec.cls_id == SP_BUILTIN_TIME)
+    sp_raise_cls("TypeError", "can't convert Time into an exact number");
+  return sp_timev_at_sec(sec);
+}
+
 /* t + sub / per seconds (per: the units in a second), sub a Rational or a
    Float: exact for a Rational whose terms fit, and for a Float through the
    Rational it is exactly where that fits; else by the Float */
@@ -12514,8 +12521,8 @@ sp_Time sp_timev_at_args(sp_RbVal args) { args = sp_arr_res(args);
   if (n < 1 || n > 3)
     sp_raise_cls("ArgumentError", sp_sprintf("wrong number of arguments (given %lld, expected 1..3)", (long long)n));
   sp_RbVal sec = args.tag == SP_TAG_OBJ && sp_poly_is_array_kind(args.cls_id) ? sp_poly_arr_get(args, 0) : args;
-  sp_Time t = sp_timev_at_sec(sec);
-  if (n == 1) return t;
+  if (n == 1) return sp_timev_at_sec(sec);
+  sp_Time t = sp_timev_at_sec_sub(sec);
   long mult = 1000;
   if (n == 3) {
     sp_RbVal u = sp_poly_arr_get(args, 2);
