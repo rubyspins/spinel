@@ -556,6 +556,7 @@ void emit_wrong_count_value(Compiler *c, int id, const char *exp, int given, con
 const char *forwarded_real_proc(int blk0, int blk);
 int is_proc_create(Compiler *c, int id);
 void abi_sig_token(TyKind t, char *out);
+TyKind bm_arg_ty(Compiler *c, int arg);
 const char *bam_builtin_sym(Compiler *c, int mi, const char *dflt);
 const char *bind_owner_name(Compiler *c, int target);
 int bind_owner_mismatch(Compiler *c, int target, int arg, TyKind ot);

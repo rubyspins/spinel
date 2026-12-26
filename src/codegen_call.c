@@ -10058,12 +10058,32 @@ void emit_bm_legacy_ok(Buf *b, int tmp, int argc, const char *arg_sig) {
    Returns 0 when an argument cannot ride the legacy slot at all (poly /
    float / by-value struct), so the caller knows the Method arm cannot be
    claimed. */
+/* Resolve the concrete C type emit_expr produces for a BoundMethod call
+   argument. Empty `[]` and `{}` literals leave repr_as_ty at TY_UNKNOWN while
+   emit_array_hash_literal_expr emits a heap pointer (sp_IntArray * / the
+   enclosing array return type, or sp_StrPolyHash *), so the call site must
+   treat them as pointers rather than plain sp_int scalars. */
+TyKind bm_arg_ty(Compiler *c, int arg) {
+  TyKind pk = repr_as_ty(c, arg);
+  if (pk == TY_UNKNOWN) {
+    if (is_empty_array_lit(c->nt, arg)) {
+      return ty_is_array(g_cg.fn.ret_type) ? g_cg.fn.ret_type : TY_INT_ARRAY;
+    }
+    if (nt_is_hash_kind(nt_kind(c->nt, arg))) {
+      int n = 0;
+      nt_arr(c->nt, arg, "elements", &n);
+      if (n == 0) return TY_STR_POLY_HASH;
+    }
+  }
+  return pk;
+}
+
 int call_arg_sig(Compiler *c, const int *argv, int argc, char *out, size_t cap) {
   if (argc > 62) return 0;   /* no room in the signature */
   if ((size_t)(argc * 8 + 1) > cap) return 0;
   for (int k = 0; k < argc; k++) {
     Repr ar = repr_of(c, argv[k]);
-    TyKind at = ar.as_ty;
+    TyKind at = bm_arg_ty(c, argv[k]);
     if (ar.kind == RK_BOXED || at == TY_FLOAT || proc_slot_via_poly(c, at)) return 0;
     abi_sig_token(at, out + 8 * k);
   }
