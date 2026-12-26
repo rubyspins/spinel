@@ -29,6 +29,7 @@ module URI
 
   class Generic
     include URI
+
     # What URI.for calls on a scheme's class. `klass.new` there could be any class's, and
     # every initialize in the program would take these arguments' types.
     def self.__build(scheme, userinfo, host, port, registry, path, opaque, query, fragment, parser)

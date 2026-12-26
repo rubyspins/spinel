@@ -416,6 +416,7 @@ static int cw_header_adds_names(const NodeTable *nt, int id) {
   for (int i = 0; i < n; i++) {
     const char *nm = nt_str(nt, ids[i], "name");
     NodeKind sk = nt_kind(nt, ids[i]);
+    if (sk == NK_NilNode) continue;   /* (what a reopening's bare word leaves: kernel_reopen_top) */
     if (!nm) return 0;
     /* a bare `private` */
     if (sk == NK_CallNode && visibility_of_name(nm) && nt_ref(nt, ids[i], "receiver") < 0 &&
@@ -1184,6 +1185,8 @@ int an_const_path_keys(Compiler *c, int v, const char **early, int cap, int *rea
     /* (a registered segment may name a constant though no write defines it) */
     if (!const_seg_resolves(c, seg)) return -1;
     LocalVar *lv = comp_const(c, nm);
+    /* (File::LOCK_EX is not the program's LOCK_EX, whenever that is written) */
+    if (lv && lv->const_early && !const_path_reaches_leaf_const(c, seg)) lv = NULL;
     int check = (lv && lv->const_early) || ce.class_presence;
     if (check && ne < cap) {
       if (early) early[ne] = lv ? lv->name : nm;

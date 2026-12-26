@@ -289,6 +289,7 @@ typedef struct {
   unsigned *kind_gen;
   int kind_count;
   int *kind_moved, nkind_moved, ckind_moved;
+  unsigned char *kind_dirty;   /* a noted node leaves or joins the kind: an ask of another kind leaves the notes */
   int kind_live;
   int **kind_retired, nkind_retired, ckind_retired;
   /* the strings an edit replaced (a string field's value or key, a type, a
@@ -915,6 +916,8 @@ void nt_elab_ext_watch(NodeTable *nt);
    BasicObject) names the node by nt_node_set_str instead, which bumps it.
    -1 on OOM. */
 int  nt_new_const_path(NodeTable *nt, int like, const char *name, int parent);
+/* ...and a new ConstantReadNode `name`, on the same terms. */
+int  nt_new_const_read(NodeTable *nt, const char *name);
 /* The table's version when an index was built, with its rename count.
    nt_stamp_holds answers whether every version bump since was, with renames,
    a call's name swapped or restored: an index that reads no call's name (or

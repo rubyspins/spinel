@@ -25,7 +25,7 @@ int emit_call_instance_eval_arms(Compiler *c, int id, Buf *b, const NodeTable *n
 int emit_call_freeze_dup_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc);
 int emit_call_safe_nav_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv);
 int emit_call_object_override_arms(Compiler *c, int id, Buf *b, const NodeTable *nt);
-int emit_call_print_arms(Compiler *c, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt);
+int emit_call_print_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt);
 int emit_call_compare_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt);
 int emit_call_operator_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt, TyKind a0);
 int emit_call_reflection_arms(Compiler *c, int id, Buf *b, const char *name, int recv, int argc, const int *argv, TyKind rt);
@@ -60,6 +60,7 @@ int emit_call_regexp_class_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
 int emit_call_symbol_bool_string_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv, TyKind rt);
 int emit_call_file_dir_time_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int emit_marshal_value_call(Compiler *c, int id, Buf *b);   /* codegen_call_module.c */
+int emit_num_step_bad_step(Compiler *c, int id, Buf *b);
 int emit_call_module_fn_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int emit_call_builtin_cmethod_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv);
 int emit_socket_option_cmethod(Compiler *c, Buf *b, const char *name, int recv, int argc, const int *argv);
@@ -104,11 +105,13 @@ int emit_call_proc_literal_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
    for a visible sighting, REFL_ROW where a builtin row made it (a
    method present from the start, version 0, which the row answers) and
    REFL_OWN where the object's own singleton class made it (a method it has
-   from its own def, which no cell of the class at `at_cls` tells). at:
+   from its own def, which no cell of the class at `at_cls` tells), REFL_OBJ
+   where a reopened Object's own method made it on a chain that does not reach
+   Object's table (the plan asks Object, not `at_cls`, of it). at:
    the list call the names answer (its node + 1, 0 for a list no one site
    has), at_cls and at_side the receiver class and side it asks there
    (refl_at, cplan_list_omits). */
-enum { REFL_SHOWN = 1, REFL_ROW = 2, REFL_OWN = 4 };
+enum { REFL_SHOWN = 1, REFL_ROW = 2, REFL_OWN = 4, REFL_OBJ = 8 };
 typedef struct { char **v; unsigned char *show; int n, cap, at, at_cls, vis_mask; unsigned at_side; } ReflNames;
 /* The classes a `k.new(...)` switch gives an ArgumentError arm, grouped by
    message so each message is emitted once. */
@@ -495,7 +498,7 @@ void emit_time_in_zone(Compiler *c, int ts, int zone, Buf *b);
 int time_num_object(Compiler *c, int node);
 int time_num_boxed(Compiler *c, int node);
 void emit_time_num_boxed(Compiler *c, int node, Buf *b);
-void emit_time_at_sec(Compiler *c, int node, int sub, Buf *b);
+void emit_time_at_sec(Compiler *c, int node, int subsec, Buf *b);
 void emit_utime_arg_ns(Compiler *c, int node, const char *sv, const char *nv, Buf *b);
 int emit_clock_id(Compiler *c, int node, int res, Buf *b);
 void emit_math_arg(Compiler *c, int node, Buf *out);
@@ -591,6 +594,8 @@ int method_node_recv_class(Compiler *c, int recv, int dflt);
 int method_poly_abi(Compiler *c, int mi, int recv_bound, int *out_fixed, int *out_ret);
 int method_scope_arity(Compiler *c, int target, int *out);
 int scope_params_node(Compiler *c, int mi);
+/* Is m's parameter i, which has a name, the compiler's own: `__...`, and not one the program's def or define_method wrote? */
+int scope_param_synthesized(Compiler *c, const Scope *m, int i);
 void emit_bm_legacy_ok(Buf *b, int tmp, int argc, const char *arg_sig);
 void emit_int_recv_named(Compiler *c, int recv, const char *name, Buf *b);
 void emit_upto_recv(Compiler *c, int recv, int lim, Buf *b);

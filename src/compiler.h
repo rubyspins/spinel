@@ -1126,6 +1126,7 @@ typedef struct {
                           past the class for them */
   int nremoves, cremoves;
   unsigned char has_cm_undef_remove; /* class side has any `undef_method` / `undef` / `remove_method` */
+  unsigned char has_im_undef_remove; /* instance side has any, which a class extending the module meets on its class side */
   /* Method visibility: parallel name/kind arrays (SP_VIS_*). Covers both
      def-defined methods and attr readers/writers (writers stored as "x=").
      A name absent here is public; an explicit entry records private/protected
@@ -1144,6 +1145,7 @@ typedef struct {
   char **xcm_vis_names;
   int  *xcm_vis_kinds;
   int nxcm_vis, cxcm_vis;
+  int *xcm_vis_ix, xcm_vis_ix_cap;   /* as vis_ix */
   /* class << self attr_accessor/reader/writer: singleton-level accessors
      stored in static globals (cst_<Class>_<field>), not in per-instance ivars */
   char **sg_readers;   /* singleton reader names */
@@ -1359,6 +1361,9 @@ typedef struct {
                           1 also marks a builtin Comparable superclass. */
   int cmp_prepended;    /* 1: direct prepend Comparable; 2: a prepended module
                           reaches it, behind that module's own methods. */
+  int cmp_unplaced;     /* the includes do not tell where Comparable stands for a call: it came by an include or
+                          prepend a call may run ahead of (a reopening's, or a module's that has it so), or from a
+                          builtin superclass, whose reopening's methods come first */
   int cmp_extended;     /* Comparable is on its singleton chain: `extend
                           Comparable` in a body, `include Comparable` in its
                           `class << self`, `K.extend(Comparable)` */
@@ -1448,7 +1453,10 @@ typedef struct { char *mod; char *names; } FfiLib;   /* names: ;-separated lib n
 typedef struct { char *mod; char *val; } FfiCflag;   /* val: ;-separated cflags, or "" */
 typedef struct { char *mod; char *val; } FfiSource;  /* ffi_source inline C translation-unit fragment */
 
-typedef struct { char *name, *init; int slots, constants; } CextExtension;
+/* host_*: what the C may hand back, as the recorder found it (cext-record.rb host_facts); host_known 0 for a
+   declaration that does not say */
+typedef struct { char *name, *init; int slots, constants; int host_closed, host_errinfo; char **host_paths; int nhost_paths;
+                 int host_known; } CextExtension;
 typedef struct { char *key; int kind, argc, node; } CextStub;
 typedef struct { char *path; int module, extension, allocator, site; char *alias; } CextClass;   /* site: the declaring call; alias: the name the bridge asks for a Struct by */
 
@@ -1469,6 +1477,9 @@ typedef struct {
   /* ret was `:runtime`: what the runtime may hand back, an object of the
      program's among it (Fluxpinel.eval_with, .call); ret reads "any" */
   int runtime_ret;
+  /* codegen emitted a call into csym: a package's further object, which only
+     these functions reach, is linked then (native_obj_on_call) */
+  int called;
 } NativeFunc;
 
 /* One `native_obj` declaration: a carried C object the package links on demand
@@ -1707,6 +1718,9 @@ typedef struct {
   SP_TY_FIELD TyKind *poly_builtin_ty; /* [node_cap] for a container read on a poly receiver a
                               user class also owns: the type the builtin surface
                               alone would give, so codegen can shape its arm (#3459) */
+  SP_TY_FIELD TyKind *nonnil_str_ty; /* [node_cap] for a call on a String typed boxed because it
+                              may reach a method of the program's NilClass: the String
+                              method's own answer, for a receiver found never nil */
   const struct BuiltinOp **bop_inf; /* [node_cap] the builtin-op row inference
                                        answered the call with (--plan-check only) */
   UCallInf *ucall_inf; /* [node_cap] the user method inference bound the call
@@ -1792,6 +1806,8 @@ typedef struct {
   int writes_hook_name;
   char *hook_defs;         /* by node: the def is aliased as its class's method_added hook (in_method_hook) */
   int hook_ndefs;          /* the nodes it was filed over, 0 before */
+  /* the program's text names default_proc: it may read a Hash's default Proc back */
+  int reads_default_proc;
   /* an alias in a rescued begin may make no method though its original is there: the program defines an alias_method,
      or freezes what may be a class (prog_alias_unsure) */
   int alias_unsure;
@@ -2036,6 +2052,7 @@ typedef struct {
   /* the program calls Kernel#Integer / Kernel#Float somewhere: codegen emits
      and installs the conversion bridge (sp_obj_conv_sw) only then, so a
      program that never converts an object carries no extra dispatch. */
+  int uses_exc_hooked;   /* a call asks EXC_HOOKED_CALL */
   int uses_kconv;
   int gen_comparable; /* program needs the boxed Comparable membership callback */
   /* the program has a `**` operand and defines #to_hash: the bridge carries
@@ -2046,6 +2063,7 @@ typedef struct {
   int uses_blk_conv;
   int chain_own_size;   /* a chain(*ops) in a program with a #size of its own */
   int md_array_own;
+  int io_array_own;      /* sp_io_array_own */
   /* the program calls try_convert and defines #to_regexp: the bridge carries the #to_regexp row (Regexp.try_convert). */
   int uses_re_conv;
   /* cplan_capture_never_made: the names the program gives, sorted; capt_state 0 unread, 1 closed, 2 open */
@@ -2058,6 +2076,8 @@ typedef struct {
   /* Kernel#Complex converts a lone program object through its #to_c (row 9
      of the bridge): the program calls Complex and defines a to_c */
   int uses_c_conv;
+  /* desugar_conv_method_missing made a method for a conversion: without one no class is asked for it */
+  int has_conv_mm;
   /* the methods CRuby calls that the program does not name, as the last
      reachability run found them (implicit_calls.h); freed with the Compiler */
   struct IcState *ic;
@@ -2200,6 +2220,9 @@ typedef struct {
      poly_ivar_set_reaches), built on first use and freed with the compiler */
   struct PivsFacts *pivs;
   unsigned mixin_gen;   /* bumped when a class records an include or a prepend */
+  signed char *cmp_reach;   /* by class, whether its own includes bring Comparable: -1 not asked (mixin_reaches) */
+  int cmp_reach_n;          /* its length, the classes there were */
+  unsigned cmp_reach_gen;   /* and the mixin_gen it was filled at */
   struct BuiltinGiven *builtin_given; /* the names the program gives to builtin scopes (analyze_util.c) */
   /* an ivar of a builtin value can be written (desugar_builtin_ivars): a
      reflective read, list or copy of an Array, a Hash or a Random asks the
@@ -2446,6 +2469,9 @@ typedef struct {
      `to` their count and then they are, 0 for a scope not asked yet;
      dropped with ver_memo */
   struct GuardMemo { int *at, nat, *to, nto, cto; } guard_memo, pos_memo, posv_memo, pnext_memo;   /* (call_plan.c: a late layer's runs, pos_runs_front; its versions, pos_versions; the position behind it, pos_next; each dropped when the scope index's generation, a scope's shape edit, a class's shape or mixin record, or the copies made, posv_ns, change (posv_key), and the first and last when the entries are made) */
+  /* the builtin's mixins a class reaches, by class and side (call_plan.c, other_builtin_mixins): at[2 * class + side] - 1
+     is where in `to` they are; of the record's histories, the constants and the classes it was made for */
+  struct OtherMixins { int *at, *to, n, cap, ncls; unsigned const_ver; unsigned long hgen; } other_mixins;
   /* a mixin pass's cell writes, recorded together at its end, and the 0
      seeds it puts ahead of a file's first statement, placed there together,
      one rebuild of each statement list (analyze_scope.c, cell_writes_flush) */
@@ -2562,6 +2588,7 @@ typedef struct {
     int pivs_hold;
     int ie_own_procs;   /* a split call's block is handed on as a Proc reading its self at run time (ie_own_split_blocks) */
     int pivs_hold_ready;
+    int io_consts_mixed;   /* bit k: the program writes IO_NEW_CONSTS[k] into the class or a module it mixes in (io_const_mixed) */
     int inc_did_clone;
     LocalVar *infer_self_write;
     int infer_getter_write_pending;
@@ -2966,8 +2993,13 @@ int comp_defined_reads(Compiler *c, int pred, int *reads, int cap);
    RLIM_SAVED_CUR) where the program defines no constant of that name in
    Process: defined? checks the platform's <time.h> or sys/resource.h at run
    time. Returns the kind, SP_PPATH_NONE for another path. */
-enum { SP_PPATH_NONE, SP_PPATH_CLOCK, SP_PPATH_RLIMIT, SP_PPATH_RLIM_SAVED_MAX, SP_PPATH_RLIM_SAVED_CUR };
+enum { SP_PPATH_NONE, SP_PPATH_CLOCK, SP_PPATH_RLIMIT, SP_PPATH_RLIM_SAVED_MAX, SP_PPATH_RLIM_SAVED_CUR, SP_PPATH_SEEK };
 int process_platform_path(Compiler *c, int v);
+/* Is NM one of the constants (SEEK_DATA, SEEK_HOLE, Separator) of OWN, IO or File, that the program writes into OWN, or
+   File's into IO, or a module it mixes in ahead of it writes too? A read of it by path is not the builtin's then. */
+int io_const_mixed(const Compiler *c, const char *own, const char *nm);
+int io_const_mixed_bit(const char *nm);
+enum { IO_MIXED_FILE = 3 };   /* File's bits of io_consts_mixed stand above IO's */
 /* Is constant path v `Socket::NAME` with socket required, NAME no constant
    the program defines there? Its constants are the system's: a read and
    defined? ask the run time's table (sp_sock_const). */
@@ -3139,6 +3171,9 @@ int        const_writes_may_hold_class(Compiler *c, int node); /* ...by its writ
 int        const_writes_hold_value(Compiler *c, const char *key);
 int        const_class_value_only(Compiler *c, int node); /* constant slot that may hold a class known only at run time */
 int        class_recv_user_cmethod(Compiler *c, int call, int node, const char *name); /* call's user class method of the name on it */
+/* May the class value `node` answer Class's superclass, ancestors, subclasses or included_modules by a class method of the
+   program's own: the class it names has one, or some class does and the run decides which class it is? */
+int        class_relatives_own(Compiler *c, int call, int node, const char *name);
 /* the builtin reader's arity raise applies */
 int        class_name_reader_argc_raises(Compiler *c, int id, const char *nm, int argc, const int *argv);
 /* a Module/Class reopen or an Object class method answers name/to_s/inspect */
@@ -3356,6 +3391,8 @@ int        comp_cmethod_in_chain(Compiler *c, int class_id, const char *name, in
 int        allocate_super_reaches_class(Compiler *c, int id);   /* a super in an own allocate that reaches Class#allocate */
 int        class_any_cmethod_eqq(Compiler *c, int host, int op, int ci);
 int        eqq_takes_one(Compiler *c, int mi);
+int        eqq_takes_one_packed(Compiler *c, int mi);
+LocalVar  *cmethod_eqq_value_local(Compiler *c, int mi);
 int        class_own_cmethod_eqq(Compiler *c, int host, int op, int ci);
 int        class_eqq_answers_value(Compiler *c);
 /* The IO family: File, IO and the socket classes share the IO handle type.
@@ -3710,13 +3747,32 @@ int        comp_is_own_reader(ClassInfo *ci, const char *name);
 /* id: the call whose name is asked of cid (-1: none) */
 int        comp_enum_answers_first(Compiler *c, int id, int cid, const char *name);
 int        comp_comparable_answers_first(Compiler *c, int id, int cid, const char *name);
+/* Is `name` one of Comparable's methods that class cid's lookup finds in Comparable ahead of the program's method
+   (`Kid < Base`, Kid includes Comparable, Base defines `<`)? By the include order alone, with no question of
+   call_target, which asks it. 0 where a method of the class or of a module it includes later comes first, where the
+   includes do not tell (cmp_unplaced), where every class has Comparable (Object includes it), where the class closes
+   the name itself (`private :clamp`), and for a receiverless call, whose Comparable method (`clamp(a, b)` in the
+   class's own method) no route of the compiler answers. */
+int        comp_comparable_precedes(Compiler *c, int id, int cid, const char *name);
+/* Does class cid, or one between it and the class that brings Comparable, close Comparable's method `name`? 0: no, or
+   by a word that a call may run ahead of (a reopening's); else 1 + the visibility its word gives it,
+   1 + SP_VIS_PUBLIC for an undef */
+int        comp_comparable_closed(Compiler *c, int cid, const char *name);
 int        comp_comparable_reaches(Compiler *c, int cid);
 int        comp_enum_reaches(Compiler *c, int cid);   /* Enumerable among its ancestors */
+int        comp_enum_prepended(Compiler *c, int cid);   /* Enumerable prepended by it or a superclass */
+int        comp_cycle_asks_size(Compiler *c, int id, int typed);   /* a blockless cycle that may ask an object's own size */
+int        comp_cycle_object(Compiler *c, int recv);   /* the program object a cycle's receiver walks, or -1 */
 /* The one write of constant `name` in the program (a ConstantWriteNode), or -1 where it is written
    never or more than once: an alias (`Impl = ::Hash`, `Impl = Base`) is followed through it. */
 int        const_single_write(Compiler *c, const char *name);   /* analyze_scope.c */
 int        class_builtin_parent(Compiler *c, int cid);   /* codegen.c: the builtin class above the user chain of the class */
 int        class_is_exc_subclass(Compiler *c, int ci);   /* analyze.c */
+/* By class id, whether an exception of the class runs a method_missing of the program's for a name it lacks, and in
+   *other that of an exception none of the program's classes is above; *yields where such a hook yields. NULL where none
+   does. The caller frees it. (analyze_desugar.c) */
+unsigned char *exc_hooked_classes(Compiler *c, int *other, int *yields);
+#define EXC_HOOKED_CALL "__sp_exc_hooked?"   /* the call a desugar writes to ask it of a value */
 int        comp_plain_class(Compiler *c, int cid);    /* only Object's and Kernel's builtin methods behind the class: no core class or core module among its ancestors */
 int        comp_chain_includes_core(Compiler *c, int cid, const char *mod);   /* builtin module mod is among the class's ancestors */
 int        comp_const_path_on_math(Compiler *c, int par_id);   /* a path's parent is Math or a program class that includes it */
@@ -3724,6 +3780,10 @@ TyKind     builtin_scoped_const_type(Compiler *c, int par_id, const char *par_nm
 const char *builtin_const_owner_at(int i);   /* analyze_infer.c: the builtins builtin_owners_of_const asks; NULL past the last */
 int        builtin_owner_named(const char *n);   /* is n one of builtin_const_owner_at's */
 int        builtin_io_const_own_name(Compiler *c, const char *rn, const char *nm);   /* builtin_io_const_own by the receiver's name */
+/* Does path ID read the builtin's IO::SEEK_DATA, SEEK_HOLE or File::Separator, whatever constant of the name an included
+   module or the top level has? */
+int        io_const_path_kept(Compiler *c, int id);
+const char *const_get_io_const(Compiler *c, int recv, const int *argv, int argc, const char *nm);   /* the class whose own constant it reads */
 int        builtin_owners_of_const(Compiler *c, const char *nm, const char **owners, TyKind *tys, int max, TyKind *rt);   /* analyze_infer.c: the builtins whose own constant nm a Class value reads */
 const char *local_static_builtin(Compiler *c, int node);   /* analyze_util.c: the builtin every write of a local assigns (`x = Float`), or NULL */
 const char *builtin_scoped_const_name_at(int i);   /* the i-th name builtin_scoped_const_type knows, of any builtin; NULL past the last */
@@ -3857,6 +3917,9 @@ int cg_expr_is_pure(Compiler *c, int id);   /* a value that is made and does not
 int scope_written(Compiler *c, const Scope *s);   /* the C writes s out: reached, or a live proc-form clone (codegen_util.c) */
 int scope_entry_unwritten(Compiler *c, const Scope *s);   /* s is a version entry the C does not write (codegen_util.c) */
 int comp_super_is_class_new(Compiler *c, int id);
+int comp_proc_call_redefined(Compiler *c);
+int comp_proc_call_runs_itself(Compiler *c, int id, const char *name);
+int comp_proc_method_redefined(Compiler *c, const char *name);   /* `call`, `[]` or `===` of Proc */
 int comp_super_class_new_boxed(Compiler *c, int id);
 int comp_new_receiver(Compiler *c, int k);
 int comp_new_receivers(Compiler *c, int own);
@@ -4001,6 +4064,7 @@ static inline uint64_t comp_node_marks_digest(const Compiler *c, uint64_t h, int
   if (c->arr_want) h = mix(h, c->arr_want, (size_t)n * sizeof *c->arr_want);
   if (c->lw_joined) h = mix(h, c->lw_joined, (size_t)n * sizeof *c->lw_joined);
   if (c->poly_builtin_ty) h = mix(h, c->poly_builtin_ty, (size_t)n * sizeof *c->poly_builtin_ty);
+  if (c->nonnil_str_ty) h = mix(h, c->nonnil_str_ty, (size_t)n * sizeof *c->nonnil_str_ty);
   if (c->bop_inf) h = mix(h, c->bop_inf, (size_t)n * sizeof *c->bop_inf);
   return h;
 }
@@ -4049,6 +4113,10 @@ static inline TyKind comp_set_arr_want(Compiler *c, int id, TyKind v) {
 }
 static inline TyKind comp_set_poly_builtin_ty(Compiler *c, int id, TyKind v) {
   if (c->poly_builtin_ty[id] != v) { ((TyKind *)c->poly_builtin_ty)[id] = v; comp_touch_node(c, id); }
+  return v;
+}
+static inline TyKind comp_set_nonnil_str_ty(Compiler *c, int id, TyKind v) {
+  if (c->nonnil_str_ty[id] != v) { ((TyKind *)c->nonnil_str_ty)[id] = v; comp_touch_node(c, id); }
   return v;
 }
 static inline TyKind comp_set_nilnarrow(Compiler *c, int id, TyKind t) {

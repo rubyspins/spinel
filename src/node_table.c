@@ -1513,8 +1513,9 @@ int nt_clone_subtree(NodeTable *nt, int root) {
     if (src->ni) { dst->i = sp_xmalloc(sizeof(SpIntField) * (size_t)src->ni);
       for (int j = 0; j < src->ni; j++) {
         dst->i[j].key = src->i[j].key; dst->i[j].disc = src->i[j].disc;
-        /* a local's decl names a scope: the copy of it when the scope is in the clone, else the same one */
-        dst->i[j].val = !strcmp(src->i[j].key, "decl") ? nt_clone_map(nt, base, (int)src->i[j].val) : src->i[j].val;
+        /* a local's decl or enum_self_result names a node: map to its copy when in the clone, else keep */
+        dst->i[j].val = (!strcmp(src->i[j].key, "decl") || !strcmp(src->i[j].key, "enum_self_result"))
+                        ? nt_clone_map(nt, base, (int)src->i[j].val) : src->i[j].val;
       } }
     dst->rmask = src->rmask;
     if (src->rmask) {
@@ -1621,6 +1622,14 @@ int nt_appended_only_local_reads(const NodeTable *nt, int from) {
   for (int n = from; n < nt->count; n++)
     if (nt_kind(nt, n) != NK_LocalVariableReadNode) return 0;
   return 1;
+}
+int nt_new_const_read(NodeTable *nt, const char *name) {
+  unsigned cv = nt->const_ver;
+  int id = nt_new_node(nt, "ConstantReadNode");
+  if (id < 0) return -1;
+  nt_node_set_str(nt, id, "name", name);
+  nt->const_ver = cv;
+  return id;
 }
 int nt_new_const_path(NodeTable *nt, int like, const char *name, int parent) {
   unsigned cv = nt->const_ver;
@@ -2363,8 +2372,8 @@ static void nki_drop(NodeTable *nt) {
     for (int k = 0; k < NK__COUNT; k++) nt->kind_gen[k]++;
   if (!nt->kind_ids) return;
   for (int k = 0; k < NK__COUNT; k++) nki_release(nt, nt->kind_ids[k]);
-  free(nt->kind_ids); free(nt->kind_n); free(nt->kind_cap);
-  nt->kind_ids = NULL; nt->kind_n = nt->kind_cap = NULL;
+  free(nt->kind_ids); free(nt->kind_n); free(nt->kind_cap); free(nt->kind_dirty);
+  nt->kind_ids = NULL; nt->kind_dirty = NULL; nt->kind_n = nt->kind_cap = NULL;
   nt->kind_count = 0;
 }
 /* Room for `need` of kind k's ids. A grown array is a copy: an open loop
@@ -2401,6 +2410,7 @@ static void nki_retyped(NodeTable *nt, int id, NodeKind was) {
   SP_VEC_ENSURE(nt->kind_moved, nt->ckind_moved, nt->nkind_moved + 2, 64);
   nt->kind_moved[nt->nkind_moved++] = id;
   nt->kind_moved[nt->nkind_moved++] = (int)was;
+  nt->kind_dirty[was] = nt->kind_dirty[now] = 1;
 }
 /* One noted retype: the node, the kind it is listed under, the kind it has
    now, and its place in the notes (a node retyped twice is listed under the
@@ -2417,6 +2427,7 @@ static int nki_move_cmp(const void *a, const void *b) {
 static void nki_apply_moves(NodeTable *nt) {
   int m = nt->nkind_moved / 2;
   nt->nkind_moved = 0;
+  memset(nt->kind_dirty, 0, (size_t)NK__COUNT);
   NkiMove *mv = sp_xmalloc(sizeof(NkiMove) * (size_t)m);
   for (int i = 0; i < m; i++)
     mv[i] = (NkiMove){ nt->kind_moved[2 * i], nt->kind_moved[2 * i + 1], NK_NONE, i };
@@ -2451,9 +2462,9 @@ static void nki_apply_moves(NodeTable *nt) {
   free(mv);
 }
 /* The index brought up to the table: built afresh when there is none or
-   the table was cut back, the noted retypes moved, the nodes not indexed
-   yet added to their kinds' ids */
-static void nki_refresh(NodeTable *nt) {
+   the table was cut back, the noted retypes moved where kind k is of one,
+   the nodes not indexed yet added to their kinds' ids */
+static void nki_refresh(NodeTable *nt, NodeKind k0) {
   if (nt->kind_ids && nt->kind_count > nt->count) nki_drop(nt);
   if (!nt->kind_gen)
     nt->kind_gen = (unsigned *)sp_xcalloc((size_t)NK__COUNT, sizeof(unsigned));
@@ -2461,9 +2472,10 @@ static void nki_refresh(NodeTable *nt) {
     nt->kind_ids = (int **)sp_xcalloc((size_t)NK__COUNT, sizeof(int *));
     nt->kind_n = (int *)sp_xcalloc((size_t)NK__COUNT, sizeof(int));
     nt->kind_cap = (int *)sp_xcalloc((size_t)NK__COUNT, sizeof(int));
+    nt->kind_dirty = (unsigned char *)sp_xcalloc((size_t)NK__COUNT, 1);
     nt->kind_count = 0;
   }
-  if (nt->nkind_moved) nki_apply_moves(nt);
+  if (nt->kind_dirty[k0]) nki_apply_moves(nt);
   for (int id = nt->kind_count; id < nt->count; id++) {
     int k = (int)nt_kind(nt, id);
     nki_grow(nt, k, nt->kind_n[k] + 1);
@@ -2559,7 +2571,7 @@ void nt_swap_nodes(NodeTable *nt, int a, int b) {
 const int *nt_nodes_of_kind(const NodeTable *nt, NodeKind k, int *count) {
   if (k < 0 || k >= NK__COUNT) { *count = 0; return NULL; }
   NodeTable *w = (NodeTable *)nt;   /* the index is the table's cache */
-  if (!w->kind_ids || w->kind_count != w->count || w->nkind_moved) nki_refresh(w);
+  if (!w->kind_ids || w->kind_count != w->count || w->kind_dirty[k]) nki_refresh(w, k);
   *count = w->kind_n[k];
   return w->kind_ids[k];
 }
@@ -2567,7 +2579,7 @@ const int *nt_nodes_of_kind(const NodeTable *nt, NodeKind k, int *count) {
 unsigned nt_kind_gen(const NodeTable *nt, NodeKind k) {
   if (k < 0 || k >= NK__COUNT) return 0;
   NodeTable *w = (NodeTable *)nt;
-  if (!w->kind_ids || w->kind_count != w->count || w->nkind_moved) nki_refresh(w);
+  if (!w->kind_ids || w->kind_count != w->count || w->kind_dirty[k]) nki_refresh(w, k);
   return w->kind_gen[k];
 }
 
