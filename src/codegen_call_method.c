@@ -4116,7 +4116,11 @@ int emit_call_callable_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
            second one (an argument with a side effect must run once). */
         TyKind pk = bm_arg_ty(c, argv[k]);
         bxtmp[k] = ++g_tmp;
-        emit_ctype(c, pk, b); buf_printf(b, " _t%d = ", bxtmp[k]); emit_expr(c, argv[k], b); buf_puts(b, "; ");
+        emit_ctype(c, pk, b); buf_printf(b, " _t%d = ", bxtmp[k]);
+        /* (a bare `[]` is general here: see bm_arg_ty) */
+        if (is_empty_array_lit(nt, argv[k])) buf_puts(b, "sp_PolyArray_new()");
+        else emit_expr(c, argv[k], b);
+        buf_puts(b, "; ");
         emit_named_root(c, pk, "_t", bxtmp[k], b); buf_puts(b, " ");
         /* The proc argument channel carries a String's handle. */
         int hdl = (ty_is_string(pk));
@@ -4229,7 +4233,7 @@ int emit_call_callable_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, co
            nothing to test at run time here: go straight to the boxed lane. */
         for (int k = 0; k < eargc; k++) {
           buf_printf(b, "_sp_proc_poly_args[%d] = ", k);
-          emit_boxed_text(c, bxo[k] ? TY_POLY : repr_as_ty(c, argv[k]), bxref[k], b);
+          emit_boxed_text(c, bxo[k] ? TY_POLY : bm_arg_ty(c, argv[k]), bxref[k], b);
           buf_puts(b, ", ");
         }
         buf_printf(b, "sp_bm_call_boxed_kw(_t%d, %d, 1); })", tr, eargc);

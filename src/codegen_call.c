@@ -10054,30 +10054,26 @@ void emit_bm_legacy_ok(Buf *b, int tmp, int argc, const char *arg_sig) {
   buf_printf(b, "sp_bm_legacy_abi_ok((sp_BoundMethod *)_t%d.v.p, %d, \"%s\")",
              tmp, argc, arg_sig);
 }
-/* Compute a call site's per-position ABI type tokens (see abi_sig_token).
-   Returns 0 when an argument cannot ride the legacy slot at all (poly /
-   float / by-value struct), so the caller knows the Method arm cannot be
-   claimed. */
-/* Resolve the concrete C type emit_expr produces for a BoundMethod call
-   argument. Empty `[]` and `{}` literals leave repr_as_ty at TY_UNKNOWN while
-   emit_array_hash_literal_expr emits a heap pointer (sp_IntArray * / the
-   enclosing array return type, or sp_StrPolyHash *), so the call site must
-   treat them as pointers rather than plain sp_int scalars. */
+/* The type a BoundMethod call holds an argument in. A bare `[]` or `{}` has no
+   type of its own (repr_as_ty answers TY_UNKNOWN), yet its value is a heap
+   pointer. The `[]` is a general array, as a local holding one is: the target
+   may push any class into it, which an Array[Integer] would refuse. */
 TyKind bm_arg_ty(Compiler *c, int arg) {
   TyKind pk = repr_as_ty(c, arg);
-  if (pk == TY_UNKNOWN) {
-    if (is_empty_array_lit(c->nt, arg)) {
-      return ty_is_array(g_cg.fn.ret_type) ? g_cg.fn.ret_type : TY_INT_ARRAY;
-    }
-    if (nt_is_hash_kind(nt_kind(c->nt, arg))) {
-      int n = 0;
-      nt_arr(c->nt, arg, "elements", &n);
-      if (n == 0) return TY_STR_POLY_HASH;
-    }
+  if (pk != TY_UNKNOWN) return pk;
+  if (is_empty_array_lit(c->nt, arg)) return TY_POLY_ARRAY;
+  if (nt_is_hash_kind(nt_kind(c->nt, arg))) {
+    int n = 0;
+    nt_arr(c->nt, arg, "elements", &n);
+    if (n == 0) return TY_STR_POLY_HASH;
   }
   return pk;
 }
 
+/* Compute a call site's per-position ABI type tokens (see abi_sig_token).
+   Returns 0 when an argument cannot ride the legacy slot at all (poly /
+   float / by-value struct), so the caller knows the Method arm cannot be
+   claimed. */
 int call_arg_sig(Compiler *c, const int *argv, int argc, char *out, size_t cap) {
   if (argc > 62) return 0;   /* no room in the signature */
   if ((size_t)(argc * 8 + 1) > cap) return 0;
