@@ -10054,6 +10054,22 @@ void emit_bm_legacy_ok(Buf *b, int tmp, int argc, const char *arg_sig) {
   buf_printf(b, "sp_bm_legacy_abi_ok((sp_BoundMethod *)_t%d.v.p, %d, \"%s\")",
              tmp, argc, arg_sig);
 }
+/* The type a BoundMethod call holds an argument in. A bare `[]` or `{}` has no
+   type of its own (repr_as_ty answers TY_UNKNOWN), yet its value is a heap
+   pointer. The `[]` is a general array, as a local holding one is: the target
+   may push any class into it, which an Array[Integer] would refuse. */
+TyKind bm_arg_ty(Compiler *c, int arg) {
+  TyKind pk = repr_as_ty(c, arg);
+  if (pk != TY_UNKNOWN) return pk;
+  if (is_empty_array_lit(c->nt, arg)) return TY_POLY_ARRAY;
+  if (nt_is_hash_kind(nt_kind(c->nt, arg))) {
+    int n = 0;
+    nt_arr(c->nt, arg, "elements", &n);
+    if (n == 0) return TY_STR_POLY_HASH;
+  }
+  return pk;
+}
+
 /* Compute a call site's per-position ABI type tokens (see abi_sig_token).
    Returns 0 when an argument cannot ride the legacy slot at all (poly /
    float / by-value struct), so the caller knows the Method arm cannot be
@@ -10063,7 +10079,7 @@ int call_arg_sig(Compiler *c, const int *argv, int argc, char *out, size_t cap) 
   if ((size_t)(argc * 8 + 1) > cap) return 0;
   for (int k = 0; k < argc; k++) {
     Repr ar = repr_of(c, argv[k]);
-    TyKind at = ar.as_ty;
+    TyKind at = bm_arg_ty(c, argv[k]);
     if (ar.kind == RK_BOXED || at == TY_FLOAT || proc_slot_via_poly(c, at)) return 0;
     abi_sig_token(at, out + 8 * k);
   }
