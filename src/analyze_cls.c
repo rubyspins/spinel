@@ -43,6 +43,7 @@
    desugar's) have no fact and hold every class. */
 
 #include "analyze_internal.h"
+#include "cext_bridge.h"
 #include <limits.h>
 #include "builtin_names.h"
 #include "call_plan.h"
@@ -172,6 +173,7 @@ typedef struct CF {
   int *ret_el, *yval_el, *self_el, **yarg_el;
   int *ret_n, **ret_pos;                /* per scope: the arity every return of it has, 0 if none, -1 if they differ (cf_ret_arity); the values at each position */
   int *def_mi;                         /* DefNode -> scope */
+  int *shd_head, *shd_next; unsigned shd_mask;   /* the hidden copies (Scope.shadow_user), which only a super reaches, by class and name (cf_shd_slot) */
   CFEntry *ent; int ent_cap, ent_n;     /* (key, name) slots */
   int *own, *desc, *fam;                /* per class: {k + its singleton classes}, its subtree, its family key */
   unsigned char *mod;                   /* per class: a module */
@@ -1225,6 +1227,17 @@ static int cf_open_self_cls(const Compiler *c, int k) {
          is_builtin_module_name(nm) || is_builtin_exception_name(nm);
 }
 static int cf_open_self(CF *f, int k) { return cf_open_self_cls(f->c, k); }
+/* a reopened builtin class (not a module) whose instances hold no value of the program's: an instance method
+   of it runs for its own instances only, where one of a mixin, of Object or of a container class may run for
+   any object */
+static int cf_scalar_builtin_class(Compiler *c, int k) {
+  static const char *const names[] = {"String", "Symbol", "Integer", "Float", "NilClass", "TrueClass", "FalseClass",
+                                      "Regexp", "Rational", "Complex", NULL};
+  const ClassInfo *ci = &c->classes[k];
+  if (!ci->name || ci->enclosing_class >= 0 || comp_class_is_module(c, ci)) return 0;
+  for (int i = 0; names[i]; i++) if (sp_streq(ci->name, names[i])) return 1;
+  return 0;
+}
 /* a Kernel function or a class body's declaration: a receiverless call
    whose answer does not come from self */
 static int cf_selfless_fn(const char *nm) {
@@ -1562,7 +1575,7 @@ static CFByName *cf_byname_for_known_slot(CF *f, CFByName *e, int nnew) {
   return NULL;
 }
 
-/* A super in an instance method of class k reaches the methods of its name on k's chain: its classes into ch (cap
+/* A super in an instance method, or a class method, of class k reaches the methods of its name on k's chain: its classes into ch (cap
    long), their count; 0 where the super keeps every method of the name: a class the tables do not chain (a module, an
    object's singleton class, an anonymous class on the way), or a chain longer than cap */
 static int cf_super_chain(CF *f, int k, int *ch, int cap) {
@@ -3781,6 +3794,26 @@ static int cf_member_el(CF *f, int x, const char *name) {
   const char *ivn = ivar_name_of(name);
   return cf_entry(f, f->fam[x], ivn);
 }
+/* a keyword list's or a Hash literal's pairs into x's members: by the Symbol
+   key that names one, or into every member */
+static void cf_member_pairs(CF *f, int x, int hash) {
+  const NodeTable *nt = f->nt;
+  ClassInfo *k = &f->c->classes[x];
+  int en = 0; const int *els = nt_arr(nt, hash, "elements", &en);
+  for (int e = 0; e < en; e++) {
+    int dsplat = nt_kind(nt, els[e]) == NK_AssocSplatNode;
+    int key = nt_kind(nt, els[e]) == NK_AssocNode ? nt_ref(nt, els[e], "key") : -1;
+    const char *kn = key >= 0 && nt_kind(nt, key) == NK_SymbolNode ? nt_str(nt, key, "value") : NULL;
+    int val = nt_ref(nt, els[e], "value");
+    if (val < 0) continue;
+    if (kn) { cf_flow(f, val, cf_member_el(f, x, kn)); continue; }
+    for (int r = 0; r < k->nreaders; r++) {
+      int me = cf_member_el(f, x, k->readers[r]);
+      cf_flow(f, val, me);
+      if (dsplat) cf_load(f, val, me);
+    }
+  }
+}
 /* the arguments the builtin initialize of a Struct or Data x stores: the
    members in order, or by keyword; a splat, a computed key or a `**` may
    reach any member, a splat and a `**` with what they hold; a positional
@@ -3811,25 +3844,12 @@ static void cf_member_args(CF *f, int x, const int *argv, int argc) {
        value, the Hash typed that member, and the keyword it named was
        unboxed into a Hash slot: nil. */
     if (!kwh && k->is_struct && !k->is_data && k->kw_init > 0 && argc == 1 && !after_splat) {
-      int en = 0; const int *els = ak == NK_HashNode ? nt_arr(nt, argv[i], "elements", &en) : NULL;
-      if (ak != NK_HashNode) {
+      if (ak == NK_HashNode) cf_member_pairs(f, x, argv[i]);
+      else {
         for (int r = 0; r < k->nreaders; r++) {
           int me = cf_member_el(f, x, k->readers[r]);
           cf_flow(f, argv[i], me);
           cf_load(f, argv[i], me);
-        }
-      }
-      for (int e = 0; e < en; e++) {
-        int dsplat = nt_kind(nt, els[e]) == NK_AssocSplatNode;
-        int key = nt_kind(nt, els[e]) == NK_AssocNode ? nt_ref(nt, els[e], "key") : -1;
-        const char *kn = key >= 0 && nt_kind(nt, key) == NK_SymbolNode ? nt_str(nt, key, "value") : NULL;
-        int val = nt_ref(nt, els[e], "value");
-        if (val < 0) continue;
-        if (kn) { cf_flow(f, val, cf_member_el(f, x, kn)); continue; }
-        for (int r = 0; r < k->nreaders; r++) {
-          int me = cf_member_el(f, x, k->readers[r]);
-          cf_flow(f, val, me);
-          if (dsplat) cf_load(f, val, me);
         }
       }
       p++;
@@ -3844,20 +3864,7 @@ static void cf_member_args(CF *f, int x, const int *argv, int argc) {
       p++;
     }
     if (!by_name) continue;
-    int en = 0; const int *els = nt_arr(nt, argv[i], "elements", &en);
-    for (int e = 0; e < en; e++) {
-      int dsplat = nt_kind(nt, els[e]) == NK_AssocSplatNode;
-      int key = nt_kind(nt, els[e]) == NK_AssocNode ? nt_ref(nt, els[e], "key") : -1;
-      const char *kn = key >= 0 && nt_kind(nt, key) == NK_SymbolNode ? nt_str(nt, key, "value") : NULL;
-      int val = nt_ref(nt, els[e], "value");
-      if (val < 0) continue;
-      if (kn) { cf_flow(f, val, cf_member_el(f, x, kn)); continue; }
-      for (int r = 0; r < k->nreaders; r++) {
-        int me = cf_member_el(f, x, k->readers[r]);
-        cf_flow(f, val, me);
-        if (dsplat) cf_load(f, val, me);
-      }
-    }
+    cf_member_pairs(f, x, argv[i]);
   }
 }
 /* a bare `super` in method mi of a Struct or Data x hands on mi's
@@ -4642,9 +4649,11 @@ static void cf_call_known(CF *f, int v, int pidx, int recv_el, const char *nm, c
     int mi = cf_lookup_inst(c, v, k, nm, k_mi, k_flags, v_pinned, ob_ci, &ml);
     if (mi >= 0) {
       /* A versioned Object public method whose absent-fallback entry is built
-         later (ver_late_make) returns ML_TABLE here; before that version is
-         installed, Object's builtin answers the call too. */
-      if (!CF_UT(mi) || (ml.kind == ML_TABLE && !class_is_blank_slate(c, k) && object_public_method_name(nm))) builtin = 1;
+         later (ver_late_make) returns ML_TABLE here, or the entry that build
+         makes again (one a send of a computed name asked for early); before
+         that version is installed, Object's builtin answers the call too. */
+      int late = ml.kind == ML_TABLE || (ml.kind == ML_ENTRY && cplan_entry_remade_late(c, mi));
+      if (!CF_UT(mi) || (late && !class_is_blank_slate(c, k) && object_public_method_name(nm))) builtin = 1;
       /* a singleton's override runs its parent's method through its own C
          function until its def has run, and in a #dup of the object
          (emit_method's early-call arm): the call's value is that one's too */
@@ -5074,8 +5083,8 @@ static void cf_send_writers(CF *f, int v, int r, const int *argv, int argc) {
   Compiler *c = f->c;
   Scope *sc = &c->scopes[cf_scope_of(f, v)];
   int ks = r >= 0 ? cf_set_of(f, r) : sc->def_node >= 0 && sc->class_id >= 0 ? f->desc[sc->class_id] : CF_EMPTY;
-  const ClsSet *s = &f->pool[ks];
   for (int k = 0; k < c->nclasses; k++) {
+    const ClsSet *s = &f->pool[ks];   /* (read for each class: the writers bound below may add a set, which moves the pool) */
     int in = s->all;
     if (!in) in = cls_set_has(s, k);
     for (int x = in ? k : -1; x >= 0; x = c->classes[x].parent)
@@ -5630,6 +5639,16 @@ static const char *cf_send_literal(const NodeTable *nt, const char *nm, const in
   NodeKind k0 = nt_kind(nt, argv[0]);
   return k0 == NK_SymbolNode ? nt_str(nt, argv[0], "value") : k0 == NK_StringNode ? nt_str(nt, argv[0], "content") : NULL;
 }
+/* a builtin class's new that holds what it is handed (its BOP_CLASS_NEW
+   row): Hash.new(x)'s default and Array.new(n, x)'s fill value are elements
+   of the new value v (`Hash.new(B.new)[:k]` is a B) */
+static void cf_new_holds(CF *f, int v, const char *cls, const int *argv, int argc) {
+  if (v < 0) return;
+  int sh = bop_share_named(BOP_CLASS_NEW, cls);
+  int at = sh == BSH_NEW_DEFAULT ? 0 : sh == BSH_NEW_FILL ? 1 : -1;
+  NodeKind ak = at >= 0 && at < argc ? nt_kind(f->nt, argv[at]) : NK_SplatNode;
+  if (!nt_is_nonpos_arg_kind(ak)) cf_store(f, v, argv[at]);
+}
 /* Returns 1 if call node v may produce new edges on a later round (and must
    remain in cf_solve's dynamic worklist), or 0 once all of its edges are
    permanently wired. */
@@ -6023,7 +6042,13 @@ static int cf_call(CF *f, int v) {
     ClassInfo *k = &c->classes[x];
     if (is_new_name(nm) || is_allocate_name(nm) || (comp_class_builds_by_aref(c, x) && is_aref_name(nm))) {
       cf_construct(f, v, x, argv, argc, blk, nm);
-      return args_dyn;
+      /* (a builtin class the program only reopens is still built by its own
+         new, which keeps what it is handed: `Array.new(n) { Cell.new }`) */
+      const int *ms = NULL;
+      if (!is_new_name(nm) || !is_builtin_reopen_name(k->name) || cf_new_cm_cached(f, x) >= 0 || cf_inits_cached(f, x, &ms) > 0) return args_dyn;
+      cf_new_holds(f, v, k->name, argv, argc);
+      cf_builtin_rule(f, v, -1, argv, argc, blk, nm);
+      return 1;
     }
     int cm = call_target(c, v, x, nm, CT_CMETHOD, NULL);
     if (cm >= 0 && cf_user_target(f, v, cm, argv, argc, blk)) return args_dyn;
@@ -6086,15 +6111,7 @@ static int cf_call(CF *f, int v) {
        a call on a value it reaches has the member read beside the classes'
        methods */
     if (v >= 0 && key && sp_streq(key, "OpenStruct") && is_new_name(nm)) cf_add_set(f, v, cf_os_set(f));
-    /* a builtin class's new that holds what it is handed (its
-       BOP_CLASS_NEW row): Hash.new(x)'s default and Array.new(n, x)'s fill
-       value are elements of the new value (`Hash.new(B.new)[:k]` is a B) */
-    if (v >= 0 && key && is_new_name(nm)) {
-      int sh = bop_share_named(BOP_CLASS_NEW, key);
-      int at = sh == BSH_NEW_DEFAULT ? 0 : sh == BSH_NEW_FILL ? 1 : -1;
-      NodeKind ak = at >= 0 && at < argc ? nt_kind(nt, argv[at]) : NK_SplatNode;
-      if (!nt_is_nonpos_arg_kind(ak)) cf_store(f, v, argv[at]);
-    }
+    if (key && is_new_name(nm)) cf_new_holds(f, v, key, argv, argc);
     cf_builtin_rule(f, v, ce, argv, argc, blk, nm);
     return 1;
   }
@@ -6358,6 +6375,62 @@ static int cf_subclass_test(CF *f, int pred, int stmts) {
   for (int k = 0; k < c->nclasses; k++)
     if ((!strict && k == test) || is_descendant(c, k, test)) cf_tb_bit(f, t, k + c->nclasses);
   return cf_pool_tb(f, t, 0, 0);
+}
+static unsigned cf_shd_slot(const CF *f, int k, const char *name) { return (sp_strhash(name) ^ (unsigned)k * 0x9E3779B1u) & f->shd_mask; }
+/* A bare super v hands on method mi's own parameters: each goes where its kind can land in method t */
+static void cf_bind_own_params(CF *f, int v, int mi, int t) {
+  Scope *s = &f->c->scopes[mi], *ts = &f->c->scopes[t];
+  int np = 0, tp = 0, tkw = ts->kwrest_idx >= 0, kw = s->kwrest_idx >= 0;
+  for (int i = 0; i < s->nparams; i++) { if (cf_param_is_kw(f, s, i)) kw = 1; else if (i != s->kwrest_idx) np++; }
+  for (int i = 0; i < ts->nparams; i++) { if (cf_param_is_kw(f, ts, i)) tkw = 1; else if (i != ts->kwrest_idx) tp++; }
+  int in_order = np == tp && s->rest_idx < 0 && ts->rest_idx < 0;
+  int hash = -1;   /* the keywords as the Hash a method with none takes */
+  if (kw && !tkw) {
+    hash = cf_entry(f, -(v + 2), "#zh");
+    cf_add_set(f, hash, cf_bv_nil_set(f, CORE_HASH));
+    if (f->directed) cf_el_obj(f, hash);
+  }
+  for (int p = 0, at = 0; p < s->nparams; p++) {
+    int pe = cf_param_el(f, mi, p), is_kw = cf_param_is_kw(f, s, p);
+    if (is_kw || p == s->kwrest_idx) {
+      if (hash >= 0) { if (is_kw) cf_store(f, hash, pe); else cf_share(f, hash, pe); continue; }
+      for (int q = 0; q < ts->nparams; q++) {
+        int qe = cf_param_el(f, t, q);
+        if (q == ts->kwrest_idx) { cf_flow(f, pe, qe); if (is_kw) cf_store(f, qe, pe); else cf_share(f, qe, pe); }
+        else if (!cf_param_is_kw(f, ts, q)) continue;
+        else if (!is_kw) cf_load(f, pe, qe);
+        else if (s->pnames[p] && ts->pnames[q] && sp_streq(s->pnames[p], ts->pnames[q])) cf_flow(f, pe, qe);
+      }
+      continue;
+    }
+    for (int q = 0, to = 0; q < ts->nparams; q++) {
+      if (q == ts->kwrest_idx || cf_param_is_kw(f, ts, q)) continue;
+      if (in_order && to++ != at) continue;
+      int qe = cf_param_el(f, t, q);
+      cf_flow(f, pe, qe);
+      if (q == ts->rest_idx) { if (p == s->rest_idx) cf_share(f, qe, pe); else cf_store(f, qe, pe); }
+      else if (p == s->rest_idx) cf_load(f, pe, qe);
+    }
+    at++;
+  }
+  for (int q = 0; hash >= 0 && q < ts->nparams; q++) {
+    cf_flow(f, hash, cf_param_el(f, t, q));
+    if (q == ts->rest_idx) cf_store(f, cf_param_el(f, t, q), hash);
+  }
+}
+/* A super v in method mi runs method t: t's value is its value, its arguments (argv; a bare super's, mi's own
+   parameters) are t's, and its block, or mi's own, takes t's yields */
+static void cf_super_bind(CF *f, int v, int mi, int t, const int *argv2, int argc2, int blk) {
+  cf_flow(f, f->ret_el[t], v);
+  if (nt_kind(f->nt, v) == NK_SuperNode) cf_bind_args(f, t, argv2, argc2);
+  else cf_bind_own_params(f, v, mi, t);
+  if (blk >= 0) cf_bind_block(f, t, blk);
+  else if (f->yval_el[mi] >= 0) {
+    /* the block handed on: the parent's yields reach this method's block */
+    for (int y = 0; y < CF_YARGS; y++) cf_flow(f, cf_yarg_el(f, t, y), cf_yarg_el(f, mi, y));
+    cf_flow(f, f->yval_el[mi], f->yval_el[t]);
+    cf_add_set(f, f->yval_el[t], cf_bk_any(f));   /* (the child's block value is not read where it does not yield) */
+  }
 }
 static void cf_node(CF *f, int v) {
   Compiler *c = f->c;
@@ -6815,9 +6888,10 @@ static void cf_node(CF *f, int v) {
     int blk = nt_ref(nt, v, "block");
     if (s->is_cmethod && sp_streq(name, "new") && s->class_id >= 0) cf_add_set(f, v, f->desc[s->class_id]);
     /* the ancestors' methods of the name: by name, which is a superset, narrowed to the chain of a class's own
-       method (cf_super_chain): n classes' supers of a name, a guarded mixin's arms, bound n * n methods */
+       method, or class method (cf_super_chain): n classes' supers of a name, a guarded mixin's arms, bound n * n
+       methods */
     CFByName *b = cf_byname(f, name);
-    int ch[CF_SUPER_CHAIN], nch = s->is_cmethod ? 0 : cf_super_chain(f, s->class_id, ch, CF_SUPER_CHAIN);
+    int ch[CF_SUPER_CHAIN], nch = cf_super_chain(f, s->class_id, ch, CF_SUPER_CHAIN);
     int argv2[256], argc2 = 0;
     if (k == NK_SuperNode) {
       int a = nt_ref(nt, v, "arguments"), an = 0;
@@ -6834,22 +6908,17 @@ static void cf_node(CF *f, int v) {
     for (int i = -nhid; i < nmis; i++) {
       int t = i < 0 ? hid[-i - 1] : mis[i];
       if (t == mi || (i >= 0 && nch && !cf_super_reaches(f, t, ch, nch))) continue;
-      cf_flow(f, f->ret_el[t], v);
-      if (k == NK_SuperNode) cf_bind_args(f, t, argv2, argc2);
-      else {
-        /* the same parameters, by position */
-        Scope *ts = &c->scopes[t];
-        for (int p = 0; p < s->nparams && p < ts->nparams; p++) cf_flow(f, cf_param_el(f, mi, p), cf_param_el(f, t, p));
-        if (ts->nparams != s->nparams) for (int p = 0; p < ts->nparams; p++) for (int q = 0; q < s->nparams; q++) cf_flow(f, cf_param_el(f, mi, q), cf_param_el(f, t, p));
-      }
-      if (blk >= 0) cf_bind_block(f, t, blk);
-      else if (f->yval_el[mi] >= 0) {
-        /* the block handed on: the parent's yields reach this method's block */
-        for (int y = 0; y < CF_YARGS; y++) cf_flow(f, cf_yarg_el(f, t, y), cf_yarg_el(f, mi, y));
-        cf_flow(f, f->yval_el[mi], f->yval_el[t]);
-        cf_add_set(f, f->yval_el[t], cf_bk_any(f));   /* (the child's block value is not read where it does not yield) */
-      }
+      cf_super_bind(f, v, mi, t, argv2, argc2, blk);
     }
+    /* the other hidden copies of the name on the class's chain: an included module's method behind the class's own */
+    for (int a = f->shd_head ? s->class_id : -1; a >= 0 && a < c->nclasses; a = c->classes[a].parent)
+      for (int t = f->shd_head[cf_shd_slot(f, a, comp_scope_user_name(s))]; t >= 0; t = f->shd_next[t]) {
+        NT_WORK();
+        int bound = 0;
+        for (int i = 0; i < nhid; i++) if (hid[i] == t) bound = 1;
+        if (!bound && t != mi && c->scopes[t].class_id == a && !c->scopes[t].is_cmethod == !s->is_cmethod && sp_streq(c->scopes[t].shadow_user, comp_scope_user_name(s)))
+          cf_super_bind(f, v, mi, t, argv2, argc2, blk);
+      }
     /* The methods above are every method of the name, a superset of the
        ancestors'. When no ancestor of the program's own (the superclass
        chain, the modules the class includes) has the name, the super runs
@@ -7147,12 +7216,20 @@ static int cf_new_exec(CF *f, int id, int procs) {
    calls takes a block from elsewhere (`instance_exec(&pr)`). A method
    whose block parameter is stored or passed on as a value is taken as
    handing it on. */
+static int cf_exec_call(CF *f, const char *nm);
+/* does a C extension call by a literal name a method that runs a block under another self (its stubs) */
+static int cf_cext_execs(CF *f) {
+  for (int i = 0; i < f->c->n_cext_stubs; i++)
+    if (f->c->cext_stubs[i].key && cf_exec_call(f, f->c->cext_stubs[i].key)) return 1;
+  return 0;
+}
 static void cf_collect_exec(CF *f) {
   Compiler *c = f->c;
   const NodeTable *nt = f->nt;
   int procs = 0;
   for (int changed = 1; changed; ) {
     changed = 0;
+    int cext_free = -1;   /* (cf_cext_execs reads exec_esc, which a pass may grow: asked again the next) */
     NT_FOREACH_KIND(nt, NK_BlockArgumentNode, id) {
       int e = nt_ref(nt, id, "expression");
       if (e >= 0 && nt_kind(nt, e) == NK_SymbolNode) continue;
@@ -7173,6 +7250,12 @@ static void cf_collect_exec(CF *f) {
       Scope *m = &c->scopes[mi];
       const char *nm = nt_str(nt, id, "name");
       if (!m->blk_param || !m->blk_param[0] || !nm || !sp_streq(nm, m->blk_param)) continue;
+      /* (a C extension's method hands its block to the C, which calls it with the block's own self where the
+         host is closed and calls no instance_exec or kin by name; asked of a read of the block, once a pass) */
+      if (cext_scope(c, mi)) {
+        if (cext_free < 0) cext_free = cext_host_closed(c) && !cf_cext_execs(f);
+        if (cext_free) continue;
+      }
       int p = f->par ? f->par[id] : -1;
       if (p >= 0 && nt_kind(nt, p) == NK_BlockArgumentNode) continue;
       if (p >= 0 && nt_kind(nt, p) == NK_CallNode && nt_ref(nt, p, "receiver") == id) {
@@ -7879,6 +7962,14 @@ static void cf_solve(Compiler *c, int directed, int dump_facts, CFShared *sh) {
     f.ret_el[mi] = cf_new_el(&f);
     f.yval_el[mi] = cf_new_el(&f);
     if (s->def_node >= 0 && s->def_node < nt->count && f.def_mi[s->def_node] < 0) f.def_mi[s->def_node] = mi;
+    if (!s->shadow_user || s->class_id < 0 || s->class_id >= c->nclasses) continue;
+    if (!f.shd_head) {
+      for (f.shd_mask = 63; f.shd_mask < (unsigned)c->nscopes; ) f.shd_mask = f.shd_mask * 2 + 1;
+      f.shd_head = sp_xmalloc(sizeof(int) * ((size_t)f.shd_mask + 1)); f.shd_next = sp_xmalloc(sizeof(int) * (size_t)(c->nscopes + 1));
+      memset(f.shd_head, -1, sizeof(int) * ((size_t)f.shd_mask + 1));
+    }
+    unsigned h = cf_shd_slot(&f, s->class_id, s->shadow_user);
+    f.shd_next[mi] = f.shd_head[h]; f.shd_head[h] = mi;
   }
   /* the closed world: a value from anywhere is one of the program's
      classes, Class objects or builtin kinds, never TOP (cf_add_set_at) */
@@ -7941,7 +8032,9 @@ static void cf_solve(Compiler *c, int directed, int dump_facts, CFShared *sh) {
     /* a class or module the compiler supplies, or one of the runtime's the
        program reopens, runs for any object */
     if (c->classes[k].def_node >= 0 && nt_int(nt, c->classes[k].def_node, "node_bi", 0) != 0) cf_all(&f, f.self_el[k]);
-    if (cf_open_self(&f, k)) cf_all(&f, f.self_el[k]);
+    /* (of String or Integer: a builtin value, or an instance of a subclass the program defines, desc) */
+    if (cf_open_self(&f, k) && cf_scalar_builtin_class(c, k)) cf_add_set(&f, f.self_el[k], cf_bv_set(&f));
+    else if (cf_open_self(&f, k)) cf_all(&f, f.self_el[k]);
   }
   free(walk); free(seen);
   {
@@ -8124,6 +8217,13 @@ static void cf_solve(Compiler *c, int directed, int dump_facts, CFShared *sh) {
       cf_add_set(&f, be, cf_proc_set(&f));   /* a Proc: its own methods answer */
     }
   }
+  /* The defaults of a method's copy (a module's in the class that includes it): the copy's own nodes, under no
+     parameter node that hands them on (cf_node, NK_OptionalParameterNode) */
+  for (int mi = 1; mi < c->nscopes; mi++) {
+    const Scope *s = &c->scopes[mi];
+    if (!s->pdefault || s->def_node < 0 || s->def_node >= nt->count || f.def_mi[s->def_node] == mi) continue;
+    for (int i = 0; i < s->nparams; i++) if (s->pdefault[i] >= 0) cf_flow(&f, s->pdefault[i], cf_param_el(&f, mi, i));
+  }
   f.draining = 0;
   cf_drain(&f);
   free(sup);
@@ -8242,7 +8342,7 @@ static void cf_solve(Compiler *c, int directed, int dump_facts, CFShared *sh) {
   free(f.lv_el); free(f.nlv); free(f.ret_el); free(f.yval_el); free(f.yarg_el); free(f.has_super); free(f.protocol); free(f.dead); free(f.byname); free(f.proto_pend); free(f.dsend); free(f.dsend_pend); free(f.bn_names);
   for (int q = 0; q < CF_PRN; q++) if (f.pr_built) { free(f.pr_mi[q]); free(f.pr_disp[q]); }
   sp_strint_free_owned(&f.okey);
-  free(f.def_mi); free(f.why); free(f.why_el); free(f.usz); free(f.uev); free(f.exec_esc); free(f.exec_blk); free(f.self_el); free(f.own); free(f.desc); free(f.ivr_cls); free(f.dyn); anh_free(&f.dyn_names); free(f.yval_used);
+  free(f.def_mi); free(f.shd_head); free(f.shd_next); free(f.why); free(f.why_el); free(f.usz); free(f.uev); free(f.exec_esc); free(f.exec_blk); free(f.self_el); free(f.own); free(f.desc); free(f.ivr_cls); free(f.dyn); anh_free(&f.dyn_names); free(f.yval_used);
   for (int k = 0; k < f.ent_cap; k++) free((char *)f.ent[k].name);
   free(f.ent);
   free(f.data_hub); free(f.each_hub); free(f.pool_dh); free(f.pool_eh); free(f.pool_pr); free(f.pool_pr_e);

@@ -189,6 +189,9 @@ void sp_File_put_char(sp_File *f, const char *s, size_t len);
 /* Access-mode checks retain closed-stream error precedence. */
 void sp_io_check_readable(sp_File *f);
 void sp_io_check_writable(sp_File *f);
+void sp_io_read_settle(sp_File *f);    /* before a write: nothing left of a buffered read */
+int sp_io_seek(sp_File *f, off_t off, int whence);   /* fseeko that leaves no buffer */
+void sp_io_write_settle(sp_File *f);   /* before a read or a seek: nothing left to write */
 int sp_io_fd_use(sp_File *f);         /* the descriptor, with a use of the handle held */
 void sp_io_fd_unuse(sp_File *f);      /* drop it; errno is kept */
 void sp_io_flush_for_size(sp_File *f); /* File#size's flush, raising as a write does */
@@ -308,13 +311,6 @@ static inline ssize_t sp_io_getline(sp_File *f, char **buf, size_t *cap) {
   if (f->own_buf) return sp_io_rbuf_getline(f, buf, cap);
   return sp_io_getdelim(f, buf, cap, '\n');
 }
-/* Up to n of the bytes the handle already holds (sp_io_pending), never a
-   read: another thread may have taken some of them since they were
-   counted, so the answer can be smaller, even 0. The caller holds a use. */
-static inline size_t sp_io_take(sp_File *f, void *buf, size_t n) {
-  if (f->own_buf) return sp_io_rbuf_take(f, buf, n);
-  return SP_SIG_BLOCKING(fread(buf, 1, n, f->fp));
-}
 static inline char *sp_io_fgets(sp_File *f, char *buf, int size) {
   if (f->own_buf) return sp_io_rbuf_fgets(f, buf, size);
   FILE *fp = sp_io_enter(f);
@@ -380,6 +376,18 @@ static inline size_t sp_io_pending(sp_File *f) {
 #else
   return __freadahead(fp);   /* musl */
 #endif
+}
+/* The caller holds a use. Recount under the stream lock so a read that
+   consumed some buffered bytes cannot make this drain wait for more. */
+static inline size_t sp_io_take(sp_File *f, void *buf, size_t n) {
+  if (f->own_buf) return sp_io_rbuf_take(f, buf, n);
+  FILE *fp = f->fp;
+  flockfile(fp);
+  size_t pending = sp_io_pending(f);
+  if (n > pending) n = pending;
+  size_t got = fread(buf, 1, n, fp);
+  funlockfile(fp);
+  return got;
 }
 /* The bytes stdio holds behind a backup buffer, which sp_io_pending does not
    count: glibc puts a pushed-back byte that differs from the one read in a
@@ -627,7 +635,9 @@ sp_RbVal sp_io_popen_pid(sp_File *f);
 void sp_io_popen_duplex_pair(int fds[2]);
 sp_File *sp_io_popen_duplex_end(int fds[2], int i);
 sp_File *sp_File_reopen(sp_File *f, const char *path, const char *mode);
-sp_int sp_File_seek(sp_File *f, sp_int off, sp_int whence); /* #seek -- whence: 0=SET 1=CUR 2=END */
+sp_int sp_File_seek(sp_File *f, sp_int off, sp_int whence); /* #seek -- whence: 0=SET 1=CUR 2=END, or the system's SEEK_DATA / SEEK_HOLE */
+sp_int sp_File_seek_const(int hole);   /* IO::SEEK_DATA (0), SEEK_HOLE (1): lib/sp_cold.c */
+int sp_File_seek_defined(int hole);
 sp_int sp_File_tell(sp_File *f);       /* #tell / #pos -- ftello, -1 on closed */
 sp_int sp_File_rewind(sp_File *f);     /* #rewind */
 sp_bool sp_File_tty_p(sp_File *f);     /* #tty? / #isatty -- isatty(fileno) */

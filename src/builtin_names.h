@@ -215,6 +215,8 @@ int is_deferred_block_call(const char *recv, const char *n); /* proc, Proc.new, 
 static inline int is_name_reader(const char *n) { return bn_has(n, BN_P_IS_NAME_READER); }    /* name to_s inspect: a Class's or Module's name */
 static inline int is_plain_builtin_reader(const char *n) { return n && sp_streq(n, "name"); } /* name: every builtin with it reads a value */
 static inline int is_tap_alias(const char *n) { return bn_has(n, BN_P_IS_TAP_ALIAS); }      /* tap then yield_self */
+/* Object's methods that answer from self alone, calling no other method of the receiver's */
+static inline int object_self_only_method(const char *n) { return is_tap_alias(n) || (n && sp_streq(n, "itself")); }
 static inline int is_tap_name(const char *n) { return n && sp_streq(n, "tap"); }       /* tap */
 static inline int is_quantifier(const char *n) { return bn_has(n, BN_QUANTIFIER); }     /* all? any? none? one? */
 static inline int is_name_error_class(const char *n) { return n && (sp_streq(n, "NameError") || sp_streq(n, "NoMethodError")); }   /* NameError NoMethodError: .new(msg, name, ...) */
@@ -647,6 +649,7 @@ const char *builtin_super_owner(const char *root, const char *m, int after_root)
 typedef enum { BOWN_NONE, BOWN_KERNEL, BOWN_STRUCT, BOWN_OTHER } BownKind;
 BownKind builtin_owner_kind(const char *owner);
 int builtin_table_known(const char *name);   /* CRuby's method tables hold the class or module, in a library the program has */
+int builtin_methods_named(const char *cls);   /* may builtin_method_answers find a method of cls? */
 const char *builtin_ancestor_at(const char *cls, int i);   /* the i-th ancestor (0: cls) in CRuby's lookup order, NULL past the last */
 int builtin_owns_instance_method(const char *cls, const char *m);   /* cls's own instance method m, any visibility (CRuby's tables) */
 int builtin_core_method_name(const char *m);   /* some builtin class or module has an instance method m, of any visibility, with no library loaded */
@@ -1017,6 +1020,7 @@ enum {
   LR_STR_CHAIN,        /* each_char's Enumerator handed on to an early answer (desugar_str_chain_call) */
   LR_TO_SET,           /* to_set -> Set.new(recv.to_a) */
   LR_BT_LOCATIONS,     /* desugar_backtrace_locations */
+  LR_PRODUCE_SIZE,     /* desugar_enumerator_produce_at: a size: it converts at run time */
   LR_GETIFADDRS,       /* none: builtins/socket_ifaddr.rb defines Socket.getifaddrs itself */
   LR_RANDOM_DRAWS      /* desugar_random_draws */
 };

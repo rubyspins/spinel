@@ -1108,7 +1108,7 @@ static int builtin_call_keeps_objects(Compiler *c, int id) {
         !(is_aref_name(nm) ? !prog_has_hash_default_block(c) : str_in(nm, LOOKUP))) return 0;
   }
   else if (!ty_runs_no_code(rt) || (ty_is_array(rt) && !bop_name_has_reader(nm, BOP_READ_ARRAY_INTACT))) return 0;
-  if (call_target(c, id, -1, nm, CT_TOP, NULL) >= 0 || any_class_defines(c, nm)) return 0;
+  if (cplan_has_method(c, id, -1, nm, CT_TOP) || any_class_defines(c, nm)) return 0;
   int ac;
   const int *av = nt_call_args(nt, id, &ac);
   for (int i = 0; i < ac; i++)
@@ -1591,7 +1591,7 @@ static int yield_builtin_method_site_type(const Compiler *c, int id, const TyKin
   int recv = nt_ref(nt, id, "receiver");
   if (!op || recv < 0) return 0;
   if (nt_kind(nt, recv) != NK_YieldNode && nt_kind(nt, recv) != NK_CallNode) return 0;
-  if (nt_ref(nt, id, "block") >= 0) return 0;
+  if (!yield_chain_block_unused((Compiler *)c, id)) return 0;
   if (comp_ntype_settled(c, id) != TY_POLY) return 0;
   int an = nt_ref(nt, id, "arguments"), ac = 0;
   const int *av = an >= 0 ? nt_arr(nt, an, "arguments", &ac) : NULL;
@@ -2770,8 +2770,7 @@ static int cvar_surely_set(Compiler *c, const char *nm) {
       NT_FOREACH_KIND(nt, wk, id) {
         HolderRef h;
         if (!cvar_write_in_body(c, par, id) || !holder_of_node(c, id, &h) || h.cid < 0) continue;
-        int j = comp_cvar_index(&c->classes[h.cid], nt_str(nt, id, "name"));
-        if (j >= 0) set[h.cid][j] = 1;
+        if (h.idx >= 0) set[h.cid][h.idx] = 1;
       }
     }
     int cap = 0;
@@ -2797,41 +2796,54 @@ static int cvar_surely_set(Compiler *c, const char *nm) {
    `class_variable_get(:@@x)`, which raises while it is not? Only such a
    cvar carries a cvar_<C>_<x>__set flag, so every other program's writes
    stay plain stores. */
+static int probed_name_cmp(const void *a, const void *b) { return strcmp(*(const char *const *)a, *(const char *const *)b); }
+static const char cvar_probed_any[] = "";
+/* the name node k asks about, cvar_probed_any for a computed one, or NULL */
+static const char *cvar_probed_at(const NodeTable *nt, int k) {
+  NodeKind kk = nt_kind(nt, k);
+  if (kk == NK_ClassVariableOperatorWriteNode || kk == NK_ClassVariableAndWriteNode || kk == NK_ClassVariableOrWriteNode)
+    return nt_str(nt, k, "name");
+  /* an access two holders may overtake asks both holders' flags */
+  if (nt_is_cvar_kind(kk)) return nt_int(nt, k, "cvo_front", 0) ? nt_str(nt, k, "name") : NULL;
+  if (kk == NK_DefinedNode) {
+    int v = nt_ref(nt, k, "value");
+    return nt_kind(nt, v) == NK_ClassVariableReadNode ? nt_str(nt, v, "name") : NULL;
+  }
+  if (kk != NK_CallNode || !is_cvar_reflection_name(nt_str(nt, k, "name")) || is_cvar_set_name(nt_str(nt, k, "name"))) return NULL;
+  int an = 0; int aa = nt_ref(nt, k, "arguments");
+  const int *av = aa >= 0 ? nt_arr(nt, aa, "arguments", &an) : NULL;
+  if (an < 1) return NULL;
+  NodeKind ak = nt_kind(nt, av[0]);
+  return ak == NK_SymbolNode ? nt_str(nt, av[0], "value") : ak == NK_StringNode ? nt_str(nt, av[0], "content") : cvar_probed_any;
+}
 int cvar_defined_probed(Compiler *c, const char *nm) {
+  /* the names asked about, sorted: read once, until the table changes */
+  static const char **names;
+  static int n, cap, k_count, any;
+  static const NodeTable *k_nt;
+  static NtStamp k_st;
+  static unsigned long k_edits;
   const NodeTable *nt = c->nt;
   if (!nm) return 0;
-  if (cvar_may_be_unset(c, nm)) return 1;
+  if (cvar_may_be_missing(c, nm)) return 1;   /* (one updated in place is among the names asked about) */
   /* (class_variables lists the ones set) */
   if (an_calls_named_first(c, "class_variables") >= 0) return 1;
-  for (int k = 0; k < nt->count; k++) {
-    NodeKind kk = nt_kind(nt, k);
-    if (kk == NK_NONE) continue;
-    /* an access two holders may overtake asks both holders' flags */
-    if (nt_is_cvar_kind(kk)) {
-      if (nt_int(nt, k, "cvo_front", 0) && sp_streq(nt_str(nt, k, "name"), nm)) return 1;
-      continue;
+  if (k_nt != nt || k_count != nt->count || k_edits != nt->edits || !nt_stamp_holds(nt, k_st, 0)) {
+    n = any = 0;
+    for (int k = 0; k < nt->count; k++) {
+      const char *s = cvar_probed_at(nt, k);
+      if (!s) continue;
+      if (s == cvar_probed_any) any = 1;
+      if (n == cap) {
+        cap = cap ? cap * 2 : 16;
+        names = sp_xrealloc(names, sizeof *names * (size_t)cap);
+      }
+      names[n++] = s;
     }
-    if (kk == NK_DefinedNode) {
-      int v = nt_ref(nt, k, "value");
-      NodeKind vk = nt_kind(nt, v);
-      if (vk == NK_ClassVariableReadNode && nt_str(nt, v, "name") &&
-          sp_streq(nt_str(nt, v, "name"), nm)) return 1;
-    }
-    else if (kk == NK_CallNode && is_cvar_reflection_name(nt_str(nt, k, "name")) &&
-             !is_cvar_set_name(nt_str(nt, k, "name"))) {
-      int an = 0; int aa = nt_ref(nt, k, "arguments");
-      const int *av = aa >= 0 ? nt_arr(nt, aa, "arguments", &an) : NULL;
-      if (an < 1) continue;
-      /* (a computed name may be any of them) */
-      if (nt_kind(nt, av[0]) != NK_SymbolNode && nt_kind(nt, av[0]) != NK_StringNode) return 1;
-      const char *at = nt_type(nt, av[0]);
-      NodeKind ak = nt_kind(nt, av[0]);
-      const char *s = !at ? NULL : ak == NK_SymbolNode ? nt_str(nt, av[0], "value")
-                    : ak == NK_StringNode ? nt_str(nt, av[0], "content") : NULL;
-      if (s && sp_streq(s, nm)) return 1;
-    }
+    if (n > 1) qsort(names, (size_t)n, sizeof *names, probed_name_cmp);
+    k_nt = nt; k_count = nt->count; k_edits = nt->edits; k_st = nt_stamp(nt);
   }
-  return 0;
+  return any || (n > 0 && bsearch(&nm, names, (size_t)n, sizeof *names, probed_name_cmp) != NULL);
 }
 
 /* May a read of `nm` find it unset: no class body surely assigns it, or a
@@ -3286,9 +3298,22 @@ void emit_block_locals_reset(Compiler *c, int blk, Buf *b, int indent) {
    _ixk the position in the walk (0 for the first). obj is the object. */
 void emit_ivar_order_open(Compiler *c, int cid, const char *obj, Buf *b) {
   ClassInfo *ci = &c->classes[cid];
+  /* (a class no object of which can exist has no such functions: its listing walks nothing) */
+  if (!ivar_order_fns_emitted(c, cid)) {
+    buf_printf(b, "{ int _ixv[1] = { 0 }; int _ixn = 0; (void)(%s); "
+                  "for (int _ixk = 0; _ixk < _ixn; _ixk++) switch (_ixv[_ixk]) { ", obj);
+    return;
+  }
   buf_printf(b, "{ int _ixv[%d]; int _ixn = sp_%s_ivar_order(%s, _ixv); "
                 "for (int _ixk = 0; _ixk < _ixn; _ixk++) switch (_ixv[_ixk]) { ",
              ci->nivars > 0 ? ci->nivars : 1, ci->c_name, obj);
+}
+/* A ranked class's order and renumbering functions are emitted only where an
+   object of it may exist: of its own (class_has_ctor), or of a descendant,
+   which the methods it inherits read through the class's own type. */
+int ivar_order_fns_emitted(Compiler *c, int cid) {
+  const ClassInfo *ci = &c->classes[cid];
+  return ivar_order(c, cid) == IVAR_ORD_RANKS && (class_has_ctor(ci) || ci->inst_below);
 }
 void emit_ivar_order_close(Buf *b) {
   buf_puts(b, "} }");
@@ -5372,9 +5397,7 @@ void emit_text_conversion(Compiler *c, int node, Repr source, Repr dest, int how
     int t = ++g_tmp;
     const char *ct = from == TY_INT_ARRAY ? "sp_IntArray *"
                    : from == TY_FLOAT_ARRAY ? "sp_FloatArray *" : "sp_StrArray *";
-    const char *fn = from == TY_INT_ARRAY ? "sp_PolyArray_from_int_array"
-                   : from == TY_FLOAT_ARRAY ? "sp_PolyArray_from_float_array"
-                                            : "sp_PolyArray_from_str_array";
+    const char *fn = repr_array_widen_fn(from);
     buf_printf(b, "({ %s _t%d = (%s); _t%d ? %s(_t%d) : NULL; })", ct, t, text, t, fn, t);
     RCCT(CF_ARRAY_WIDEN);
     return;
@@ -6094,7 +6117,7 @@ static int body_is_call_on_raise(Compiler *c, int mi) {
 }
 
 /* Does a class below mi's own define `nm`, which a self call in mi's class may dispatch to? */
-static int overridden_below(Compiler *c, int id, int mi, const char *nm) {
+int overridden_below(Compiler *c, int id, int mi, const char *nm) {
   int owner = c->scopes[mi].class_id;
   if (owner < 0) return 0;
   for (int ci = 0; ci < c->nclasses; ci++) {
@@ -8036,6 +8059,9 @@ static int tmc_includes(const Compiler *c, int k, int mod) {
       if (mx[i].kind != LR_INCLUDE && mx[i].kind != LR_PREPEND) continue;
       int x = elab_mixin_module((Compiler *)c, &mx[i]);
       int nsure = csure && mx[i].applied && !mx[i].cond && !mx[i].may && !mx[i].unplaced;
+      /* (a builtin class's reopening that may not run: the class is there either way) */
+      if (nsure && c->classes[cur].name && is_builtin_reopen_name(c->classes[cur].name) && elab_point_may((Compiler *)c, mx[i].node))
+        nsure = 0;
       if (x == mod) {
         if (nsure) { definite = 1; break; }
         uncertain = 1;
@@ -8107,6 +8133,49 @@ static int tmc_prog_module_in_builtin(Compiler *c, const char *self_cls, int mod
   }
   return uncertain ? -1 : 0;
 }
+/* Does class k mix in program module mod only through its prepends (the record's, or analysis's where the record
+   does not hold the mixin)? 1 also where the record may not have run the mixin. */
+static int class_prepends_module(Compiler *c, int k, int mod) {
+  int nmx = 0;
+  const LrMixin *mx = elab_class_mixins(c, k, &nmx);
+  for (int i = 0; i < nmx; i++) {
+    if (mx[i].kind != LR_PREPEND) continue;
+    int x = elab_mixin_module(c, &mx[i]);
+    if (x < 0 || x >= c->nclasses || x == mod || tmc_includes(c, x, mod) != 0) return 1;
+  }
+  const ClassInfo *ci = &c->classes[k];
+  for (int i = 0; i < ci->nprepended_mods; i++) {
+    int x = ci->prepended_mods[i];
+    if (x < 0 || x >= c->nclasses || x == mod || tmc_includes(c, x, mod) != 0) return 1;
+  }
+  return 0;
+}
+/* See codegen_internal.h. */
+int module_on_class_object_path(Compiler *c, int mod, int object_own, int module_recv) {
+  if (mod < 0 || mod >= c->nclasses || !comp_class_is_module(c, &c->classes[mod])) return 0;
+  int maybe = 0;
+  for (int k = 0; k < c->nclasses; k++) {
+    const char *n = c->classes[k].name;
+    /* (Class's reopening is a module of its own, CLASS_REOPEN_NAME) */
+    int creo = k == comp_core_class(c, CORE_CLASS_REOPEN);
+    if (!n || (!creo && builtin_class_id(n) == 0 && !class_is_builtin_class_reopen(c, k))) continue;
+    int inc = tmc_includes(c, k, mod);
+    if (inc == 0) continue;
+    int slot = creo ? CORE_CLASS_REOPEN : c->classes[k].core_slot;
+    /* (a builtin no class object descends from, String or Array, is off the path) */
+    int on = 0;
+    if (slot == CORE_OBJECT) on = !object_own || class_prepends_module(c, k, mod);
+    else if (slot == CORE_KERNEL || slot == CORE_BASIC_OBJECT) on = !object_own;
+    /* (a module is no instance of Class) */
+    else if ((slot == CORE_CLASS || slot == CORE_CLASS_REOPEN) && module_recv) continue;
+    else on = slot < 0 || slot == CORE_CLASS || slot == CORE_MODULE || slot == CORE_CLASS_REOPEN;
+    /* (a mixin into Class under a condition, `class Class; include Q if ...; end`, may not run: 2, unless another
+       one places it. Under a condition into Object, Kernel or Module it counts as run, as before) */
+    if (on && (inc > 0 || (slot != CORE_CLASS && slot != CORE_CLASS_REOPEN))) return 1;
+    if (on) maybe = 1;
+  }
+  return maybe ? 2 : 0;
+}
 /* Is program module `mod` mixed into some builtin class (or builtin
    module) by a reopening of it, directly or through another module? */
 int builtin_reopen_includes_module(Compiler *c, int mod) {
@@ -8118,34 +8187,31 @@ int builtin_reopen_includes_module(Compiler *c, int mod) {
   }
   return 0;
 }
-/* Does module `em` reach `mod` through any chain of included or prepended
-   modules (cycle-safe, no fixed depth cap)? */
-static int mod_closure_reaches(Compiler *c, int em, int mod) {
-  if (em < 0 || em >= c->nclasses || mod < 0 || mod >= c->nclasses) return 0;
-  if (em == mod) return 1;
-  unsigned char *seen = sp_xcalloc((size_t)c->nclasses, 1);
-  int *stk = sp_xmalloc(sizeof(int) * (size_t)c->nclasses);
-  int top = 0, hit = 0;
-  seen[em] = 1;
-  stk[top++] = em;
-  while (top > 0) {
-    int cur = stk[--top];
-    const ClassInfo *km = &c->classes[cur];
-    for (int i = 0; i < km->nincluded_mods; i++) {
-      int sub = km->included_mods[i];
-      if (sub == mod) { hit = 1; goto done; }
-      if (sub >= 0 && sub < c->nclasses && !seen[sub]) { seen[sub] = 1; stk[top++] = sub; }
-    }
-    for (int i = 0; i < km->nprepended_mods; i++) {
-      int sub = km->prepended_mods[i];
-      if (sub == mod) { hit = 1; goto done; }
-      if (sub >= 0 && sub < c->nclasses && !seen[sub]) { seen[sub] = 1; stk[top++] = sub; }
-    }
+/* The ancestry cell a call's include or prepend writes, 0 for none. Once the load's mixins ran (sp_anc_left is 0) one
+   that a hook asks about is as good as fixed: g_anc_form 1 leaves such a cell out, 2 is the form for the load itself. */
+static int g_anc_form;
+static int module_has_load_mixin(Compiler *c, int mod);
+static int mixin_open_cell(Compiler *c, const LrMixin *m) {
+  int cell = m->node >= 0 ? (int)nt_int(c->nt, m->node, "mixin_anc_cell", 0) : 0;
+  return cell && g_anc_form == 1 && nt_int(c->nt, m->node, "mixin_anc_load", 0) ? 0 : cell;
+}
+/* A test of a value against module mod, written by emit(ud): where a mixin of the load brings mod, the fixed test behind
+   the load's count, the cells' ahead of it. 0 where one form does (the caller writes it). */
+int emit_anc_forms(Compiler *c, int mod, int (*emit)(Compiler *, void *, Buf *), void *ud, Buf *b, int *wrote) {
+  if (g_anc_form || !module_has_guarded_mixin(c, mod) || !module_has_load_mixin(c, mod)) return 0;
+  Buf t = {0};
+  g_anc_form = 1;
+  int ok = emit(c, ud, &t);
+  g_anc_form = 2;
+  if (ok) {
+    buf_printf(b, "(SP_LIKELY(!sp_anc_left) ? (%s) : (", t.p ? t.p : "0");
+    ok = emit(c, ud, b);
+    buf_puts(b, "))");
   }
-done:
-  free(seen);
-  free(stk);
-  return hit;
+  g_anc_form = 0;
+  free(t.p);
+  *wrote = ok;
+  return 1;
 }
 /* Is program module `mod` brought into any class by a guarded (conditional or
    method-body) include or prepend (with a mixin_anc_cell)? */
@@ -8157,10 +8223,38 @@ int module_has_guarded_mixin(Compiler *c, int mod) {
     const LrMixin *mx = elab_class_mixins(c, ci, &nmx);
     for (int i = 0; i < nmx; i++) {
       if (mx[i].kind != LR_INCLUDE && mx[i].kind != LR_PREPEND) continue;
-      if (mx[i].node < 0 || !nt_int(c->nt, mx[i].node, "mixin_anc_cell", 0)) continue;
+      if (!mixin_open_cell(c, &mx[i])) continue;
       int em = elab_mixin_module(c, &mx[i]);
-      if (em >= 0 && mod_closure_reaches(c, em, mod)) return 1;
+      if (em >= 0 && cplan_mod_reaches(c, em, mod)) return 1;
     }
+  }
+  return 0;
+}
+/* ...by one of the load's ("mixin_anc_load")? */
+static int module_has_load_mixin(Compiler *c, int mod) {
+  for (int ci = 0; ci < c->nclasses; ci++) {
+    int nmx = 0;
+    const LrMixin *mx = elab_class_mixins(c, ci, &nmx);
+    for (int i = 0; i < nmx; i++) {
+      if (mx[i].node < 0 || (mx[i].kind != LR_INCLUDE && mx[i].kind != LR_PREPEND) || !nt_int(c->nt, mx[i].node, "mixin_anc_load", 0)) continue;
+      int em = elab_mixin_module(c, &mx[i]);
+      if (em >= 0 && cplan_mod_reaches(c, em, mod)) return 1;
+    }
+  }
+  return 0;
+}
+/* ...into class k, or a superclass, so that whether an instance of k is one of `mod` is the run's to tell? */
+int class_module_guarded(Compiler *c, int k, int mod) {
+  if (!c->n_prepend_cells || !comp_class_is_module(c, &c->classes[mod])) return 0;
+  for (int p = k, d = 0; p >= 0 && p < c->nclasses && d < c->nclasses; p = c->classes[p].parent, d++) {
+    int nmx = 0;
+    const LrMixin *mx = elab_class_mixins(c, p, &nmx);
+    for (int i = 0; i < nmx; i++) {
+      if ((mx[i].kind != LR_INCLUDE && mx[i].kind != LR_PREPEND) || !mixin_open_cell(c, &mx[i])) continue;
+      int em = elab_mixin_module(c, &mx[i]);
+      if (em >= 0 && cplan_mod_reaches(c, em, mod)) return 1;
+    }
+    if (p == c->classes[p].parent) break;
   }
   return 0;
 }
@@ -8829,6 +8923,15 @@ int scope_refuses_keywords(Compiler *c, const Scope *m) {
    time spells the same through sp_raise_kw_error. */
 void kw_error_message(char *out, size_t n, const char *kind, int count, const char *names) {
   snprintf(out, n, "%s keyword%s: %s", kind, count > 1 ? "s" : "", names);
+}
+/* Is the Symbol key of element `at` of the n keyword elements ELS given again by a later one? (the last one stands) */
+int kw_key_again(const NodeTable *nt, const int *els, int at, int n) {
+  const char *kn = nt_str(nt, nt_ref(nt, els[at], "key"), "value");
+  for (int i = at + 1; kn && i < n; i++) {
+    int key = nt_kind(nt, els[i]) == NK_AssocNode ? nt_ref(nt, els[i], "key") : -1;
+    if (key >= 0 && nt_kind(nt, key) == NK_SymbolNode && sp_streq(nt_str(nt, key, "value"), kn)) return 1;
+  }
+  return 0;
 }
 /* Appends one name, already inspected, to such a list. */
 void kw_names_add(char *list, size_t n, int *count, const char *inspected) {
@@ -9647,7 +9750,13 @@ void emit_oint_expr(Compiler *c, int node, TyKind t, Buf *b) {
     free(pb.p);
     return;
   }
-  buf_printf(b, "%s(", oint_of(t)); emit_expr(c, node, b); buf_puts(b, ")");
+  Buf pv = {0};
+  emit_expr(c, node, &pv);
+  /* (a block that reads a constant defined nowhere raises there, and the C value of the raise is a Class) */
+  const char *pt = pv.p ? pv.p : "0";
+  if (k == NK_YieldNode && text_diverges(pt)) buf_printf(b, "((void)(%s), %s)", pt, oint_nil(t));
+  else buf_printf(b, "%s(%s)", oint_of(t), pt);
+  free(pv.p);
 }
 
 /* The statements of parentheses `id` stands for, the last of them the

@@ -5343,6 +5343,38 @@ static int sp_names_literal(const pm_node_t *n, const char *text) {
   return s && pm_string_length(s) == strlen(text) && !memcmp(pm_string_source(s), text, strlen(text));
 }
 
+/* A constant held as a value, not read for a call or a path under it
+   (`Psych` passed on, `include Psych`, `m = YAML`): a v: fact, for an
+   add-on that loads when the program may reach its methods through the
+   module (sp_entry_visit's names do not say how). */
+static void sp_names_const_value(SpNamesWalk *w, const pm_node_t *v) {
+  char path[256];
+  if (v && sp_names_path(w->p, v, path, sizeof path)) sp_names_add(w->s, "v:", path, strlen(path));
+}
+
+/* A call on a constant (`Psych.parse`): an r: fact of the path and the
+   name, "r:Psych.parse", beside the plain m: one; each constant among its
+   arguments is a value (sp_names_const_value). */
+static void sp_names_const_call(SpNamesWalk *w, const pm_call_node_t *c) {
+  char path[256];
+  const pm_node_t *r = c->receiver;
+  if (r && sp_names_path(w->p, r, path, sizeof path)) {
+    const pm_constant_t *nm = sp_pm_constant(w->p, c->name);
+    size_t at = strlen(path);
+    if (at + nm->length + 2 <= sizeof path) {
+      path[at] = '.';
+      memcpy(path + at + 1, nm->start, nm->length);
+      sp_names_add(w->s, "r:", path, at + 1 + nm->length);
+    }
+  }
+  if (c->arguments)
+    for (size_t i = 0; i < c->arguments->arguments.size; i++) {
+      const pm_node_t *a = c->arguments->arguments.nodes[i];
+      if (PM_NODE_TYPE(a) == PM_SPLAT_NODE) a = ((const pm_splat_node_t *)a)->expression;
+      sp_names_const_value(w, a);
+    }
+}
+
 /* `const_set(:Ruby, x)` assigns it as `Ruby = x` does, also through send. */
 static void sp_names_ruby_const_set(SpNamesWalk *w, const pm_call_node_t *cn) {
   if (!cn->arguments) return;
@@ -5400,6 +5432,7 @@ static bool sp_names_visit(const pm_node_t *n, void *data) {
       const pm_constant_t *nm = sp_pm_constant(w->p, cn->name);
       sp_names_ruby_const_set(w, cn);
       sp_names_detailed_message_call(w, cn);
+      sp_names_const_call(w, cn);
       if (cn->receiver && PM_NODE_TYPE(cn->receiver) == PM_CONSTANT_READ_NODE && cn->arguments &&
           cn->arguments->arguments.size >= 1 && nm->length == 3 && !memcmp(nm->start, "new", 3)) {
         const pm_constant_t *rc = sp_pm_constant(w->p, ((const pm_constant_read_node_t *)cn->receiver)->name);
@@ -5547,8 +5580,15 @@ static bool sp_names_visit(const pm_node_t *n, void *data) {
       w->def = was;
       return false;
     }
+    case PM_LOCAL_VARIABLE_WRITE_NODE: sp_names_const_value(w, ((const pm_local_variable_write_node_t *)n)->value); break;
+    case PM_INSTANCE_VARIABLE_WRITE_NODE: sp_names_const_value(w, ((const pm_instance_variable_write_node_t *)n)->value); break;
+    case PM_GLOBAL_VARIABLE_WRITE_NODE: sp_names_const_value(w, ((const pm_global_variable_write_node_t *)n)->value); break;
+    case PM_CLASS_VARIABLE_WRITE_NODE: sp_names_const_value(w, ((const pm_class_variable_write_node_t *)n)->value); break;
     default: break;
   }
+  /* (a library's `YAML = Psych` is no use of the module by the program) */
+  if (PM_NODE_TYPE(n) == PM_CONSTANT_WRITE_NODE && sp_names_program_file)
+    sp_names_const_value(w, ((const pm_constant_write_node_t *)n)->value);
   return true;
 }
 
@@ -5656,6 +5696,7 @@ typedef struct {
   char path[1024];     /* its file */
   int tier;            /* sp_lib_lookup's (SP_LIB_PACKAGE for an add-on) */
   const char *rides;   /* an add-on: the require that makes it available ("time") */
+  const char *package; /* ... and the package whose file answers that require, or NULL (sp_bundled_parts) */
   SpNames entry;       /* dynamically scanned entry names (fallback only) */
   const char *const *static_entry;   /* pre-generated entry names from boot_tables.inc */
   int static_entry_n;
@@ -7423,15 +7464,41 @@ static int sp_edge_native_require(const SpLoadEdge *e, const char *feature) {
          (!e->name[fl] || strcmp(e->name + fl, ".rb") == 0);
 }
 
+/* Is edge `e` a plain require of `feature` that a pre-installed package's
+   file answers ("psych")? Its file, or -1. */
+static int sp_edge_package_require(SpLoadGraph *g, const SpLoadEdge *e, const char *feature) {
+  size_t fl = strlen(feature);
+  if (e->how != SP_LOAD_FILE || !e->plain || e->to < 0 || strncmp(e->name, feature, fl) != 0 ||
+      (e->name[fl] && strcmp(e->name + fl, ".rb") != 0) || sp_load_tier(g, e->to) != SP_LIB_PACKAGE)
+    return -1;
+  return e->to;
+}
+
 /* Add-on `b` loads with the require that makes it available: each
    `require "<rides>"` edge, the runtime's native one until now, resolves to
    the add-on's file instead, and its LoadNode takes that when its file is
-   flattened. */
+   flattened. Where a package's file answers the require, every edge to
+   that file takes the add-on's instead, which requires the file itself
+   (the add-on's own edges are read after this). */
 static void sp_graph_addon_load(SpLoadGraph *g, const SpBootLib *b) {
+  int ridden = -1;
+  char rp[1024];
+  if (b->package && sp_package_file(g->lib_dir, b->package, b->rides, rp, sizeof rp)) {
+    /* (the package's own file: another add-on of it may already stand
+       between the requires and the file, and then this one goes between
+       that add-on and the file) */
+    char *canon = sp_canonical_path(rp);
+    for (int i = 0; i < g->nfile && ridden < 0; i++) if (!strcmp(g->file[i], canon)) ridden = i;
+    free(canon);
+  }
   int to = sp_load_file(g, b->path);
   sp_load_set_tier(g, to, b->tier);
   for (int i = 0; i < g->nedge; i++)
-    if (sp_edge_native_require(&g->edge[i], b->rides)) { g->edge[i].how = SP_LOAD_FILE; g->edge[i].to = to; }
+    if (sp_edge_native_require(&g->edge[i], b->rides) ||
+        (ridden >= 0 && g->edge[i].how == SP_LOAD_FILE && g->edge[i].to == ridden)) {
+      g->edge[i].how = SP_LOAD_FILE;
+      g->edge[i].to = to;
+    }
 }
 
 /* Do two String or Symbol literals of the program spell name when joined (a head and a tail, each one literal)? */
@@ -7455,8 +7522,11 @@ static int sp_names_split_spelled(SpNames *facts, const char *name) {
 static int sp_boot_lib_named(SpNames *facts, SpBootLib *b, int dyn) {
   const char *const *ev = b->static_entry ? b->static_entry : (const char *const *)b->entry.v;
   int en = b->static_entry ? b->static_entry_n : b->entry.n;
+  /* a "!" name keeps it out when the program has that fact (sp_bundled_parts) */
+  for (int i = 0; i < en; i++) if (ev[i][0] == '!' && sp_names_has(facts, ev[i] + 1)) return 0;
   for (int i = 0; i < en; i++) {
     const char *e = ev[i];
+    if (e[0] == '!') continue;
     if (sp_names_has(facts, e)) return 1;
     if (!strcmp(e, "u:Queue") && sp_names_queue_alias_subclassed(facts)) return 1;
     if (dyn && e[0] != 'l') {
@@ -7469,6 +7539,64 @@ static int sp_boot_lib_named(SpNames *facts, SpBootLib *b, int dyn) {
     }
   }
   return 0;
+}
+
+/* ---- The parts of the bundled packages a program gets by what it writes ----
+ * A file of a pre-installed package that loads when the program writes one
+ * of its names (the facts of sp_names_visit). With `rides`, it is an add-on
+ * of that require, which the package's own file answers: it loads only in a
+ * program that makes the require, between the require and the file. Without,
+ * it loads as the libraries CRuby has at boot do. A name that begins with
+ * "!" keeps it out when the program has that fact. The table is the
+ * compiler's, for its own packages: a package a user writes has no row. */
+static const char *const sp_part_psych_nodes[] = {
+  "c:Psych::Nodes", "c:Psych::TreeBuilder", "c:Psych::Handler", "c:Psych::Handlers", "c:Psych::Parser",
+  "c:YAML::Nodes", "c:YAML::TreeBuilder", "c:YAML::Handler", "c:YAML::Handlers", "c:YAML::Parser",
+  "r:Psych.parse", "r:Psych.parse_stream", "r:Psych.parse_file", "r:Psych.parser",
+  "r:YAML.parse", "r:YAML.parse_stream", "r:YAML.parse_file", "r:YAML.parser",
+  /* (and what may reach them by a name only the run knows, or through the module held) */
+  "r:Psych.send", "r:Psych.public_send", "r:Psych.__send__", "r:Psych.method", "r:Psych.public_method",
+  "r:Psych.singleton_method", "r:Psych.respond_to?", "r:Psych.const_get", "r:Psych.constants",
+  "r:Psych.methods", "r:Psych.singleton_methods", "v:Psych",
+  "r:YAML.send", "r:YAML.public_send", "r:YAML.__send__", "r:YAML.method", "r:YAML.public_method",
+  "r:YAML.singleton_method", "r:YAML.respond_to?", "r:YAML.const_get", "r:YAML.constants", "r:YAML.methods",
+  "r:YAML.singleton_methods", "v:YAML",
+  NULL
+};
+/* (tokenize's Date needs the date package, which is large: apart from the rest) */
+static const char *const sp_part_psych_scalar_scanner[] = {
+  "c:Psych::ScalarScanner", "c:Psych::ClassLoader", "c:YAML::ScalarScanner", "c:YAML::ClassLoader",
+  /* (and what may reach them by a name only the run knows, or through the module held) */
+  "r:Psych.send", "r:Psych.public_send", "r:Psych.__send__", "r:Psych.method", "r:Psych.public_method",
+  "r:Psych.singleton_method", "r:Psych.respond_to?", "r:Psych.const_get", "r:Psych.constants",
+  "r:Psych.methods", "r:Psych.singleton_methods", "v:Psych",
+  "r:YAML.send", "r:YAML.public_send", "r:YAML.__send__", "r:YAML.method", "r:YAML.public_method",
+  "r:YAML.singleton_method", "r:YAML.respond_to?", "r:YAML.const_get", "r:YAML.constants", "r:YAML.methods",
+  "r:YAML.singleton_methods", "v:YAML",
+  NULL
+};
+typedef struct {
+  const char *lib;      /* its file, packages/<package>/<lib>.rb */
+  const char *package;
+  const char *rides;    /* the require it is an add-on of, or NULL */
+  const char *const *names;
+} SpBundledPart;
+static const SpBundledPart sp_bundled_parts[] = {
+  { "psych_nodes", "psych", "psych", sp_part_psych_nodes },
+  { "psych_scalar_scanner", "psych", "psych", sp_part_psych_scalar_scanner },
+};
+#define SP_BUNDLED_PARTS_N ((int)(sizeof sp_bundled_parts / sizeof sp_bundled_parts[0]))
+
+/* Part p's slot in libs, its names the table's */
+static int sp_bundled_part_slot(SpLoadGraph *g, const SpBundledPart *p, SpBootLib *b) {
+  memset(b, 0, sizeof *b);
+  snprintf(b->lib, sizeof b->lib, "%s", p->lib);
+  b->rides = p->rides;
+  b->package = p->package;
+  b->tier = SP_LIB_PACKAGE;
+  b->static_entry = p->names;
+  while (p->names[b->static_entry_n]) b->static_entry_n++;
+  return sp_package_file(g->lib_dir, p->package, p->lib, b->path, sizeof b->path);
 }
 
 /* The libraries the program uses that CRuby has loaded before it starts
@@ -7526,6 +7654,10 @@ static int sp_graph_boot(SpLoadGraph *g, const char *source_file, SpNames *facts
     if (sp_boot_lib_find(g, pf->feature, b) && sp_boot_lib_read(b)) nlib++;
     else sp_names_free(&b->entry);
   }
+  for (int i = 0; i < SP_BUNDLED_PARTS_N; i++) {
+    if (sp_bundled_parts[i].rides) continue;
+    if (sp_bundled_part_slot(g, &sp_bundled_parts[i], sp_boot_lib_slot(&libs, nlib, &cap))) nlib++;
+  }
   int ok = 1;
   for (int changed = 1; changed && ok; ) {
     changed = 0;
@@ -7544,6 +7676,15 @@ static int sp_graph_boot(SpLoadGraph *g, const char *source_file, SpNames *facts
       b->tier = SP_LIB_PACKAGE;
       if (sp_package_file(g->lib_dir, pf->package, pf->feature, b->path, sizeof b->path) && sp_boot_lib_read(b)) nlib++;
       else sp_names_free(&b->entry);
+    }
+    for (int i = 0; i < SP_BUNDLED_PARTS_N; i++) {
+      const SpBundledPart *p = &sp_bundled_parts[i];
+      if (!p->rides) continue;
+      int offered = 0, required = 0;
+      for (int k = 0; k < nlib && !offered; k++) offered = !strcmp(libs[k].lib, p->lib);
+      for (int e = 0; e < g->nedge && !offered && !required; e++) required = sp_edge_package_require(g, &g->edge[e], p->rides) >= 0;
+      if (offered || !required) continue;
+      if (sp_bundled_part_slot(g, p, sp_boot_lib_slot(&libs, nlib, &cap))) nlib++;
     }
     int dyn = sp_names_has(facts, "dyn");
     for (int i = 0; i < nlib && ok; i++) {
@@ -7979,6 +8120,8 @@ static struct {
   int text_open, text_mix;                 /* an evaluated text takes a statement from a value; a literal holds one that mixes in */
   SpAuBody *top; int ntop;                 /* each file's top-level code */
   SpSymId *target; int ntarget, ctarget;   /* the names registered at file level */
+  SpSymId *target_owner; int ctarget_owner;   /* ... and the module each is registered on, its last name ("Object" on
+                                                 main), SP_AU_OWNER_ANY for more than one or one not known */
   SpAuReachOf *ro;
   SpAuPlace *place; int nplace, cplace;
   SpAuStmt *stmt; int nstmt, cstmt;        /* the statements asked so far in the file at hand, by address (sp_au_stmt_kept) */
@@ -7986,7 +8129,9 @@ static struct {
 } g_aur;
 typedef struct { SpAuBody *into; int meth; const pm_node_t *skip; int probe; int closed; /* in a class or module of the program's own */
   SpSymId self, own; unsigned char ok;   /* the class or module self is, 0 not told; the owner of a def here, or in a def the def's */
-  const pm_def_node_t *def; } SpAuWalk;
+  const pm_def_node_t *def;
+  int nest; } SpAuWalk;   /* nest: the class and module bodies around, in the file (a header at 0 opens Object's constant) */
+#define SP_AU_OWNER_ANY ((SpSymId)-1)
 
 static SpSymId sp_au_sym(pm_constant_id_t id) {
   const pm_constant_t *c = sp_pm_constant(g_parser, id);
@@ -8055,6 +8200,15 @@ static void sp_au_body_name(SpAuBody *b, SpSymId s) {
   }
 }
 static void sp_au_body_const(SpAuBody *b, pm_constant_id_t id) { sp_au_body_name(b, sp_au_sym(id)); }
+/* Name s as a class or module header in module `in` (its last name) opens
+   it: a target registered on that module, or on one not known */
+static void sp_au_body_header_name(SpAuBody *b, SpSymId s, SpSymId in) {
+  for (int t = 0; t < g_aur.ntarget; t++)
+    if (g_aur.target[t] == s) {
+      if (g_aur.target_owner[t] == SP_AU_OWNER_ANY || g_aur.target_owner[t] == in) sp_au_body_name(b, s);
+      return;
+    }
+}
 static SpSymId sp_au_lit_sym(const pm_node_t *n) {
   const pm_string_t *u = NULL;
   if (n && PM_NODE_TYPE(n) == PM_SYMBOL_NODE) u = &((const pm_symbol_node_t *)n)->unescaped;
@@ -8323,6 +8477,7 @@ static bool sp_au_reach_visit(const pm_node_t *node, void *data) {
       SpAuWalk in = *w;
       if (w->def) { in.self = in.own = 0; in.ok = AU_OWN_ANY; in.def = NULL; }
       else sp_au_enter(&in, node);
+      in.nest++;
       pm_visit_node(sc->expression, sp_au_reach_visit, w);
       if (sc->body && sc->body != w->skip) pm_visit_node(sc->body, sp_au_reach_visit, &in);
       return false;
@@ -8361,10 +8516,16 @@ static bool sp_au_reach_visit(const pm_node_t *node, void *data) {
         if (sup) sp_au_body_call(b, sp_au_sym_s("inherited"));   /* (Class has one: no method_missing takes it) */
       }
       else { path = ((const pm_module_node_t *)node)->constant_path; body = ((const pm_module_node_t *)node)->body; }
-      pm_visit_node(path, sp_au_reach_visit, w);
+      /* (a bare name opens the constant of the module the header stands in,
+         Object's at a file's top level: it reaches no autoload another
+         module registered for its own constant of the name) */
+      if (PM_NODE_TYPE(path) == PM_CONSTANT_READ_NODE && (!w->nest || w->self))
+        sp_au_body_header_name(b, sp_au_sym(((const pm_constant_read_node_t *)path)->name), w->nest ? w->self : sp_au_sym_s("Object"));
+      else pm_visit_node(path, sp_au_reach_visit, w);
       if (sup) pm_visit_node(sup, sp_au_reach_visit, w);
       if (body && body != w->skip) {
         SpAuWalk in = *w;
+        in.nest++;
         in.closed = !sp_au_builtin_owner(path);
         sp_au_enter(&in, node);
         in.def = NULL;
@@ -8634,7 +8795,7 @@ static void sp_au_stmt_read(SpAuBody *b, const pm_node_t *stmt, const pm_node_t 
   SpAuWalk w = { b, -1, skip, 1, 0, 0, 0, AU_OWN_ANY, NULL };
   for (int k = 0; k < depth; k++) {
     pm_node_type_t t = PM_NODE_TYPE(stack[k]);
-    if (t == PM_CLASS_NODE || t == PM_MODULE_NODE || t == PM_SINGLETON_CLASS_NODE) sp_au_enter(&w, stack[k]);
+    if (t == PM_CLASS_NODE || t == PM_MODULE_NODE || t == PM_SINGLETON_CLASS_NODE) { sp_au_enter(&w, stack[k]); w.nest++; }
     else if (t == PM_BLOCK_NODE || t == PM_LAMBDA_NODE || t == PM_DEF_NODE) { w.self = w.own = 0; w.ok = AU_OWN_ANY; }
   }
   pm_visit_node(stmt, sp_au_reach_visit, &w);
@@ -8772,7 +8933,17 @@ static void sp_au_place_sites(SpLoadGraph *g) {
       SpSymId s = nt_sym_intern(out_nt, st->au_name, strlen(st->au_name));
       int t = 0;
       while (t < g_aur.ntarget && g_aur.target[t] != s) t++;
-      if (t == g_aur.ntarget) { SP_VEC_ENSURE(g_aur.target, g_aur.ctarget, g_aur.ntarget + 1, 8); g_aur.target[g_aur.ntarget++] = s; }
+      /* (the module it is registered on: main's is Object's, a module's own in its body or on its constant) */
+      const SpAuSelf *o = &st->au_self;
+      SpSymId owner = o->kind == AU_SELF_MAIN ? sp_au_sym_s("Object")
+                    : (o->kind == AU_SELF_MOD || o->kind == AU_SELF_CONST) && o->name ? sp_au_sym_s(o->name) : SP_AU_OWNER_ANY;
+      if (t == g_aur.ntarget) {
+        SP_VEC_ENSURE(g_aur.target, g_aur.ctarget, g_aur.ntarget + 1, 8);
+        SP_VEC_ENSURE(g_aur.target_owner, g_aur.ctarget_owner, g_aur.ntarget + 1, 8);
+        g_aur.target_owner[g_aur.ntarget] = owner;
+        g_aur.target[g_aur.ntarget++] = s;
+      }
+      else if (g_aur.target_owner[t] != owner) g_aur.target_owner[t] = SP_AU_OWNER_ANY;
     }
   }
   if (!g_aur.ntarget) return;
@@ -8900,7 +9071,7 @@ static void sp_au_place_sites(SpLoadGraph *g) {
   g_parser = saved;
 }
 static void sp_au_place_reset(void) {
-  free(g_aur.target); free(g_aur.place);
+  free(g_aur.target); free(g_aur.target_owner); free(g_aur.place);
   memset(&g_aur, 0, sizeof g_aur);
 }
 

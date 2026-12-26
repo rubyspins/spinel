@@ -468,8 +468,9 @@ static int seed_symkey_box_gives_way(TyKind seed, TyKind val) {
    box may hold an Integer past the machine word (`[2**70, "s"].first`),
    which is an Integer as the seed says but which the word slot cannot
    hold, and unboxing it raised RangeError where CRuby goes on with it. The
-   slot takes the box. (An ivar's pin keeps its checked store, and so does
-   a method a host calls through its C signature, an --ext-entry or an
+   slot takes the box. (An ivar's pin gives way in a program that makes a
+   Bignum, ivar_int_pin_box_gives_way, and else keeps its checked store, as
+   does a method a host calls through its C signature, an --ext-entry or an
    --ext-class method: the body boxes, and the value is converted at the
    boundary, raising as CRuby's conversion does.)
    Under --rbs-int64 a declared Integer is a machine word: the declaration
@@ -479,6 +480,14 @@ static int seed_int_box_gives_way(TyKind seed, TyKind val) {
   if (g_opt_rbs_int64) return 0;
   /* (the Bignum slot an Integer seed took, param_seed_takes_bigint, too: the box may hold no Integer) */
   return (seed == TY_INT || seed == TY_BIGINT) && val == TY_POLY;
+}
+
+/* The same for a box written into an ivar pinned Integer, in a program where
+   a box can hold a Bignum: the checked store has no word to put it in, and
+   raised "wrong argument type Integer (expected Integer)". Elsewhere the pin
+   keeps the word slot, which is what the annotation is for. */
+static int ivar_int_pin_box_gives_way(Compiler *c, TyKind seed, TyKind val) {
+  return seed_int_box_gives_way(seed, val) && !g_promote_mode && an_program_makes_bigint(c);
 }
 
 /* Does ivar `name`'s pin hold against a write of `vt`? One that gives way
@@ -495,7 +504,7 @@ int class_ivar_pin_holds(Compiler *c, ClassInfo *ci, const char *name, TyKind vt
   if (iv < 0) return 1;
   if (ci->ivar_types[iv] == TY_INT && vt == TY_BIGINT) return 0;
   int form = seed_form_gives_way(ci->ivar_types[iv], vt);
-  if (!form && !seed_box_gives_way(ci->ivar_types[iv], vt)) return 1;
+  if (!form && !seed_box_gives_way(ci->ivar_types[iv], vt) && !ivar_int_pin_box_gives_way(c, ci->ivar_types[iv], vt)) return 1;
   if (!form && !c->an.seed_box_settled) { ci->ivar_box_held = 1; return 1; }
   class_unpin_ivar(ci, name);
   ivar_set_type(ci, iv, TY_UNKNOWN);
@@ -721,7 +730,7 @@ static int seed_ret_contradicts_class_body(Compiler *c, Scope *s, TyKind rt, int
   const NodeTable *nt = c->nt;
   int si = (int)(s - c->scopes);
   NT_FOREACH_KIND(nt, NK_ReturnNode, rid) {
-    if (c->nscope[rid] != si) continue;
+    if (c->nscope[rid] != si || return_in_lambda(c, rid)) continue;
     int n; const int *av = nt_call_args(nt, rid, &n);
     if (!av || n != 1 || !value_leaves_are_classes(c, av[0], names, sizeof names)) return 0;
   }
@@ -2514,7 +2523,7 @@ int replaced_ret_seed_gives_way(Compiler *c, int si) {
   seed_ret_branch_sites(nt, s->body, sites, reach, &n, 64);
   NT_FOREACH_KIND(nt, NK_ReturnNode, id) {
     if (n >= 64) break;
-    if (c->nscope[id] != si) continue;
+    if (c->nscope[id] != si || return_in_lambda(c, id)) continue;
     int an; const int *av = nt_call_args(nt, id, &an);
     if (av && an == 1) seed_ret_branch_sites(nt, av[0], sites, reach, &n, 64);
   }
@@ -2990,7 +2999,7 @@ static int seed_new_initialize(Compiler *c, int id, const char *name) {
     Scope *in = comp_scope_of(c, id);
     if (in && in->is_cmethod && in->class_id >= 0) rc = in->class_id;
   }
-  return rc >= 0 ? call_target(c, id, rc, "initialize", 0, NULL) : -1;
+  return rc >= 0 ? call_target(c, id, rc, "initialize", CT_IMPLIED, NULL) : -1;
 }
 
 /* Resolve direct call targets for --strict-rbs: covers ConstantPathNode,
@@ -3270,6 +3279,33 @@ static void strict_rbs_check_ivars(Compiler *c) {
   free(marks);
 }
 
+/* Every value method scope s can answer with: the body's tail, and each
+   explicit return inside it, a conditional one branch at a time. Fills up to
+   64 sites with what each can reach, and in narrow the class a
+   `return v if v.is_a?(K)` answers, or -1. */
+static int seed_ret_sites(Compiler *c, int s, int *sites, unsigned *reach, int *narrow) {
+  const NodeTable *nt = c->nt;
+  int nsites = 0;
+  seed_ret_branch_sites(nt, c->scopes[s].body, sites, reach, &nsites, 64);
+  for (int k = 0; k < 64; k++) narrow[k] = -1;
+  NT_FOREACH_KIND(nt, NK_ReturnNode, id) {
+    if (nsites >= 64) break;
+    if (c->nscope[id] != s || return_in_lambda(c, id)) continue;
+    int rv = nt_ref(nt, id, "arguments");
+    if (rv < 0) continue;
+    int an = 0; const int *av = nt_arr(nt, rv, "arguments", &an);
+    if (!av || an != 1) continue;
+    int from = nsites;
+    seed_ret_branch_sites(nt, av[0], sites, reach, &nsites, 64);
+    /* (the guard's IfNode: the return is the only statement of its then-arm) */
+    const int *par = comp_parent_map(c);
+    int st = par[id], g = st >= 0 ? par[st] : -1, rn = -1;
+    int kc = g >= 0 ? isa_guard_class(c, g, &rn) : -1;
+    if (kc >= 0 && rn == id)
+      for (int k = from; k < nsites; k++) narrow[k] = kc;
+  }
+  return nsites;
+}
 static void strict_rbs_check_returns(Compiler *c) {
   const NodeTable *nt = c->nt;
   char _sn1[192], _sn2[192];
@@ -3284,25 +3320,8 @@ static void strict_rbs_check_returns(Compiler *c) {
     }
     TyKind decl = sc->ret_rbs_type;
     int dropped = !strict_rbs_slot_equiv(decl, sc->ret);
-    int sites[64]; unsigned reach[64]; int nsites = 0;
-    int narrow[64];
-    seed_ret_branch_sites(nt, sc->body, sites, reach, &nsites, 64);
-    for (int k = 0; k < 64; k++) narrow[k] = -1;
-    NT_FOREACH_KIND(nt, NK_ReturnNode, id) {
-      if (nsites >= 64) break;
-      if (c->nscope[id] != s) continue;
-      int rv = nt_ref(nt, id, "arguments");
-      if (rv < 0) continue;
-      int an = 0; const int *av = nt_arr(nt, rv, "arguments", &an);
-      if (!av || an != 1) continue;
-      int from = nsites;
-      seed_ret_branch_sites(nt, av[0], sites, reach, &nsites, 64);
-      const int *par = comp_parent_map(c);
-      int st = par[id], g = st >= 0 ? par[st] : -1, rn = -1;
-      int kc = g >= 0 ? isa_guard_class(c, g, &rn) : -1;
-      if (kc >= 0 && rn == id)
-        for (int k = from; k < nsites; k++) narrow[k] = kc;
-    }
+    int sites[64], narrow[64]; unsigned reach[64];
+    int nsites = seed_ret_sites(c, s, sites, reach, narrow);
     int reported_scope = 0, nonempty_sites = 0;
     const char *cn = (sc->class_id >= 0 && sc->class_id < c->nclasses)
                        ? c->classes[sc->class_id].name : NULL;
@@ -3749,28 +3768,8 @@ void check_seed_contradictions(Compiler *c) {
       if (eff >= 0 && eff != s) continue;
     }
     TyKind slot = sc->ret;
-    /* every value the method can answer with: the body's tail, and each
-       explicit return inside this scope -- a conditional one branch at a time */
-    int sites[64]; unsigned reach[64]; int nsites = 0;
-    int narrow[64];   /* by site: the class a `return v if v.is_a?(K)` answers, or -1 */
-    seed_ret_branch_sites(nt, sc->body, sites, reach, &nsites, 64);
-    for (int k = 0; k < 64; k++) narrow[k] = -1;
-    NT_FOREACH_KIND(nt, NK_ReturnNode, id) {
-      if (nsites >= 64) break;
-      if (c->nscope[id] != s) continue;
-      int rv = nt_ref(nt, id, "arguments");
-      if (rv < 0) continue;
-      int an = 0; const int *av = nt_arr(nt, rv, "arguments", &an);
-      if (!av || an != 1) continue;
-      int from = nsites;
-      seed_ret_branch_sites(nt, av[0], sites, reach, &nsites, 64);
-      /* (the guard's IfNode: the return is the only statement of its then-arm) */
-      const int *par = comp_parent_map(c);
-      int st = par[id], g = st >= 0 ? par[st] : -1, rn = -1;
-      int kc = g >= 0 ? isa_guard_class(c, g, &rn) : -1;
-      if (kc >= 0 && rn == id)
-        for (int k = from; k < nsites; k++) narrow[k] = kc;
-    }
+    int sites[64], narrow[64]; unsigned reach[64];
+    int nsites = seed_ret_sites(c, s, sites, reach, narrow);
     for (int k = 0; k < nsites; k++) {
       /* The left of `||` answers only when truthy and the left of `&&` only
          when falsy; a left of both is never the value. A truthy answer of

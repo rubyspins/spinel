@@ -4119,6 +4119,26 @@ static int core_method_redefined(const NodeTable *nt, const char *cls, const cha
   }
   return core_class_prepended(nt, cls);
 }
+/* attr_each_expand's end: `call` takes a copy of each of the table's en names
+   and stands in body before statement i, which keeps the loop's value r (in
+   the write `capture`, where there is one) */
+static void attr_each_place(NodeTable *nt, int body, int i, int call, int args, const int *el, int en,
+                            int capture, int r) {
+  int *names = (int *)malloc(sizeof(int) * (size_t)en);
+  if (!names) { fprintf(stderr, "out of memory\n"); exit(1); }
+  for (int e = 0; e < en; e++) names[e] = nt_clone_subtree(nt, el[e]);
+  nt_node_set_arr(nt, args, "arguments", names, en);
+  free(names);
+  int bn = 0; const int *b0 = nt_arr(nt, body, "body", &bn);
+  int *nb = (int *)malloc(sizeof(int) * (size_t)(bn + 1));
+  if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
+  for (int k = 0, o = 0; k < bn; k++) {
+    if (k == i) { nb[o++] = call; if (capture >= 0) nt_node_set_ref(nt, capture, "value", r); nb[o++] = capture >= 0 ? capture : r; }
+    else nb[o++] = b0[k];
+  }
+  nt_node_set_arr(nt, body, "body", nb, bn + 1);
+  free(nb);
+}
 /* `[:a, "b"].each { |v| attr_accessor v }`, statement i of a class body:
    the one call with the literals as its names, then the table (the loop's
    value); 0 when st is no such loop */
@@ -4163,20 +4183,7 @@ static int attr_each_expand(NodeTable *nt, SceConsts *x, int body, int i, int st
     nt_node_set_ref(nt, call, "receiver", -1);
     nt_node_set_ref(nt, call, "block", -1);
     nt_node_set_ref(nt, call, "arguments", args);
-    int *names = (int *)malloc(sizeof(int) * (size_t)en);
-    if (!names) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int e = 0; e < en; e++) names[e] = nt_clone_subtree(nt, el[e]);
-    nt_node_set_arr(nt, args, "arguments", names, en);
-    free(names);
-    int bn = 0; const int *b0 = nt_arr(nt, body, "body", &bn);
-    int *nb = (int *)malloc(sizeof(int) * (size_t)(bn + 1));
-    if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
-    for (int k = 0, o = 0; k < bn; k++) {
-      if (k == i) { nb[o++] = call; if (capture >= 0) nt_node_set_ref(nt, capture, "value", r); nb[o++] = capture >= 0 ? capture : r; }
-      else nb[o++] = b0[k];
-    }
-    nt_node_set_arr(nt, body, "body", nb, bn + 1);
-    free(nb);
+    attr_each_place(nt, body, i, call, args, el, en, capture, r);
     return 1;
   }
   if (nt_kind(nt, blk) != NK_BlockNode) return 0;
@@ -4197,20 +4204,7 @@ static int attr_each_expand(NodeTable *nt, SceConsts *x, int body, int i, int st
   const int *av = args >= 0 ? nt_arr(nt, args, "arguments", &an) : NULL;
   if (an != 1 || nt_kind(nt, av[0]) != NK_LocalVariableReadNode || !nt_str(nt, av[0], "name") ||
       !sp_streq(nt_str(nt, av[0], "name"), v)) return 0;
-  int *names = (int *)malloc(sizeof(int) * (size_t)en);
-  if (!names) { fprintf(stderr, "out of memory\n"); exit(1); }
-  for (int e = 0; e < en; e++) names[e] = nt_clone_subtree(nt, el[e]);
-  nt_node_set_arr(nt, args, "arguments", names, en);
-  free(names);
-  int bn = 0; const int *b0 = nt_arr(nt, body, "body", &bn);
-  int *nb = (int *)malloc(sizeof(int) * (size_t)(bn + 1));
-  if (!nb) { fprintf(stderr, "out of memory\n"); exit(1); }
-  for (int k = 0, o = 0; k < bn; k++) {
-    if (k == i) { nb[o++] = call; if (capture >= 0) nt_node_set_ref(nt, capture, "value", r); nb[o++] = capture >= 0 ? capture : r; }
-    else nb[o++] = b0[k];
-  }
-  nt_node_set_arr(nt, body, "body", nb, bn + 1);
-  free(nb);
+  attr_each_place(nt, body, i, call, args, el, en, capture, r);
   return 1;
 }
 static int desugar_attr_const_splat_run(Compiler *c);
@@ -6384,11 +6378,25 @@ static int bsc_walk(NodeTable *nt, int n, const char *cn, int keep_bare) {
   }
   return changed;
 }
+/* A module's `def class` may be Regexp's: `self.class` there stays a call,
+   which raises where it runs (emit_regexp_mixin_raise). */
+static int bsc_class_kept(const NodeTable *nt, const char *cn) {
+  if (!sp_streq(cn, "Regexp")) return 0;
+  NT_FOREACH_KIND(nt, NK_ModuleNode, m) {
+    int body = nt_ref(nt, m, "body"), n = 0;
+    const int *st = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &n) : NULL;
+    for (int i = 0; i < n; i++)
+      if (nt_kind(nt, st[i]) == NK_DefNode && nt_ref(nt, st[i], "receiver") < 0 &&
+          sp_streq(nt_str(nt, st[i], "name"), "class"))
+        return 1;
+  }
+  return 0;
+}
 /* The same rewrite on a module method an include copied into the reopened
    builtin cn (register_includes clones the body per includer, so the
    module's own body keeps its run-time `self.class`). */
 int desugar_included_self_class(Compiler *c, int body, const char *cn) {
-  if (!cn || !bsc_builtin_one_class(cn)) return 0;
+  if (!cn || !bsc_builtin_one_class(cn) || bsc_class_kept(c->nt, cn)) return 0;
   return bsc_walk((NodeTable *)c->nt, body, cn, bsc_subclassed(c, cn));
 }
 
@@ -6449,7 +6457,11 @@ static int bib_user_defines(Compiler *c, const char *cn, const char *nm) {
   }
   g_bib.done_cls = c->nscopes;
   c->scope_min_dirty = c->nscopes;
-  return anh_has(&g_bib.mod_names, nm) || anh_has(&g_bib.cls_names, nm);
+  if (anh_has(&g_bib.cls_names, nm)) return 1;
+  /* (Regexp's and MatchData's own shadows a module's copy, so a module's def
+     of the name leaves the bare call the builtin's) */
+  if (sp_streq(cn, "Regexp") || sp_streq(cn, "MatchData")) return 0;
+  return anh_has(&g_bib.mod_names, nm);
 }
 static int bib_walk(Compiler *c, int n, const char *cn) {
   NodeTable *nt = (NodeTable *)c->nt;
@@ -6496,7 +6508,7 @@ static int bib_walk(Compiler *c, int n, const char *cn) {
    a def written in the reopening resolves it; the module's own body, run on
    its other includers, keeps the bare call. */
 int desugar_included_bare_builtin(Compiler *c, int body, const char *cn) {
-  if (!cn || !bsc_builtin_one_class(cn)) return 0;
+  if (!cn || !(bsc_builtin_one_class(cn) || sp_streq(cn, "MatchData"))) return 0;
   int changed = bib_walk(c, body, cn);
   if (changed) comp_grow_node_arrays(c);
   return changed;
@@ -6686,7 +6698,7 @@ int desugar_builtin_reopen_self_class(Compiler *c) {
     int cp = nt_ref(nt, n, "constant_path");
     if (cp < 0 || nt_kind(nt, cp) != NK_ConstantReadNode) continue;
     const char *cn = key_name(c, cp);
-    if (!cn || !bsc_builtin_one_class(cn)) continue;
+    if (!cn || !bsc_builtin_one_class(cn) || bsc_class_kept(nt, cn)) continue;
     int keep_bare = bsc_subclassed(c, cn);
     char cname[64]; snprintf(cname, sizeof cname, "%s", cn);
     int b = nt_ref(nt, n, "body");
@@ -8093,6 +8105,7 @@ typedef struct {
   int nnode_key;
   int gather;                  /* 0: note the keys and the runs; 1: their classes' names and pairs */
   int ntmp;
+  int lit_new;                 /* a run-time alias_method gives a literal new name (as_unknown_alias_def) */
 } AliasStale;
 
 static char *as_key(const char *key, int side, const char *name) {
@@ -8193,6 +8206,13 @@ static int as_runtime_alias(const NodeTable *nt, int st) {
   for (int i = 0; i < an; i++)
     if (!as_spelled(nt, av[i])) return call;
   return -1;
+}
+
+/* ...of a literal new name and an old one only the run tells (`alias_method :head, name`): that literal, else NULL */
+static const char *as_unknown_old(const NodeTable *nt, int call) {
+  int an = 0;
+  const int *av = nt_call_args(nt, call, &an);
+  return an == 2 && as_literal(nt, av[0]) && !as_spelled(nt, av[1]) ? as_literal(nt, av[0]) : NULL;
 }
 
 /* 1 for attr_reader, 2 for attr_writer, 3 for attr_accessor, else 0 */
@@ -8355,7 +8375,9 @@ static void as_collect(AliasStale *s, const AsCref *cref, const char *key, int s
     }
     else if (!key) continue;
     else if (!s->gather) {
-      if (as_runtime_alias(nt, st[i]) >= 0 && !as_runs(s, key, side)) anh_add(&s->runs, as_keep(s, as_key(key, side, NULL)));
+      int ra = as_runtime_alias(nt, st[i]);
+      if (ra >= 0 && !as_runs(s, key, side)) anh_add(&s->runs, as_keep(s, as_key(key, side, NULL)));
+      if (ra >= 0 && ra == st[i] && as_unknown_old(nt, ra)) s->lit_new = 1;
     }
     else if (nt_kind(nt, d) == NK_DefNode) {
       int recv = nt_ref(nt, d, "receiver");
@@ -8510,6 +8532,97 @@ static void as_alias(AliasStale *s, AsList *out, const char *key, int side, int 
   free(of);
 }
 
+/* The method an alias_method of a literal new name and an old one only the run tells makes, `call` (as_unknown_old):
+   defined where the call runs, its body unknown, so it raises NotImplementedError when called. -1 where the text
+   does not parse */
+static int as_unknown_alias_def(AliasStale *s, int call, const char *key, int side, const char *nw) {
+  NodeTable *nt = s->nt;
+  SnipFrame sf; memset(&sf, 0, sizeof sf); sf.line = 1;
+  NodeTable *tmp = sp_parse_snippet_in("def m(*, **, &)\n  Kernel.raise(NotImplementedError, \"\")\nend\n", &sf);
+  if (!tmp) return -1;
+  int st = nt_ref(tmp, tmp->root_id, "statements"), tn = 0;
+  const int *ts = st >= 0 ? nt_arr(tmp, st, "body", &tn) : NULL;
+  int from = nt->count, d = tn == 1 ? comp_import_subtree(s->c, tmp, ts[0]) : -1;
+  nt_free(tmp);
+  if (d < 0) return -1;
+  for (int id = from; id < nt->count; id++) nt_copy_loc(nt, id, call);   /* (its raise is the call's line) */
+  nt_node_set_str(nt, d, "name", nw);
+  Buf msg = {0};
+  buf_printf(&msg, "%s%s%s: alias_method of a method whose name is known only at run time "
+                   "(use a literal Symbol or String)", key, side ? "." : "#", nw);
+  int body = nt_ref(nt, d, "body"), bn = 0;
+  const int *bb = body >= 0 ? nt_arr(nt, body, "body", &bn) : NULL;
+  int an = 0;
+  const int *av = bn == 1 ? nt_call_args(nt, bb[0], &an) : NULL;
+  if (an == 2 && nt_kind(nt, av[1]) == NK_StringNode) nt_node_set_str(nt, av[1], "content", msg.p);
+  free(msg.p);
+  return d;
+}
+
+/* The same for an alias_method no class body holds: one with a receiver (`base.alias_method :head, name` in a
+   hook) or one in a class_eval block. Its class is the run's, so the method it makes is a define_method on the
+   call's receiver, after the call. Answers whether a body changed. */
+static int as_unknown_alias_elsewhere(Compiler *c) {
+  NodeTable *nt = (NodeTable *)c->nt;
+  static const char *const evals[] = { "class_eval", "module_eval", "class_exec", "module_exec", NULL };
+  int any = 0;
+  for (int cl = an_calls_named_first(c, "alias_method"); cl >= 0 && !any; cl = an_calls_named_next(cl))
+    any = nt_ref(nt, cl, "block") < 0 && as_unknown_old(nt, cl) != NULL;
+  if (!any) return 0;
+  char *in_eval = sp_xcalloc((size_t)nt->count, 1);
+  for (int e = 0; evals[e]; e++)
+    for (int cl = an_calls_named_first(c, evals[e]); cl >= 0; cl = an_calls_named_next(cl)) {
+      int blk = nt_ref(nt, cl, "block"), body = blk >= 0 && nt_kind(nt, blk) == NK_BlockNode ? nt_ref(nt, blk, "body") : -1;
+      if (body >= 0 && body < nt->count) in_eval[body] = 1;
+    }
+  AsList bodies = {0};
+  NT_FOREACH_KIND(nt, NK_StatementsNode, b) as_push(&bodies, b);
+  int changed = 0;
+  for (int bi = 0; bi < bodies.n; bi++) {
+    int b = bodies.v[bi], n = 0, mark = nt->count;
+    const int *st0 = nt_arr(nt, b, "body", &n);
+    AsList out = {0};
+    int mine = 0;
+    for (int i = 0; i < n; i++) {
+      int call = st0[i];
+      const char *nw = nt_kind(nt, call) == NK_CallNode && sp_streq(nt_str(nt, call, "name"), "alias_method") &&
+                       nt_ref(nt, call, "block") < 0 ? as_unknown_old(nt, call) : NULL;
+      int recv = nw ? nt_ref(nt, call, "receiver") : -1;
+      as_push(&out, call);
+      if (!nw || (recv < 0 && !(b < mark && in_eval[b]))) continue;
+      SnipFrame sf; memset(&sf, 0, sizeof sf); sf.line = 1;
+      NodeTable *tmp = sp_parse_snippet_in("define_method(:m) { |*, **, &| Kernel.raise(NotImplementedError, \"\") }\n", &sf);
+      if (!tmp) continue;
+      int ss = nt_ref(tmp, tmp->root_id, "statements"), tn = 0;
+      const int *ts = ss >= 0 ? nt_arr(tmp, ss, "body", &tn) : NULL;
+      int from = nt->count, d = tn == 1 ? comp_import_subtree(c, tmp, ts[0]) : -1;
+      nt_free(tmp);
+      if (d < 0) continue;
+      Buf msg = {0};
+      buf_printf(&msg, "%s: alias_method of a method whose name is known only at run time "
+                       "(use a literal Symbol or String)", nw);
+      for (int id = from; id < nt->count; id++) {
+        nt_copy_loc(nt, id, call);   /* (its raise is the call's line) */
+        if (nt_kind(nt, id) == NK_SymbolNode) nt_node_set_str(nt, id, "value", nw);
+        if (nt_kind(nt, id) == NK_StringNode) nt_node_set_str(nt, id, "content", msg.p);
+      }
+      free(msg.p);
+      if (recv >= 0) nt_node_set_ref(nt, d, "receiver", nt_clone_subtree(nt, recv));
+      as_push(&out, d);
+      mine = 1;
+    }
+    if (mine) {
+      nt_node_set_arr(nt, b, "body", out.v, out.n);
+      comp_stamp_nodes_from(c, mark, b);
+      changed = 1;
+    }
+    free(out.v);
+  }
+  free(bodies.v);
+  free(in_eval);
+  return changed;
+}
+
 /* rewrite the class body `body` of key and the classes it opens, in the order they run: a definition takes back
    only a name an alias_method before it may have set. Answers whether a body changed. */
 static int as_rewrite(AliasStale *s, const AsCref *cref, const char *key, int side, int body) {
@@ -8553,6 +8666,9 @@ static int as_rewrite(AliasStale *s, const AsCref *cref, const char *key, int si
       if (first < s->by_body.n && sp_streq(s->by_body.e[first].name, body_key))
         as_alias(s, &out, key, side, nt_clone_subtree(nt, ra));
       as_push(&out, st[i]);
+      const char *nw = ra == st[i] ? as_unknown_old(nt, ra) : NULL;
+      int made = nw ? as_unknown_alias_def(s, ra, key, side, nw) : -1;
+      if (made >= 0) as_push(&out, made);
     }
     else if (nt_kind(nt, d) == NK_DefNode) {
       int recv = nt_ref(nt, d, "receiver"), dside = recv < 0 ? side : 1;
@@ -8663,9 +8779,10 @@ int desugar_alias_runtime_names(Compiler *c) {
   unsigned long long work = nt_work_now();
   NT_FOREACH_KIND(nt, NK_DefNode, d) { const char *dn = nt_str(nt, d, "name"); if (dn && sp_streq(dn, "alias_method")) return 0; }
   if (nt->root_id < 0 || nt_kind(nt, nt->root_id) != NK_ProgramNode) return 0;
+  int elsewhere = as_unknown_alias_elsewhere(c);
   int run = an_calls_named_first(c, "alias_method");
   while (run >= 0 && as_runtime_alias(nt, run) < 0) run = an_calls_named_next(run);
-  if (run < 0) { nt_work_step("desugar_alias_runtime_names", work); return 0; }
+  if (run < 0) { nt_work_step("desugar_alias_runtime_names", work); return elsewhere; }
   AliasStale s = { .c = c, .nt = nt };
   int top = nt_ref(nt, nt->root_id, "statements");
   s.nnode_key = nt->count;
@@ -8680,7 +8797,7 @@ int desugar_alias_runtime_names(Compiler *c) {
     ani_sort(&s.by_body);
     ani_sort(&s.by_alias);
   }
-  if (s.ids.n) changed = as_rewrite(&s, NULL, NULL, 0, top);
+  if (s.ids.n || s.lit_new) changed = as_rewrite(&s, NULL, NULL, 0, top);
   for (int i = 0; i < s.nnames; i++) free(s.names[i].a);
   for (int i = 0; i < s.nkeys; i++) free(s.keys[i]);
   ANameHash *held[] = { &s.captured, &s.ids, &s.runs, &s.seen, &s.opened, &s.copied, &s.cond_names, &s.no_attr };
@@ -8692,5 +8809,5 @@ int desugar_alias_runtime_names(Compiler *c) {
   free(s.names);
   free(s.pairs);
   nt_work_step("desugar_alias_runtime_names", work);
-  return changed;
+  return changed | elsewhere;
 }

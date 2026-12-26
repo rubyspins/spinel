@@ -519,13 +519,11 @@ module Enumerable
 
   def each_with_index
     if block_given?
-      i = 0
-      # (an #each of the program's gets the block's answer from its yield: a
-      # copy whose receiver may have one ends the walk's block with it,
-      # desugar_ewi_block_answer)
+      # (counted ahead of the yield, whose answer is each's: kept in a local, it would be a value of every block)
+      i = -1
       each do |x|
-        yield x, i
         i += 1
+        yield x, i
       end
       # (an Enumerator's answers what its each answers, Enumerator#each_with_index)
       __enum_each_answer
@@ -557,6 +555,7 @@ module Enumerable
         recv.each do |x|
           y << [x, j]
           j += 1
+          nil
         end
         # (Enumerator#each answers what each_with_index answers: the receiver)
         recv
@@ -570,10 +569,11 @@ module Enumerable
       each do |x|
         break unless yield x
         out << __enum_item(self, x)
+        nil
       end
       out
     else
-      __take_while_enum
+      __enum_named(__take_while_enum, self)
     end
   end
 
@@ -584,10 +584,11 @@ module Enumerable
       each do |x|
         dropping = false if dropping && !yield(x)
         out << x unless dropping
+        nil
       end
       out
     else
-      __drop_while_enum
+      __enum_named(__drop_while_enum, self)
     end
   end
 
@@ -601,6 +602,7 @@ module Enumerable
       recv.each do |v|
         break unless y.yield(v)
         kept << v
+        nil
       end
       kept
     end, recv, :take_while)
@@ -614,6 +616,7 @@ module Enumerable
       recv.each do |v|
         skip = false if skip && !y.yield(v)
         rest << v unless skip
+        nil
       end
       rest
     end, recv, :drop_while)
