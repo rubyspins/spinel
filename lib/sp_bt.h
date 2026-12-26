@@ -19,7 +19,7 @@
    and cost are unchanged. execinfo is not quite POSIX-ish; it's absent on
    Windows and other platforms. */
 #if defined(__has_include)
-#  if __has_include(<execinfo.h>)
+#  if __has_include(<execinfo.h>) && !(defined(__ANDROID__) && __ANDROID_API__ < 33)
 #    define HAVE_EXECINFO_H 1
 #  endif
 #elif defined(__GLIBC__) || defined(__APPLE__) || defined(__FreeBSD__)
