@@ -10930,6 +10930,12 @@ static int cvb_value_builtins(Compiler *c, int *bval, int cap) {
     int r = nt_ref(nt, u, "receiver");
     if (r >= 0 && r < nt->count) recv_of[r] = 1;
   }
+  /* (`Process::CLOCK_MONOTONIC`, `File::NULL`: the prefix of a constant path
+     resolves a constant inside the module without reading it as a value) */
+  for (int u = comp_kind_first(c, NK_ConstantPathNode); u >= 0; u = comp_kind_next(c, u)) {
+    int p = nt_ref(nt, u, "parent");
+    if (p >= 0 && p < nt->count) recv_of[p] = 1;
+  }
   int nb = 0;
   /* (`::Regexp` stays a path where a class body of the program defines a Regexp) */
   for (int path = 0; path < 2; path++)
@@ -11752,7 +11758,10 @@ static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int n
     if (kref != CLASS_REF_NONE) comp_node_set_class(c, kc2, kref);
     int arm;
     char expect[32];
-    if (kernel_count && armk[i] < 0 && sp_streq(arms[i], "Kernel"))
+    if (kernel_count && armk[i] < 0 &&
+        (sp_streq(arms[i], "Kernel") ||
+         (sp_streq(arms[i], "Process") &&
+          (sp_streq(nm, "fork") || sp_streq(nm, "exit") || sp_streq(nm, "exit!") || sp_streq(nm, "abort")))))
       arm = arm_after_args(c, nt_ref(nt, id, "arguments"), cvb_argument_error(c, argc, kernel_count));
     /* (nor one of another builtin's the arity rows lack, whose call no lowering takes: `list.find { }` on a boxed
        value, beside Encoding.find) */
@@ -11785,6 +11794,11 @@ static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int n
       arm = nt_clone_subtree(nt, id);
       nt_node_set_ref(nt, arm, "receiver", kc2);
       nt_node_set_int(nt, arm, "cvb_split", 1);
+      /* (a speculative builtin arm beside another receiver that can answer the
+         call: probe it at emission so an unimplemented CRuby singleton method
+         does not refuse the whole program, emit_call_builtin_split_arm) */
+      if (armk[i] == -1 && (!cls_typed || beside || answered || nsub > 0 || na > 1))
+        nt_node_set_int(nt, arm, "cvb_split_probe", 1);
       if (splat && armk[i] == -1 && cvb_block_unused(c, id, arms[i], nm)) nt_node_set_ref(nt, arm, "block", -1);
       if (spl_arms) spl_arms[nspl++] = arm;
     }
