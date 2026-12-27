@@ -29,6 +29,7 @@ Compile and run:
 
 All FFI declarations go inside a `module` body. The module name becomes
 the namespace for the functions (`RAY.InitWindow`, `LibC.strlen`, …).
+The module's own `def self.` methods may call them bare.
 
 ### `ffi_lib "name"`
 
