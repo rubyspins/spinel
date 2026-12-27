@@ -33068,6 +33068,8 @@ static void emit_runtime_include(Compiler *c, Buf *b, int blank) {
      as CRuby's does. */
   if (sp_feature_required("io/console"))
     buf_puts(b, "#define SP_FEATURE_IO_CONSOLE 1\n");
+  if (g_opt_int64)
+    buf_puts(b, "#ifndef SP_INT64\n#error \"generated with --int64: compile with -include sp_int64.h\"\n#endif\n");
   buf_puts(b, "#include \"spinel_rt.h\"\n");
   /* --rbs-int64: a box read into an Integer slot must hold an Integer */
   if (g_opt_rbs_int64)

@@ -40,6 +40,24 @@ $(eval $(call CROSS_PKG_RULES,em,EMCC,EM_CFLAGS,EM_NOEXC_CFLAGS,))
 emscripten-rt: $(SP_RT_EM_LIB) $(SP_RT_EM_NOEXC_LIB) $(SP_RT_EM_NOEXC_REPORT_LIB) $(SP_RT_EM_NOGC_LIB) $(SP_RT_EM_NOEXC_NOGC_LIB) \
                $(BUNDLED_NATIVE_EM_OBJS) $(BUNDLED_NATIVE_EM_NOEXC_OBJS)
 
+# emscripten-rt-int64: the runtime of `--int64`, whose Integer is 64 bits (lib/sp_int64.h), with exceptions and
+# the collector only.
+SP_RT_EM_INT64_LIB = lib/wasm32-emscripten-int64/libspinel_rt.a
+EM_INT64_CFLAGS = $(EM_CFLAGS) -include lib/sp_int64.h
+$(eval $(call CROSS_RT_VARIANT,EMCC,EMAR,emscripten,EM_SHIM_SRC,,wasm32-emscripten-int64,$(SP_RT_EM_INT64_LIB),$(EM_INT64_CFLAGS),))
+BUNDLED_NATIVE_EM_INT64_OBJS = $(patsubst %_em.o,%_em_int64.o,$(BUNDLED_NATIVE_EM_OBJS))
+packages/%_em_int64.o: packages/%.c $(CROSS_PKG_BASE_HDRS) lib/sp_int64.h
+	$(EMCC) -c $(COPT) -Wno-all $(CROSS_SEC_FLAGS) $(EM_INT64_CFLAGS) -Ilib -I$(@D) $< -o $@
+.PHONY: emscripten-rt-int64 emscripten-test-int64
+emscripten-rt-int64: $(SP_RT_EM_INT64_LIB) $(BUNDLED_NATIVE_EM_INT64_OBJS)
+
+# emscripten-test-int64: emscripten-test's programs with --int64, and some that need a 64-bit Integer
+EM_INT64_TESTS = $(WASM_TESTS) test/wasm_int64.rb test/array_index_sum_overflow.rb \
+                 test/int_pow_negative_bignum.rb test/pack_opt_edge.rb
+emscripten-test-int64: $(SPINEL)
+	@if command -v $(EMCC) >/dev/null 2>&1; then $(MAKE) --no-print-directory emscripten-rt-int64 || exit 1; fi
+	@$(MAKE) --no-print-directory emscripten-test EM_TEST_FLAGS=--int64 EM_TEST_RUN="$(EM_INT64_TESTS)"
+
 # emscripten-test: the `# spinel: wasm` programs (wasm-test's) built for
 # wasm32-emscripten and run under Node against their expected output, linked
 # with -sNODERAWFS=1 so they see the host's files from here, as wasm-test's
@@ -47,6 +65,8 @@ emscripten-rt: $(SP_RT_EM_LIB) $(SP_RT_EM_NOEXC_LIB) $(SP_RT_EM_NOEXC_REPORT_LIB
 # the gate: it needs emcc and node. `make emscripten-test` where both are;
 # EM_ENGINE_REQUIRED=1 makes a missing one a failure rather than a skip.
 NODE ?= node
+EM_TEST_FLAGS =
+EM_TEST_RUN = $(WASM_TESTS)
 # (the tools are asked for first: the archives are built only where emcc is)
 emscripten-test: $(SPINEL)
 	@if ! command -v $(EMCC) >/dev/null 2>&1 || ! command -v $(NODE) >/dev/null 2>&1; then \
@@ -54,10 +74,10 @@ emscripten-test: $(SPINEL)
 	  echo "emscripten-test: skipped (no $(EMCC) or $(NODE))"; exit 0; fi; \
 	$(MAKE) --no-print-directory emscripten-rt || exit 1; \
 	tmp=$$(mktemp -d "$${TMPDIR:-/tmp}/spinel-em.XXXXXX"); ok=1; \
-	for t in $(WASM_TESTS); do \
+	for t in $(EM_TEST_RUN); do \
 	  bn=$$(basename $$t .rb); \
 	  ov=$$(sed -n "s/^# spinel: wasm-int-overflow: //p" $$t); \
-	  if ! EMCC=$(EMCC) $(SPINEL) --target=wasm32-emscripten $${ov:+--int-overflow=$$ov} --no-line-map --link -sNODERAWFS=1 $$t -o $$tmp/$$bn.js >/dev/null 2>$$tmp/$$bn.build; then \
+	  if ! EMCC=$(EMCC) $(SPINEL) --target=wasm32-emscripten $(EM_TEST_FLAGS) $${ov:+--int-overflow=$$ov} --no-line-map --link -sNODERAWFS=1 $$t -o $$tmp/$$bn.js >/dev/null 2>$$tmp/$$bn.build; then \
 	    echo "emscripten-test: FAIL (build) $$t"; head -3 $$tmp/$$bn.build; ok=0; continue; fi; \
 	  $(NODE) $$tmp/$$bn.js >$$tmp/$$bn.out 2>$$tmp/$$bn.err </dev/null; rc=$$?; \
 	  if ! cmp -s $$tmp/$$bn.out $$t.expected; then echo "emscripten-test: FAIL $$t"; diff -u $$t.expected $$tmp/$$bn.out | head -6; head -3 $$tmp/$$bn.err; ok=0; \
