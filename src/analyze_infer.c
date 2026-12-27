@@ -7907,6 +7907,9 @@ static int infer_new_block(Compiler *c, int id) {
 }
 static TyKind infer_array_new_fill(Compiler *c, int fill) {
   TyKind ft = infer_type(c, fill);
+  /* A machine-word fill does not constrain later Integer stores to that
+     word in promote mode. Use the layout that also holds Bignums. */
+  if (g_promote_mode && ft == TY_INT) return TY_POLY_ARRAY;
   return ty_array_of(ft);
 }
 /* The object Array the oa pass settled a built Array at `id` as (a
