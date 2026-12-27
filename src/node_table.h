@@ -1933,7 +1933,7 @@ NodeTable *sp_parse_snippet_in(const char *src, const SnipFrame *f);
    write, or NULL. */
 typedef struct {
   int debug, line_map, warn_widen, warn_boxed_builtin, warn_conditional_def, check_stores,
-      defer_refusals, emit_types_keep_c, strict_rbs, rbs_int64, warn_verbose;
+      defer_refusals, emit_types_keep_c, strict_rbs, rbs_int64, int64, warn_verbose;
   const char *emit_types, *emit_rbs, *emit_symbol_map, *profile_symbol_map,
              *rbs_seed, *eval_path;
   int lazy_values;   /* the second compile of a program that holds a Lazy as a value (lazy_retry_begin) */
@@ -1949,6 +1949,7 @@ extern SpCliOpts g_opt;
 #define g_opt_emit_types_keep_c  (g_opt.emit_types_keep_c)
 #define g_opt_strict_rbs         (g_opt.strict_rbs)
 #define g_opt_rbs_int64          (g_opt.rbs_int64)
+#define g_opt_int64              (g_opt.int64)
 #define g_opt_warn_verbose       (g_opt.warn_verbose)
 #define g_opt_emit_types         (g_opt.emit_types)
 #define g_opt_emit_rbs           (g_opt.emit_rbs)

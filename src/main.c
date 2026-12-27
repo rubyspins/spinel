@@ -678,6 +678,8 @@ static void usage(void) {
     "  --rbs-int64 An Integer in a signature is a machine word: a boxed value\n"
     "              reaching the parameter or return is checked and unboxed there\n"
     "              (TypeError, or RangeError for a Bignum) instead of boxing it\n"
+    "  --int64     With --target=wasm32-emscripten: Integer is 64-bit there, as on a\n"
+    "              64-bit host (`make emscripten-rt-int64` builds its runtime)\n"
     "  --int-overflow=MODE  Int +/-/* overflow handling (default: raise)\n"
     "  --no-bigint No value may be a Bignum: loop accumulators stay Integer and\n"
     "              raise on overflow, a value that could only be a Bignum is a\n"
@@ -1691,6 +1693,7 @@ static int parse_cli_opts(int argc, char **argv, CliOpts *o, int *exit_code) {
     else if (sp_streq(a, "--no-inline-rbs")) { sp_inline_rbs_enabled = 0; i++; }
     else if (sp_streq(a, "--strict-rbs"))  { g_opt_strict_rbs = 1; i++; }
     else if (sp_streq(a, "--rbs-int64"))   { g_opt_rbs_int64 = 1; i++; }
+    else if (sp_streq(a, "--int64"))       { g_opt_int64 = 1; i++; }
     else if (sp_streq(a, "--disable=frozen-string-literal") ||
              sp_streq(a, "--disable-frozen-string-literal")) {
       fprintf(stderr, "spinel: --disable=frozen-string-literal is not "
@@ -2258,6 +2261,10 @@ static void build_cc_command(const CliOpts *o, const char *lib_dir, const char *
      (mk/emscripten.mk), so the module needs no engine flag to run */
   if (o->target_em) {
     if (!o->exc_abort) { s_add(cmd, "-sSUPPORT_LONGJMP=emscripten "); bi_put(bi, "cflag", "-sSUPPORT_LONGJMP=emscripten"); }
+    if (g_opt_int64) {
+      snprintf(tmp, sizeof tmp, "-include \"%s%csp_int64.h\" ", lib_dir, PATH_SEP); s_add(cmd, tmp);
+      snprintf(tmp, sizeof tmp, "-include %s%csp_int64.h", lib_dir, PATH_SEP); bi_put(bi, "cflag", tmp);
+    }
     if (o->exc_abort) { s_add(cmd, "-DSP_EXC_ABORT "); bi_put(bi, "define", "-DSP_EXC_ABORT"); }
     if (o->exc_abort && o->want_g && !gc_none) { s_add(cmd, "-DSP_EXC_ABORT_REPORT "); bi_put(bi, "define", "-DSP_EXC_ABORT_REPORT"); }
   }
@@ -2367,7 +2374,7 @@ static void build_cc_command(const CliOpts *o, const char *lib_dir, const char *
            (the Makefile's wasm-rt target builds the bundled ones), a
            wasm32-emscripten one `<stem>_em.o` (emscripten-rt's) */
         size_t tl = strlen(t);
-        const char *wsfx = o->target_em ? (o->exc_abort ? "_em_noexc" : "_em") : (o->exc_abort ? "_wasi_noexc" : "_wasi");
+        const char *wsfx = o->target_em ? (g_opt_int64 ? "_em_int64" : o->exc_abort ? "_em_noexc" : "_em") : (o->exc_abort ? "_wasi_noexc" : "_wasi");
         if (tl > 2 && strcmp(t + tl - 2, ".o") == 0)
           snprintf(tmt, sizeof tmt, "%.*s%s.o", (int)(tl - 2), t, uses_threads ? "_mt" : wsfx);
       }
@@ -2562,7 +2569,7 @@ static int build_and_link(const CliOpts *o, const char *argv0, const char *ov_de
     }
     /* (a --debug or -g build's abort runtime gives the full uncaught report) */
     static char wrt[128];
-    snprintf(wrt, sizeof wrt, "%s/%s", tname,
+    snprintf(wrt, sizeof wrt, "%s%s/%s", tname, g_opt_int64 ? "-int64" : "",
              o->exc_abort ? (gc_none ? "libspinel_rt_noexc_nogc.a" : o->want_g ? "libspinel_rt_noexc_report.a" : "libspinel_rt_noexc.a")
                           : (gc_none ? "libspinel_rt_nogc.a" : "libspinel_rt.a"));
     rt_lib = wrt;
@@ -2631,7 +2638,7 @@ ready_to_link:;
     const char *missing = !file_exists(rtp) ? rtp : (o->target_wasi && g_wasm_missing_obj[0]) ? g_wasm_missing_obj : NULL;
     if (missing) {
       fprintf(stderr, "spinel: %s is not built: run `make %s` in the spinel tree\n",
-              missing, !o->target_wasi ? "noexc-runtimes" : o->target_em ? "emscripten-rt" : "wasm-rt");
+              missing, !o->target_wasi ? "noexc-runtimes" : g_opt_int64 ? "emscripten-rt-int64" : o->target_em ? "emscripten-rt" : "wasm-rt");
       free(cmd.p); free(bi.p);
       if (c_is_temp) remove(c_path);
       return 1;
@@ -2810,6 +2817,10 @@ int main(int argc, char **argv) {
      one, found through $WASI_SDK (or WASI_SDK_PATH, the sdk's own name for
      it), else /opt/wasi-sdk, where its installer puts it. */
   char wasi_cc[4096];
+  if (g_opt_int64 && (!o.target_em || o.exc_abort || g_gc_none)) {
+    fprintf(stderr, "spinel: --int64 is for --target=wasm32-emscripten, without --exceptions=abort or --gc=none\n");
+    return 1;
+  }
   /* wasm32-emscripten: emcc, as $EMCC names it, else the one on PATH */
   if (o.target_em && sp_streq(o.cc_cmd, "cc")) {
     const char *em = getenv("EMCC");
@@ -2829,6 +2840,7 @@ int main(int argc, char **argv) {
   int target_apple = 0, cc_excludes_newlib = 0;
   const char *cc_width_flag = probe_target_platform(o.cc_cmd, o.target_wasi, &sp_target_int_bits,
                                                    &target_i386, &target_apple, &cc_excludes_newlib);
+  if (g_opt_int64) sp_target_int_bits = 64;
   double tm_front = sp_timing_now();
   NodeTable *nt = sp_parse_file(o.source, argv[0]);
   if (nt && lazy_retry_begin(nt, &o)) {
