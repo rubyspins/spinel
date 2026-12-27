@@ -216,6 +216,13 @@ void prog_file_scopes(Compiler *c);
 void prog_refuse_loads(Compiler *c);
 void prog_refuse_nested_lambda_returns(Compiler *c);
 void prog_settle_files(Compiler *c);
+/* The files a load of file t runs (mark), whether running them may raise a LoadError, and the constant an
+   autoload whose load runs file f registers (guard_autoload_load_errors) */
+void prog_load_closure(Compiler *c, int t, unsigned char *mark);
+int prog_file_of_node(const NodeTable *nt, int node);   /* the graph file a node is in, -1 for none */
+int prog_files_may_raise_load_error(Compiler *c, const unsigned char *mark);
+int prog_autoload_may_raise_load_error(Compiler *c, int ld);
+int prog_autoload_const_of_file(Compiler *c, int f, char *buf, size_t bn);
 /* Is node in a required file prog_settle_files dropped, as no live require
    reaches it? */
 int prog_node_in_dropped_file(Compiler *c, int node);
@@ -277,6 +284,7 @@ const int *elab_node_parents(Compiler *c, int *n);
    `refine` only), and the environment of node id (an index into Compiler.rf_envs, 0 for none) */
 void rf_stamp(Compiler *c);
 void rf_drop_unactivated(Compiler *c);
+void rf_raise_conditional(Compiler *c);
 int rf_env_of(Compiler *c, int id);
 int prog_stmt_call_executable(Compiler *c, int node, int ci);
 int prog_sclass_call_executable(Compiler *c, int node);
@@ -406,6 +414,8 @@ typedef struct {
   unsigned char multi;  /* a self-receiver definer in an inherited class method recorded on each class self may be: its cell write selects by self's class */
   unsigned char unread; /* an opaque entry's: it may define only for a definer whose name the record cannot read (lr_opaque_unread) */
   unsigned char inherited; /* LR_VIS repeating inherited visibility leaves no local forwarding entry */
+  unsigned char word_makes; /* a class-side LR_VIS ahead of any entry of its class: 1 it makes one, 2 it repeats what the class inherits, 3 not
+                               known, 0 not asked yet (lr_run_vis) */
   unsigned char ordered_remove; /* Readers can observe only a prefix of this removal. */
   unsigned char alias_snapshot; /* LR_ALIAS_PENDING until resolved, LR_ALIAS_CELL for a run-time copy. */
   int capture_scope;   /* Addressable accessor body for instance_method and super_method. */
@@ -554,6 +564,9 @@ int elab_mod_prepended(Compiler *c, int m);
 /* The undef or removal leaving no method of the program at p, including
    mixins. Only an undef stops lookup before a builtin ancestor. */
 const LrDef *elab_instance_removal_at(Compiler *c, int cls, const char *name, LoadPoint p);
+/* Does lookup of cls's instance method name stop at an undef at p, a mixin's one included (an included module that
+   defines and then undefs the name hides the superclass's method)? 1 too where the record cannot tell. */
+int elab_undef_stop_at(Compiler *c, int cls, const char *name, LoadPoint p);
 /* Is instance lookup absent at the capture even through builtin ancestors and unplaced edits? */
 int elab_instance_missing_at(Compiler *c, int cls, const char *name, int site);
 /* the version of cls's method `name` (singleton when sg) live at p, through
@@ -864,6 +877,9 @@ int elab_method_vis_tied(Compiler *c, int cls, const char *name, int def_cls, Lo
    (LR_HAS_CELL): its versions a method's body makes may or may not have run, each with a cell that tells? The word then tests the
    cells, raises NameError where the name is absent, and changes the names from there on only where it passes (cplan_word_elem_presence) */
 int elab_word_elem_cell(Compiler *c, int node, int cls, int k);
+/* does the k-th element of visibility word node name a method class cls (side sg) surely has none of where the word runs:
+   one nothing makes, or one only method bodies make that run later or never? */
+int elab_word_elem_missing(Compiler *c, int node, int cls, int sg, int k);
 /* does word node take any name the run's cells decide on instance-side class cls (elab_word_elem_cell)? */
 int elab_word_has_cell(Compiler *c, int node, int cls);
 /* visibility word node's elements, and the name of the k-th (NULL for none or for one that is no name; *def says it is a def) */
@@ -1179,6 +1195,7 @@ int elab_version_on_singleton(Compiler *c, int cls, const char *name, int node);
    never where the program may keep a handler's Proc (at_exit's answer) and
    call it during the load. */
 typedef struct { LoadPoint from, to; unsigned char closed, wraps, never, post, after; } ElabWindow;
+typedef struct ClassValueVis { int may; ElabWindow w; } ClassValueVis;   /* cplan_class_value_vis */
 int elab_call_window(Compiler *c, int id, ElabWindow *w);
 /* is the def (a DefNode) made before call id can first run, in the order the load phase runs, so that every run of the call
    finds it? 0 where the record cannot say (a call in a closure that may run ahead of it, a def under a condition's window) */
@@ -1431,6 +1448,11 @@ int elab_main_object_one_entry(Compiler *c, const char *name);
    calls, which the arm reads of the version's visibility cell. Asked once
    per version (LrDef.arm_vis). */
 int elab_version_vis(Compiler *c, const ElabVersion *ev);
+/* The visibility method `name` (a class method when sg) has for call id on class cls by a word of a subclass
+   (`public :m`, `public_class_method :m`) that changed the one it inherits: the nearest class on cls's chain with an
+   entry of the name holds words alone, which surely run, ahead of the call. That class then has an entry of its own,
+   which no later word of the parent changes. -1 for any other. */
+int elab_class_word_vis(Compiler *c, int cls, int sg, const char *name, int id);
 int elab_physical_version_vis(Compiler *c, const ElabVersion *ev);
 /* ...and the visibility words that write that cell (`public :m`, in the
    version's history or the one that is one table entry with it), by the
@@ -1754,6 +1776,7 @@ int elab_body_visibility_at(Compiler *c, int node);
 /* method `name`'s visibility on cls (singleton when sg) at p: SP_VIS_*,
    -1 when not known or not defined */
 int elab_method_vis_at(Compiler *c, int cls, const char *name, int sg, LoadPoint p);
+int elab_no_version_before(Compiler *c, int cls, const char *name, int sg, LoadPoint p);   /* no version at or before p */
 /* the visibility bit (1 public, 2 protected, 4 private) of main's own
    method `name` where node runs: a top-level def or alias, a method of
    Object's own; 0 where main has none there; -1 where the record cannot
@@ -1770,6 +1793,10 @@ int elab_main_def_live_at(Compiler *c, int node, const char *name);
    record places it: no method of the class's own of the name has been made there (an own method list leaves it out);
    0 where the record cannot tell */
 int elab_own_defs_all_after(Compiler *c, int cls, const char *name, int node);
+/* The visibility class method `name` has on cls over the whole of window w (elab_call_window): the last entry ahead of w
+   on the class's side of the chain, where a word equal to what its class inherits at the word makes none, as CRuby has
+   it; -1 where an entry inside w may change it, or the record cannot tell */
+int elab_cmethod_vis_over(Compiler *c, int cls, const char *name, const ElabWindow *w);
 /* ... when no change of it follows: elab_method_vis_at's answer at p, or -1
    where an entry of the name's histories along cls's superclass chain at or
    after p (one in another region too, whose order is not known, and an
@@ -2066,6 +2093,7 @@ int enum_pair_spread_iter_name(const char *name);   /* a call whose block a step
 /* map and the selecting Enumerables, which a boxed Array answers a blockless
    call of with an Enumerator, as it does each (analyze_infer_recv.c) */
 int poly_blockless_enum_name(const char *name);
+int an_range_sub_own_each(Compiler *c, int k);   /* a subclass of Range with an #each of its own below Range */
 /* Is a block_given? or an iterator?, bare or on self, in the subtree at node (no nested def's or class's)? */
 int an_subtree_asks_block_given(const NodeTable *nt, int node);
 int poly_blockless_walk_enum_name(const char *name);
@@ -2378,6 +2406,7 @@ int an_program_makes_bsearch_enum(Compiler *c);   /* Array#bsearch without a blo
 int an_program_makes_collector_enum(Compiler *c);   /* a blockless, argless map, select, index, ... anywhere */
 const char *enum_walk_name(Compiler *c, int id, int recv, const char *name);
 int an_each_collector_arm(Compiler *c, int id);   /* an `each { }` a collector's Enumerator takes as a proc */
+int an_enum_each_source(Compiler *c, int recv);   /* the Enumerator an `each { }` on recv walks, or -1 */
 int an_block_in_collector_arm(Compiler *c, int id); /* its block also runs as a proc beside the inline walk */
 int an_block_value_dropped(Compiler *c, int id); /* Ruby throws away every answer of call id's literal block */
 int an_blockless_chunk_raises(Compiler *c, int id);   /* a blockless chunk_while / slice_when: ArgumentError */

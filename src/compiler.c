@@ -4025,6 +4025,9 @@ int comp_method_version(Compiler *c, int class_id, const char *name, int is_cm, 
   /* an instance chain ends at Object, whose methods the top level defines */
   if (mi < 0 && class_id >= 0 && !is_cm && (mi = sm_version(c, -1, name, 0, def_node)) < 0)
     mi = sm_version_renamed(c, -1, 0, def_node);
+  /* (or a `class Object` body does) */
+  int oc = mi < 0 && class_id >= 0 && !is_cm ? comp_core_class(c, CORE_OBJECT) : -1;
+  if (oc >= 0 && oc != class_id && ((mi = sm_version(c, oc, name, 0, def_node)) >= 0 || (mi = sm_version_renamed(c, oc, 0, def_node)) >= 0)) dc = oc;
   if (mi >= 0) { IMEMO_DEP_SCOPE(mi); if (def_class) *def_class = dc; }
   return mi;
 }
@@ -4796,6 +4799,12 @@ int comp_method_vis(ClassInfo *ci, const char *name) {
   return i >= 0 ? ci->vis_kinds[i] : SP_VIS_PUBLIC;
 }
 
+/* See compiler.h. */
+int comp_modfn_inst_vis(ClassInfo *mod, const char *name) {
+  int i = name ? vis_find(mod, name) : -1;
+  return i >= 0 ? mod->vis_kinds[i] : SP_VIS_PRIVATE;
+}
+
 int comp_method_vis_in_chain(Compiler *c, int class_id, const char *name) {
   if (g_method_table_check) mtab_read(c, MT_METHOD_VIS_IN_CHAIN, class_id, MTS_INST, name);
   return comp_method_vis_declared(c, class_id, name, NULL);
@@ -5243,6 +5252,8 @@ static int is_int_array_literal(Compiler *c, int node) {
   const NodeTable *nt = c->nt;
   NodeKind k = nt_kind(nt, node);
   if (k != NK_ArrayNode) return 0;
+  /* (one a store widened is built as the general Array) */
+  if (c->arr_want && node < c->node_cap && c->arr_want[node] == TY_POLY_ARRAY) return 0;
   int en = 0; const int *els = nt_arr(nt, node, "elements", &en);
   if (en == 0) return 0;
   for (int i = 0; i < en; i++) {
@@ -8674,12 +8685,11 @@ const char *comp_super_bowner(Compiler *c, const Scope *s, const char *uname) {
 }
 
 /* The proc-form clone scope `s` runs, or -1. A def that was cloned holds its
-   clone (Scope.pf_clone). A yielding def that lost its name to a later one in
-   its class, a reopen or a copy an include makes (pf_by_name), runs the clone
-   of the def that won: the method table's "a name runs its last def", asked
-   here, at the reader's site, as the table's answer for s's own name. That is
-   master's answer; where a call reaches the earlier def it runs the last
-   def's body, owed to the per-site question (one clone per reached version).
+   clone (Scope.pf_clone), a version a call binds by the load record its own.
+   A yielding def that lost its name to a later one in its class and that no
+   call binds so, a reopen or a copy an include makes (pf_by_name), runs the
+   clone of the def that won: the method table's "a name runs its last def",
+   asked here, at the reader's site, as the table's answer for s's own name.
    A version entry of a class that inherits the name defines none of its own
    (its versions are an ancestor's): it runs the clone of the nearest
    ancestor's def, as that ancestor's own entry does. */

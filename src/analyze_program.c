@@ -1957,6 +1957,125 @@ static int prog_missing_require_rescued(Compiler *c, const int *parent, ProgCons
   return 0;
 }
 
+int prog_file_of_node(const NodeTable *nt, int node) { return prog_file_of(nt, node); }
+/* The files a load of file t runs, t included: the target of every load in each of them, followed (mark[f] = 1). */
+void prog_load_closure(Compiler *c, int t, unsigned char *mark) {
+  const NodeTable *nt = c->nt;
+  int n = nt_nroots(nt);
+  if (t < 0 || t >= n) return;
+  mark[t] = 1;
+  for (int grew = 1; grew; ) {
+    grew = 0;
+    NT_FOREACH_KIND(nt, NK_LoadNode, ld) {
+      int f = prog_file_of(nt, ld), to = (int)nt_int(nt, ld, "target_file", -1);
+      if (f >= 0 && mark[f] && to >= 0 && to < n && !mark[to] && !is_load_how_missing(nt_str(nt, ld, "how"))) {
+        mark[to] = 1; grew = 1;
+      }
+    }
+  }
+}
+/* The gem names Kernel#gem finds (builtins/kernel_gem.rb's __sp_gem_names), or NULL where the helper is not
+   spliced; *n their count */
+static const int *prog_gem_names(const NodeTable *nt, int *n) {
+  *n = 0;
+  NT_FOREACH_KIND(nt, NK_DefNode, d) {
+    if (!sp_streq(nt_str(nt, d, "name"), "__sp_gem_names")) continue;
+    int body = nt_ref(nt, d, "body"), bn = 0;
+    const int *bv = body >= 0 && nt_kind(nt, body) == NK_StatementsNode ? nt_arr(nt, body, "body", &bn) : NULL;
+    if (bn == 1 && nt_kind(nt, bv[0]) == NK_ArrayNode) return nt_arr(nt, bv[0], "elements", n);
+  }
+  return NULL;
+}
+/* The name of gem call `id` (`gem "x"`, which desugar_kernel_gem renames __sp_kernel_gem) when it is one no gem
+   answers, a String literal not among Kernel#gem's names; NULL for any other call */
+static const char *prog_missing_gem(const NodeTable *nt, int id) {
+  const char *cn = nt_str(nt, id, "name");
+  if (!cn || !(sp_streq(cn, "gem") || sp_streq(cn, "__sp_kernel_gem"))) return NULL;
+  int r = nt_ref(nt, id, "receiver");
+  if (r >= 0 && nt_kind(nt, r) != NK_SelfNode && !(nt_is_const_ref_kind(nt_kind(nt, r)) && sp_streq(nt_str(nt, r, "name"), "Kernel")))
+    return NULL;
+  int argc = 0;
+  const int *argv = nt_call_args(nt, id, &argc);
+  const char *g = argc >= 1 && nt_kind(nt, argv[0]) == NK_StringNode ? nt_str(nt, argv[0], "content") : NULL;
+  int gn = 0;
+  const int *gv = g ? prog_gem_names(nt, &gn) : NULL;
+  if (!gv) return NULL;
+  for (int i = 0; i < gn; i++)
+    if (nt_kind(nt, gv[i]) == NK_StringNode && sp_streq(nt_str(nt, gv[i], "content"), g)) return NULL;
+  return g;
+}
+/* Can running the files marked raise a LoadError (a Gem::MissingSpecError included)? A require of no file, a gem
+   no gem answers or one whose name is computed, a require, load or gem left a call (a computed path), or a
+   LoadError the code names. A file of none of these cannot: its requires are compiled in. */
+int prog_files_may_raise_load_error(Compiler *c, const unsigned char *mark) {
+  const NodeTable *nt = c->nt;
+  static const NodeTable *at; static int at_count = -1; static unsigned char *raises;
+  int n = nt_nroots(nt);
+  if (at != nt || at_count != nt->count) {
+    free(raises);
+    raises = sp_xcalloc((size_t)n + 1, 1);
+    at = nt; at_count = nt->count;
+    NT_FOREACH_KIND(nt, NK_LoadNode, ld) {
+      int f = prog_file_of(nt, ld);
+      if (f >= 0 && is_load_how_missing(nt_str(nt, ld, "how"))) raises[f] = 1;
+    }
+    NT_FOREACH_KIND(nt, NK_CallNode, id) {
+      int f = prog_file_of(nt, id);
+      const char *cn = nt_str(nt, id, "name");
+      if (f < 0 || raises[f] || !cn) continue;
+      int gem = sp_streq(cn, "gem") || sp_streq(cn, "__sp_kernel_gem");
+      int argc = 0;
+      const int *argv = nt_call_args(nt, id, &argc);
+      if ((gem && (prog_missing_gem(nt, id) || argc < 1 || nt_kind(nt, argv[0]) != NK_StringNode)) ||
+          (nt_ref(nt, id, "receiver") < 0 && (sp_streq(cn, "require") || sp_streq(cn, "require_relative") || sp_streq(cn, "load"))))
+        raises[f] = 1;
+    }
+    const NodeKind ck[2] = { NK_ConstantReadNode, NK_ConstantPathNode };
+    for (int q = 0; q < 2; q++)
+      NT_FOREACH_KIND(nt, ck[q], id) {
+        int f = prog_file_of(nt, id);
+        const char *cn = nt_str(nt, id, "name");
+        if (f >= 0 && cn && (sp_streq(cn, "LoadError") || sp_streq(cn, "MissingSpecError") || sp_streq(cn, "MissingSpecVersionError")))
+          raises[f] = 1;
+      }
+  }
+  for (int f = 0; f < n; f++) if (mark[f] && raises[f]) return 1;
+  return 0;
+}
+/* Is LoadNode ld an autoload of a name written out whose load may raise a LoadError? */
+int prog_autoload_may_raise_load_error(Compiler *c, int ld) {
+  const NodeTable *nt = c->nt;
+  if (!nt_int(nt, ld, "autoload", 0) || !nt_str(nt, ld, "au_name")) return 0;
+  if (is_load_how_missing(nt_str(nt, ld, "how"))) return 1;
+  unsigned char *mark = sp_xcalloc((size_t)nt_nroots(nt) + 1, 1);
+  prog_load_closure(c, (int)nt_int(nt, ld, "target_file", -1), mark);
+  int may = prog_files_may_raise_load_error(c, mark);
+  free(mark);
+  return may;
+}
+/* The constant an autoload whose load runs file f registers, "Owner::Name" (the owner by its last name, none on
+   main), into buf; 0 when no autoload's load runs f */
+int prog_autoload_const_of_file(Compiler *c, int f, char *buf, size_t bn) {
+  const NodeTable *nt = c->nt;
+  int n = nt_nroots(nt);
+  if (f < 0 || f >= n) return 0;
+  unsigned char *mark = sp_xcalloc((size_t)n + 1, 1);
+  int found = 0;
+  NT_FOREACH_KIND(nt, NK_LoadNode, ld) {
+    if (!nt_int(nt, ld, "autoload", 0) || !nt_str(nt, ld, "au_name")) continue;
+    memset(mark, 0, (size_t)n + 1);
+    prog_load_closure(c, (int)nt_int(nt, ld, "target_file", -1), mark);
+    if (!mark[f]) continue;
+    const char *ow = nt_str(nt, ld, "au_owner");
+    if (ow && !sp_streq(ow, "Object")) snprintf(buf, bn, "%s::%s", ow, nt_str(nt, ld, "au_name"));
+    else snprintf(buf, bn, "%s", nt_str(nt, ld, "au_name"));
+    found = 1;
+    break;
+  }
+  free(mark);
+  return found;
+}
+
 /* The warning a require of no file gets where the program runs it (seen,
    prog_reach), unless an enclosing rescue clause catches the LoadError it
    raises (prog_missing_require_rescued: the fat-binary fallback,
@@ -1987,8 +2106,30 @@ static void prog_warn_missing(Compiler *c, const unsigned char *seen) {
               nt_str(nt, id, "path"));
       exit(1);
     }
-    fprintf(stderr, "warning: %s:%lld: cannot load such file -- %s (the %s raises LoadError when it runs)\n",
-            file ? file : "-", nt_int(nt, id, "node_line", 0), nt_str(nt, id, "path"), nt_str(nt, id, "method"));
+    char au[256];
+    const char *an = nt_int(nt, id, "autoload", 0) ? nt_str(nt, id, "au_name") : NULL, *ow = an ? nt_str(nt, id, "au_owner") : NULL;
+    if (ow) snprintf(au, sizeof au, "%s%s%s", sp_streq(ow, "Object") ? "" : ow, sp_streq(ow, "Object") ? "" : "::", an);
+    if (ow || prog_autoload_const_of_file(c, prog_file_of(nt, id), au, sizeof au))
+      fprintf(stderr, "warning: %s:%lld: cannot load such file -- %s (the LoadError is raised where %s is first used)\n",
+              file ? file : "-", nt_int(nt, id, "node_line", 0), nt_str(nt, id, "path"), au);
+    else
+      fprintf(stderr, "warning: %s:%lld: cannot load such file -- %s (the %s raises LoadError when it runs)\n",
+              file ? file : "-", nt_int(nt, id, "node_line", 0), nt_str(nt, id, "path"), nt_str(nt, id, "method"));
+  }
+  /* ...and a gem no gem answers (Kernel#gem's Gem::MissingSpecError) */
+  NT_FOREACH_KIND(nt, NK_CallNode, id) {
+    if (seen[id] != 1) continue;
+    const char *g = prog_missing_gem(nt, id);
+    if (!g || prog_missing_require_rescued(c, parent, &cs_idx, id)) continue;
+    int r = prog_root_of(c, parent, id);
+    const char *file = r >= 0 ? nt_str(nt, r, "file_path") : nt_file_path(nt, (int)nt_int(nt, id, "node_file", 0));
+    char au[256];
+    if (prog_autoload_const_of_file(c, prog_file_of(nt, id), au, sizeof au))
+      fprintf(stderr, "warning: %s:%lld: could not find gem '%s' (the Gem::MissingSpecError is raised where %s is first used)\n",
+              file ? file : "-", nt_int(nt, id, "node_line", 0), g, au);
+    else
+      fprintf(stderr, "warning: %s:%lld: could not find gem '%s' (the gem raises Gem::MissingSpecError when it runs)\n",
+              file ? file : "-", nt_int(nt, id, "node_line", 0), g);
   }
   free(dstate);
   free(cs_idx.shared.slots);
