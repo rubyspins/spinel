@@ -7,11 +7,22 @@
 #include <sys/types.h>
 #include <stdint.h>
 #include <errno.h>
+#include <sys/uio.h>
 typedef uint32_t socklen_t;
 typedef uint16_t sa_family_t;
 struct sockaddr { sa_family_t sa_family; char sa_data[14]; };
 struct sockaddr_storage { sa_family_t ss_family; char ss_data[126]; };
-struct msghdr;
+struct msghdr {
+  void *msg_name; socklen_t msg_namelen;
+  struct iovec *msg_iov; int msg_iovlen;
+  void *msg_control; socklen_t msg_controllen;
+  int msg_flags;
+};
+struct cmsghdr { socklen_t cmsg_len; int cmsg_level, cmsg_type; };
+#define CMSG_FIRSTHDR(m)  ((struct cmsghdr *)0)   /* no message arrives, so none has any */
+#define CMSG_NXTHDR(m, c) ((struct cmsghdr *)0)
+#define CMSG_DATA(c)      ((unsigned char *)((c) + 1))
+#define SCM_RIGHTS 1
 #define AF_UNSPEC 0
 #define AF_INET   2
 #define AF_INET6  10
@@ -64,6 +75,8 @@ static inline ssize_t sendto(int fd, const void *b, size_t n, int f, const struc
 static inline ssize_t recvfrom(int fd, void *b, size_t n, int f, struct sockaddr *a, socklen_t *l) {
   (void)fd; (void)b; (void)n; (void)f; (void)a; (void)l; errno = ENOSYS; return -1;
 }
+static inline ssize_t recvmsg(int fd, struct msghdr *m, int f) { (void)fd; (void)m; (void)f; errno = ENOSYS; return -1; }
+static inline ssize_t sendmsg(int fd, const struct msghdr *m, int f) { (void)fd; (void)m; (void)f; errno = ENOSYS; return -1; }
 static inline int getsockopt(int fd, int lv, int o, void *v, socklen_t *l) { (void)fd; (void)lv; (void)o; (void)v; (void)l; errno = ENOSYS; return -1; }
 static inline int setsockopt(int fd, int lv, int o, const void *v, socklen_t l) { (void)fd; (void)lv; (void)o; (void)v; (void)l; errno = ENOSYS; return -1; }
 static inline int getsockname(int fd, struct sockaddr *a, socklen_t *l) { (void)fd; (void)a; (void)l; errno = ENOSYS; return -1; }
