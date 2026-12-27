@@ -1464,6 +1464,10 @@ install: all bin/spin noexc-runtimes
 	    install -m 644 $$a $(SPNLDIR)/lib/wasm32-wasi/; \
 	  fi; \
 	done
+	@if [ -f $(SP_RT_EM_INT64_LIB) ]; then \
+	  install -d $(SPNLDIR)/lib/wasm32-emscripten-int64; \
+	  install -m 644 $(SP_RT_EM_INT64_LIB) $(SPNLDIR)/lib/wasm32-emscripten-int64/; \
+	fi
 	@for a in $(SP_RT_EM_LIB) $(SP_RT_EM_NOEXC_LIB) $(SP_RT_EM_NOEXC_REPORT_LIB) $(SP_RT_EM_NOGC_LIB) $(SP_RT_EM_NOEXC_NOGC_LIB); do \
 	  if [ -f $$a ]; then \
 	    install -d $(SPNLDIR)/lib/wasm32-emscripten; \
