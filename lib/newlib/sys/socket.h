@@ -54,6 +54,8 @@ struct cmsghdr { socklen_t cmsg_len; int cmsg_level, cmsg_type; };
 #define MSG_OOB       0x01
 #define MSG_PEEK      0x02
 #define MSG_DONTROUTE 0x04
+#define MSG_CTRUNC    0x08
+#define MSG_TRUNC     0x20
 #define MSG_WAITALL   0x100
 #define MSG_DONTWAIT  0x40
 #define MSG_NOSIGNAL  0x4000
