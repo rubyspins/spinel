@@ -1388,16 +1388,6 @@ static const char *slot_zero(Compiler *c, TyKind t) {
   return default_value_from_compiler(c, t);
 }
 
-/* Is `id` somewhere inside the subtree at `root`? */
-static int node_in_subtree(const NodeTable *nt, int root, int id) {
-  if (root < 0) return 0;
-  if (root == id) return 1;
-  int ch;
-  for (NtChildIter ci = nt_children(nt, root); nt_child_next(nt, &ci, &ch); )
-    if (node_in_subtree(nt, ch, id)) return 1;
-  return 0;
-}
-
 /* A NameError's class and those above it (rescue_chain_catches) */
 static const char *const nameerror_above[] = { "NameError", "StandardError", "Exception", "Object", "BasicObject",
                                                "Kernel", NULL };
@@ -1414,11 +1404,11 @@ static int const_ref_is_rescued(Compiler *c, int id) {
     if (k == NK_BeginNode) {
       int rc = nt_ref(nt, b, "rescue_clause");
       if (rc < 0 || !rescue_chain_catches(c, rc, nameerror_above, 1)) continue;
-      if (node_in_subtree(nt, nt_ref(nt, b, "statements"), id)) return 1;
+      if (nt_subtree_contains(nt, nt_ref(nt, b, "statements"), id)) return 1;
     }
     /* `X rescue fallback` catches StandardError, so it catches this too */
     else if (k == NK_RescueModifierNode &&
-             node_in_subtree(nt, nt_ref(nt, b, "expression"), id)) return 1;
+             nt_subtree_contains(nt, nt_ref(nt, b, "expression"), id)) return 1;
   }
   return 0;
 }
@@ -1432,7 +1422,7 @@ static int const_ref_is_guarded(Compiler *c, int id) {
   const NodeTable *nt = c->nt;
   NT_FOREACH_KIND(nt, NK_AndNode, b) {
     if (!comp_defined_guard_false(c, nt_ref(nt, b, "left"))) continue;
-    if (node_in_subtree(nt, nt_ref(nt, b, "right"), id)) return 1;
+    if (nt_subtree_contains(nt, nt_ref(nt, b, "right"), id)) return 1;
   }
   return 0;
 }
@@ -1489,7 +1479,7 @@ static void warn_undefined_constant(Compiler *c, int id, const char *nm) {
 static void warn_undefined_constant_why(Compiler *c, int id, const char *nm, const char *why) {
   static char seen[64][128];
   static int nseen = 0;
-  if (!nm || !*nm) return;
+  if (!nm || !*nm || nt_int(c->nt, id, "au_guarded", 0)) return;
   for (int i = 0; i < nseen; i++) if (sp_streq(seen[i], nm)) return;
   if (nseen < 64) { snprintf(seen[nseen], sizeof seen[0], "%s", nm); nseen++; }
   int ln = (int)nt_int(c->nt, id, "node_line", 0);
@@ -3588,10 +3578,28 @@ static void const_raise_close(Buf *b) { buf_puts(b, "), ((sp_Class){-1}))"); }
 /* `checks` is the text of the parents' presence checks (it opens a comma
    expression and ends with ", "), or empty: they go into the message operand,
    so an unset parent's NameError still comes first. */
-static void emit_const_undefined_raise(Buf *b, const char *checks, const char *name) {
+/* NameError#receiver is the class the name was looked up in, the path's scope (`K::B3`), else Object: staged in the
+   message operand, which keeps the raise at the head of the text */
+static void emit_const_undefined_raise(Compiler *c, Buf *b, const char *checks, const char *name) {
+  const char *sep = name ? strrchr(name, ':') : NULL;
+  int k = -1;
+  if (sep && sep - name >= 2 && sep[-1] == ':') {
+    char scope[256];
+    size_t n = (size_t)(sep - 1 - name);
+    if (n < sizeof scope) {
+      memcpy(scope, name, n); scope[n] = 0;
+      /* (a builtin scope's class value carries the builtin's id, below zero; 0 is none) */
+      int bk = builtin_class_id(scope);
+      k = bk < 0 ? bk : comp_class_at_ruby_path(c, scope);
+      if (k >= 0 && c->classes[k].is_builtin_const) k = -1;
+    }
+  }
+  else k = builtin_class_id("Object");
   const_raise_open(b);
-  if (checks && checks[0]) buf_printf(b, "%s\"uninitialized constant %s\")", checks, name);
-  else buf_printf(b, "\"uninitialized constant %s\"", name);
+  if (checks && checks[0]) buf_puts(b, checks);
+  if (sep && k == -1) buf_printf(b, "\"uninitialized constant %s\"", name);
+  else buf_printf(b, "(sp_exc_stage_recv(sp_box_class((sp_Class){%d, NULL})), \"uninitialized constant %s\")", k, name);
+  if (checks && checks[0]) buf_puts(b, ")");
   const_raise_close(b);
 }
 
@@ -4050,7 +4058,7 @@ static int emit_constant_value(Compiler *c, int id, Buf *b, Buf *checks, const N
             warn_undefined_constant(c, id, nm);
           char mname[512];
           const char *mn = const_missing_name(c, id, nm, mname, sizeof mname);
-          if (!emit_scg_receiver_raise(c, id, mn, b)) emit_const_undefined_raise(b, NULL, mn);
+          if (!emit_scg_receiver_raise(c, id, mn, b)) emit_const_undefined_raise(c, b, NULL, mn);
         }
       }
       emit_const_read_close(c, id, NULL, b);
@@ -4555,7 +4563,7 @@ static int emit_constant_value(Compiler *c, int id, Buf *b, Buf *checks, const N
       /* (`self::X`'s reader of a name only the top level binds reads it by the class's own path, which misses:
          the message names the class the call runs on, desugar_self_const_get) */
       if (!(!(checks->p && checks->p[0]) && const_node_class_index(c, par_idc) >= 0 && emit_scg_receiver_raise(c, id, fullname, b)))
-        emit_const_undefined_raise(b, checks->p, fullname);
+        emit_const_undefined_raise(c, b, checks->p, fullname);
       checks->len = 0;
     }
     return 1;
@@ -4617,7 +4625,7 @@ void emit_const_lookup_failure(Compiler *c, int id, Buf *b) {
     warn_undefined_constant_why(c, id, full, "the class or module the path names it in holds no such constant");
   Buf pre = {0};
   emit_const_read_prefix(c, par, &pre);
-  emit_const_undefined_raise(b, pre.p, full);
+  emit_const_undefined_raise(c, b, pre.p, full);
   free(pre.p);
 }
 
@@ -4689,7 +4697,7 @@ static void emit_defined_seg_test(Compiler *c, int seg, Buf *b) {
   ConstReadEffect ce = an_const_read_effect(c, seg);
   buf_puts(b, "(");
   if (ce.presence) buf_printf(b, "cst_%s__set", ce.presence->name);
-  else if (ce.class_presence) buf_printf(b, "sp_class_present_%d", ce.class_presence - 1);
+  else if (ce.class_presence) emit_class_present(c, ce.class_presence - 1, b);
   else buf_puts(b, "0");
   buf_puts(b, ")");
 }
@@ -4807,7 +4815,7 @@ static int defined_value_path(Compiler *c, int v, Buf *b) {
     }
     else if (ci2 < 0 && (vc = const_path_value_class(c, k, nm)) >= 0 && an_class_presence_is_read(c, vc)) {
       /* (a class opened where the run decides: its presence flag) */
-      buf_printf(b, " case %d: if (sp_class_present_%d) _t%d_r = ", k, vc, tk);
+      buf_printf(b, " case %d: if (", k); emit_class_present(c, vc, b); buf_printf(b, ") _t%d_r = ", tk);
       emit_defined_label(b, "constant"); buf_puts(b, "; break;");
     }
     else if (ci2 >= 0 || vc >= 0) {
@@ -5111,7 +5119,7 @@ static int emit_defined_value_core(Compiler *c, int id, Buf *b, const NodeTable 
       if (ci2 >= 0 && const_has_flag(&c->consts[ci2])) buf_printf(b, " && cst_%s__set", c->consts[ci2].name);
       else if (ci2 >= 0 && ty_is_builtin_ptr(c->consts[ci2].type) && !an_const_read_finds(c, v, c->consts[ci2].name))
         buf_printf(b, " && cst_%s", c->consts[ci2].name);
-      else if (ci2 < 0 && vc >= 0 && an_class_presence_is_read(c, vc)) buf_printf(b, " && sp_class_present_%d", vc);
+      else if (ci2 < 0 && vc >= 0 && an_class_presence_is_read(c, vc)) { buf_puts(b, " && "); emit_class_present(c, vc, b); }
       buf_printf(b, ") _dv%d = ", t);
       if (found) emit_defined_label(b, "constant"); else buf_puts(b, "NULL");
       buf_printf(b, "; _dv%d; })", t);

@@ -309,6 +309,7 @@ int boxed_operand_allocates_beside(Compiler *c, int v);
 int string_slot_read(Compiler *c, int v);
 int sb_shadowed_reader(const Compiler *c, int node);
 int sb_shim_args_first(Compiler *c, int id, Buf *pre, int indent);
+int str_bang_args_staged(Compiler *c, int id);
 int str_bang_args_then_freeze(Compiler *c, int id, int tsb, int nil_due, Buf *pre, int indent);
 int strbuf_recv_handle_due(Compiler *c, int id, int recv, int *nil_due, Buf *out);
 int str_mut_var_recv(Compiler *c, int recv);
@@ -902,6 +903,10 @@ int scalar_op_over_numbers(Compiler *c, int id);   /* ...of Integers and Floats 
 int scalar_op_runs_no_code(Compiler *c, int id);   /* ...whose operands run no code of the program's */
 int scalar_op_may_raise(Compiler *c, int id);   /* ...that can raise (a zero divisor, an Integer power, a nil operand) */
 int operand_op_may_raise(Compiler *c, int id);   /* a subtree holding one (`f(1 / n)`, `[x % 0.0]`) */
+int sub_operand_may_raise(Compiler *c, int id);   /* ...as an argument of sub or gsub */
+/* The arguments of a sub or gsub a nil receiver runs before it raises, those that may raise among them */
+extern const int *g_nil_sub_argv;
+extern int g_nil_sub_argc;
 /* The operands a value runs before the call in it that finds no method
    where it runs (cplan_missing), each a whole subtree its caller runs for
    its effect; a growable list. */
@@ -1003,7 +1008,6 @@ CgRestart restart_target(int label);
 int redo_label_push(int owner);
 void emit_redo_transfer(Buf *b);
 int block_of_body(Compiler *c, int body);
-int block_param_rebind_len(const NodeTable *nt, int body);
 
 /* When set inside a loop-as-expression, BreakNode assigns its value here. */
 /* Valued-break-from-block state (see codegen_util.c). */
@@ -1023,9 +1027,24 @@ extern CgFaceLive g_face_live;
    frame named by g_proc_return_home (a C expr reading the proc's capture). */
 int cmethod_takes_self_cls(Compiler *c, const Scope *s);
 int cmethod_needs_specialization(Compiler *c, int mi, int ci, int def_cls, int *has_new);   /* analyze_scope.c */
+int cmethod_copy_for_override_only(Compiler *c, int mi, int ci, int def_cls, int sibling_ok);             /* analyze_scope.c */
+int cmethod_copy_for_new_only(Compiler *c, int mi, int ci, int def_cls);                    /* analyze_scope.c */
+/* A copy of an inherited class method folded into the original it was made
+   from (cm_fold_plan, codegen.c): the original takes the receiving class and,
+   at each call the copy binds to another class method, switches on it. */
+int cm_fold_host_of(int si);   /* the original copy si folds into, -1 for none */
+/* At bare call id of a fold host encl, binding smi: the folded copies' arms
+   ahead of the call to smi, `key == k ? <call of k's method> : ` each, into b.
+   How many it wrote */
+int cm_fold_emit_arms(Compiler *c, int id, Scope *encl, int smi, const char *key, Buf *b,
+                      void (*emit_arm)(Compiler *, int, Scope *, int, int, Buf *));
+int cm_fold_marks_call(int id);   /* (SPINEL_CM_FOLD_CHECK) a call the check marks */
 enum { CM_SELF_LIST = 2 };   /* (cmethod_takes_self_cls: for a bare list or query of the instance methods alone) */
 /* self, boxed, in method scope s of class s->class_id: a builtin's reopening holds it as the builtin's own value */
 void emit_reopen_self_boxed(Compiler *c, Scope *s, Buf *b);
+int self_is_vptr(Compiler *c, int cid, const char *selfptr);
+int emit_arm_self_boxed(Compiler *c, int cid, int defcls, const char *selfptr, int vptr, Buf *b);
+void emit_class_self_boxed(Compiler *c, int cls, int mi, const char *self, Buf *b);
 /* A receiver value already known at the call site, independent of the static owner. */
 const char *emit_cmethod_class_value_arg(Compiler *c, int mi, const char *value, Buf *b);
 const char *emit_cmethod_self_cls_arg(Compiler *c, int mi, int recv_cls, const char *recv_val, Buf *b);
@@ -1213,8 +1232,12 @@ const char *codegen_out_path(const char *path, char *buf, size_t sz);
 
 /* Static regex-literal table: each distinct (source, flags) pair compiles
    lazily on first use via a per-literal getter (`g_re.name[i]`), called at
-   use sites as `re_pat_name(i)`. */
-typedef struct { char **src; int *flg; char **name; char **call; int count, cap; } CgRegexTable;
+   use sites as `re_pat_name(i)`. `once_nid` lists each `/.../o` node whose
+   interpolated pattern shares one TU-scope cache slot (`sp_re_once_<nid>`). */
+typedef struct {
+  char **src; int *flg; char **name; char **call; int count, cap;
+  int *once_nid; int once_count, once_cap;
+} CgRegexTable;
 extern CgRegexTable g_re;
 
 
@@ -1266,11 +1289,13 @@ typedef struct {
   int re_init_needed, exc_reinit_hook; /* exc_reinit_hook: builtin exc reopened with initialize (sp_user_exc_reinit) */
   unsigned char *pruned_consts, *pruned_const_nodes;
   int pruned_consts_n, pruned_const_nodes_n, pruned_const_any;
+  unsigned char *cycle_sizes;   /* by class, how the size hook answers its objects' (cycle_size_arm), where has_cycle_size */
 } CgProgFlags;
 extern CgProgFlags g_cgp;
 static inline void cg_prog_flags_reset(void) {
   free(g_cgp.pruned_consts);
   free(g_cgp.pruned_const_nodes);
+  free(g_cgp.cycle_sizes);
   memset(&g_cgp, 0, sizeof g_cgp);
   g_cgp.tu_poly_values = 1;
 }
@@ -2354,6 +2379,7 @@ void emit_const_flag_set(const LocalVar *lv, const char *key, Buf *b, int indent
 int emit_const_read_stmt(Compiler *c, int id, Buf *b, int indent);
 int emit_const_read_prefix(Compiler *c, int id, Buf *b);
 int emit_undefined_const_test(Compiler *c, int id, TyKind result, Buf *b);
+void emit_class_present(Compiler *c, int ci, Buf *b);
 void emit_const_read_open(Compiler *c, int id, const LocalVar *lv, Buf *b);
 void emit_const_read_close(Compiler *c, int id, const LocalVar *lv, Buf *b);
 int emit_const_class_call_wrap(Compiler *c, int id, Buf *b, void (*emit)(Compiler *, int, Buf *));
@@ -3812,6 +3838,9 @@ int str_each_recv_shares(Compiler *c, int recv);
 int str_each_enum_keeps(Compiler *c, int id);   /* a String iterator's Enumerator holds the handle */
 int str_enum_h_made(Compiler *c);                   /* ...does the program make one anywhere */
 int emit_unresolved_call(Compiler *c, int id, Buf *b);
+int class_size_hooked(Compiler *c, int k);   /* codegen.c */
+int program_range_sub_each(Compiler *c);   /* has the program a subclass of Range with an #each of its own? */
+void emit_range_sub_walk(Compiler *c, int site, int tv, Buf *b);
 void refuse_top_def_on_other_self(Compiler *c, int id, const char *name);
 /* The raise of a receiverless call on an object self that an undef stops:
    CRuby's NameError for a bare name, NoMethodError otherwise, naming self
@@ -4107,6 +4136,8 @@ void emit_root_cstr(Buf *b, int t, const char *init, const char *term);
 void emit_root_cstrf(Buf *b, int t, const char *term, const char *init_fmt, ...)
     __attribute__((format(printf, 4, 5)));
 void emit_root_boxed_node(Compiler *c, int node, int t, const char *term, Buf *b);
+int cg_program_cbi(Compiler *c);
+void emit_hash_ident_copy(Compiler *c, TyKind dt, int dst, TyKind st, int src, Buf *b, int ind);
 void emit_root_ptr_node(Compiler *c, const char *type, int node, int t, const char *term, Buf *b);
 void emit_root_str_node(Compiler *c, int node, int path, int t, const char *term, Buf *b);
 /* root a block-value temp where its block body has an `ensure` (codegen_fold.c) */
@@ -4311,7 +4342,8 @@ const char *oint_unbox(TyKind t);   /* "sp_unbox_oint" / "sp_unbox_ofloat" */
 int oint_kind(TyKind t);
 /* a local's / parameter's slot is an sp_oint / sp_ofloat */
 int slot_is_oint(const LocalVar *lv);
-/* Bind a yielded Integer temp in the block parameter's storage. */
+/* Bind a yielded Integer temp or C expression in the block parameter's storage. */
+void emit_int_block_local_expr(Buf *b, const LocalVar *slot, const char *local, const char *expr);
 void emit_int_block_local(Buf *b, const LocalVar *slot, const char *local, int temp);
 /* one zip (or product) block param from an element read `src` of type src_ty */
 void emit_zip_block_param(Compiler *c, TyKind slot, TyKind src_ty, const char *src, Buf *b);

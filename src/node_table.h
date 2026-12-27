@@ -796,6 +796,17 @@ int nt_subtree_has_kind(const NodeTable *nt, int root, NodeKind k);
 int nt_subtree_has_any_kind(const NodeTable *nt, int root, const NodeKind *ks, int nk);
 /* Does the subtree rooted at `root` contain node `target`? */
 int nt_subtree_contains(const NodeTable *nt, int root, int target);
+/* Does any node under `root` carry the name `name` (a local, a parameter, a call)? */
+int nt_subtree_has_name(const NodeTable *nt, int root, const char *name);
+/* Set mark[id] for every node under `root`; one marked already is not entered */
+void nt_subtree_mark(const NodeTable *nt, int root, unsigned char *mark);
+/* The name a constant write (`Pt = ...`, `::Pt = ...`, `Box::Pt ||= ...`, a
+   multiple assignment's target) gives a value, or NULL for another node */
+const char *nt_const_write_name(const NodeTable *nt, int id);
+/* Is node id (par[] its parents) an unconditional statement of a file's top
+   level, or of class and module bodies that are: never inside a branch, loop,
+   method, block, singleton class or a value? */
+int nt_in_top_or_class_body(const NodeTable *nt, const int *par, int id);
 /* The ids of the subtrees at roots[0..n), each once, in walk order (a node
    two roots share is listed once): a malloc'd list the caller frees, its
    length in *out. A walk of those subtrees alone. */
@@ -839,6 +850,9 @@ int nt_call_args_plain(const NodeTable *nt, int id);
    overwrite a field of the same key if present, else append it. */
 int  nt_new_node(NodeTable *nt, const char *type);                 /* new id, -1 on OOM */
 void nt_node_set_type(NodeTable *nt, int id, const char *type);    /* retype in place */
+/* Hide node id from its kind (a NilNode, its fields kept), its kind and flags kept in *kind and *flags; and back */
+void nt_node_park(NodeTable *nt, int id, unsigned char *kind, unsigned char *flags);
+void nt_node_unpark(NodeTable *nt, int id, unsigned char kind, unsigned char flags);
 void nt_node_reset(NodeTable *nt, int id, const char *type);
 void nt_node_reset_keep_loc(NodeTable *nt, int id, const char *type);
 void nt_node_set_str(NodeTable *nt, int id, const char *key, const char *val);
@@ -1389,6 +1403,14 @@ static inline unsigned nt_arg_shape(NodeKind k) {
   case NK_ForwardingArgumentsNode: return NT_ARG_FORWARDING;
   default: return 0;
   }
+}
+/* Does keyword hash kwh hold a `**` (or anything but plain pairs, or none: a `**{}` folded away)? */
+static inline int nt_kwh_spreads(const NodeTable *nt, int kwh) {
+  int en = 0;
+  const int *el = nt_arr(nt, kwh, "elements", &en);
+  if (en == 0) return 1;
+  for (int j = 0; j < en; j++) if (nt_kind(nt, el[j]) != NK_AssocNode) return 1;
+  return 0;
 }
 /* Is any of argv[0..argc) one of the shapes (a mask of NT_ARG_*)? The single
    shapes below name the common questions; a caller that asks for several

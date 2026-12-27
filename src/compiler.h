@@ -34,6 +34,7 @@ int        sp_feature_required(const char *name); /* require was actually writte
 int        sp_features_required_count(void);
 /* Add a `-I <dir>` feature search root. */
 void sp_add_feature_root(const char *dir);
+int sp_feature_root_list(const char *const **out);
 
 /* Method visibility (see ClassInfo.vis_names). Default/absent is public. */
 enum { SP_VIS_PUBLIC = 0, SP_VIS_PRIVATE = 1, SP_VIS_PROTECTED = 2 };
@@ -785,9 +786,11 @@ typedef struct {
                                body: the method's value is its own tail, not
                                the block's, unlike the self-recursive form */
   int lowered_ret_open; /* a lowered method whose return was not typed yet
-                           when it was lowered: it follows the body after
-                           (analyze_pass). 2 while it holds the TY_INT slot
-                           the lowering declared, which the body replaces */
+                           when it was lowered, or was typed by the first of
+                           call sites whose blocks answer different types:
+                           it follows the body after (analyze_pass). 2 while
+                           it holds the TY_INT slot the lowering declared,
+                           which the body replaces; 3 where the sites differ */
   int lowered_carries_block_value; /* the self-recursive lowering, for a method
                                whose RETURN VALUE comes out of a `yield`
                                (`return yield if ...`). Then the call site is
@@ -1014,6 +1017,8 @@ typedef struct {
   int def_node;        /* ClassNode id */
   unsigned char presence_read; /* constant pass: a read consumes the creation flag */
   unsigned char path_ns;       /* constant pass: encloses a path builder's class (an_class_needs_presence) */
+  int au_err;          /* the global $__spinel_au_err_<au_err> holds the LoadError the autoload of this class kept
+                          (guard_autoload_load_errors), 0 for none */
   int parent;          /* superclass index, or -1 */
   char **ivars;        /* instance variable names, incl. leading '@' */
   NameIdx ivars_ix;    /* comp_ivar_index's index of ivars */
@@ -2076,6 +2081,9 @@ typedef struct {
   /* Kernel#Complex converts a lone program object through its #to_c (row 9
      of the bridge): the program calls Complex and defines a to_c */
   int uses_c_conv;
+  /* a warn of the program may be given a category that is no Symbol, and the program has a #to_sym (or a
+     method_missing): the bridge carries the #to_sym row (12, sp_warn_opt_cat_name) */
+  int uses_sym_conv;
   /* desugar_conv_method_missing made a method for a conversion: without one no class is asked for it */
   int has_conv_mm;
   /* the methods CRuby calls that the program does not name, as the last
@@ -2594,6 +2602,7 @@ typedef struct {
     int infer_getter_write_pending;
     int ie_rself_done;
     int ie_bind_lambda;   /* a define_method of a Proc value runs it as a lambda (__ie_bind) */
+    int yield_ret_boxed;   /* the return of a lowered yielder whose sites' blocks differ was boxed after its callers read it typed: a block that calls it may answer a box now (analyze_pass) */
     int yvt_unify_all;
     int yvt_poly_join;   /* yield_value_type: a site on a boxed receiver joins its unknown block, as poly */
     int yvt_mi[32];
@@ -2835,6 +2844,9 @@ int    comp_scope_is_private_helper(Compiler *c, int si);
 /* Is scope si a method the builtins/ prelude defines (its def stamped node_bi): the builtin's own
    implementation, which a call that reaches it answers as that builtin does. See analyze_util.c. */
 int    comp_scope_is_prelude(Compiler *c, int si);
+/* Is scope si a bundled method whose body the analysis parked, unreached (analyze.c); and the stop where one is needed after all */
+int    an_reach_skips(const Compiler *c, int s);
+void   an_reach_skip_stop(const Compiler *c, int s);
 int    comp_method_is_private_helper(Compiler *c, int cid, const char *m);
 int    comp_name_is_private_helper(Compiler *c, const char *m);
 /* Does no Ruby method answer to `m`, though a scope has the name: a
@@ -3542,6 +3554,9 @@ void       comp_cmethod_extend_vis_set(ClassInfo *ci, const char *name, int kind
 int        comp_cmethod_vis_declared(Compiler *c, int class_id, const char *name, int *at);
 /* Visibility of `name` declared directly on this class (SP_VIS_PUBLIC if none). */
 int        comp_method_vis(ClassInfo *ci, const char *name);
+/* The visibility of the instance method module_function leaves in module mod: private, or what a word after it gives
+   (`module_function :f; public :f`) */
+int comp_modfn_inst_vis(ClassInfo *mod, const char *name);
 /* Visibility of `name` as resolved up class_id's ancestor chain: the first
    class with an explicit entry wins (a subclass may re-`public` an inherited
    private method), defaulting to SP_VIS_PUBLIC when none records it. */
