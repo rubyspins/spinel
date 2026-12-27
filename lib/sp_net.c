@@ -1097,6 +1097,9 @@ ssize_t sp_net_recvmsg_now(int fd, char *buf, size_t cap, int flags, void *ctl, 
    Linux installs a set of its own, to be closed too; elsewhere a peeked
    message holds no descriptors of this process, only the sender's bytes. */
 void sp_net_close_rights(void *ctl, size_t ctllen, int peek) {
+#ifndef SCM_RIGHTS   /* lwIP passes no descriptors: there are none to close */
+    (void)ctl; (void)ctllen; (void)peek;
+#else
 #ifndef __linux__
     if (peek) return;
 #else
@@ -1118,6 +1121,7 @@ void sp_net_close_rights(void *ctl, size_t ctllen, int peek) {
             if (rfd >= 0) close(rfd);
         }
     }
+#endif
 }
 /* sa of salen bytes is the destination, or none for salen 0 */
 ssize_t sp_net_sendmsg_now(int fd, const char *data, size_t len, int flags, const char *sa, size_t salen) {
