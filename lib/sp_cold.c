@@ -5075,10 +5075,16 @@ sp_File *sp_file_stat_handle(const char *path) {SP_GC_ROOT_STR(path); sp_file_pa
 }
 /* File.lstat / File#lstat: like stat, but describing the link itself when the
    final component is a symlink. The handle records mode "lstat" so the
-   accessors below read it with lstat(2). (#2986) */
+   accessors below read it with lstat(2). (#2986) Those accessors reach
+   lstat through sp_stat_link, set here: every library compares handles
+   (sp_io_eq), and one that never calls File.lstat must link where the C
+   library has no lstat, as newlib's has none (docs/newlib.md). */
+static int (*sp_stat_link)(const char *, struct stat *);
+static int sp_stat_link_read(const char *path, struct stat *st) { return lstat(path, st); }
 sp_File *sp_file_lstat_handle(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
   struct stat st;
   if (lstat(path ? path : "", &st) != 0) sp_file_raise_errno("rb_file_s_lstat", path ? path : "");
+  __atomic_store_n(&sp_stat_link, sp_stat_link_read, __ATOMIC_RELAXED);
   sp_File *f = (sp_File *)sp_gc_alloc(sizeof(sp_File), NULL, sp_file_stat_scan);
   SP_GC_ROOT(f);
   f->fp = NULL;
@@ -5194,7 +5200,7 @@ static int sp_stat_read(sp_File *f, struct stat *st) {
     return r;
   }
   const char *p = (f && f->path) ? f->path : "";
-  return sp_stat_nofollow(f) ? lstat(p, st) : stat(p, st);
+  return sp_stat_nofollow(f) ? __atomic_load_n(&sp_stat_link, __ATOMIC_RELAXED)(p, st) : stat(p, st);
 }
 /* IO#stat: fstat(2) of the descriptor, kept in the handle it answers, as
    CRuby's File::Stat is a copy of the struct. Stating the path instead
