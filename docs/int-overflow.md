@@ -63,10 +63,9 @@ silently truncate a value the program genuinely needed. It is the fastest mode
 
 ### `promote`
 
-`promote` makes integers behave like CRuby's: a result that exceeds 64 bits
-becomes a bigint instead of overflowing. Small values stay unboxed machine
-integers (like CRuby's fixnum), and only the ones that actually overflow pay the
-bigint cost, so it is more practical than widening everything.
+`promote` makes integers behave like CRuby's: a result outside the target's
+machine integer range becomes a bigint. `Array.new(size, integer)` can hold
+both small integers and bigints, including values stored after construction.
 
 `promote` is **experimental**: most integer code works, but coverage is not yet
 complete (some overflow paths through method arguments, closures, and certain
