@@ -82,7 +82,8 @@ so the default stays `raise`.
 ## The width is the target's
 
 `sp_int` is `intptr_t` (lib/sp_types.h): the Integer is as wide as a pointer
-on the machine the program is compiled for. On amd64, arm64 and every other
+on the machine the program is compiled for, except with
+[`--int64`](wasm.md#a-64-bit-integer---int64). On amd64, arm64 and every other
 64-bit target that is 64 bits; on i386 (`cc -m32`) and wasm32 it is 32, with
 the range `-2**31 .. 2**31 - 1`, and the overflow modes above apply at that
 boundary. Everything that depends on the width follows the target, not the
