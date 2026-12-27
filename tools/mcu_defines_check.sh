@@ -20,6 +20,11 @@ if ! $cc -c $copt $defs -D_GNU_SOURCE= -include test/mcu/lwip_sockets.h -Wno-all
      -Ilib lib/sp_net.c -o $dir/lwip_sockets.obj; then
   echo "mcu-defines-check: lib/sp_net.c does not compile without SCM_RIGHTS"; exit 1
 fi
+# shellcheck disable=SC2086
+if ! $cc -c $copt $defs -D_GNU_SOURCE= -include test/mcu/lwip_sockets.h -Wno-all -Werror=implicit-function-declaration \
+     -Ilib lib/sp_net.c -o $dir/lwip_sockets.obj; then
+  echo "mcu-defines-check: lib/sp_net.c does not compile without SCM_RIGHTS"; exit 1
+fi
 prog=test/mcu/alloc_churn.rb
 sp_rt_defines_link mcu-defines-check "$spinel" "$defs" "$dir" "$cc" "$copt" "" \
   "$dir/prog.c" "$dir/prog" "$re_obj" "$platform_obj" "$platform_libs" "$prog" || exit 1
