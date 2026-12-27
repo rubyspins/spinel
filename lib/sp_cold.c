@@ -5310,10 +5310,12 @@ static int sp_fd_btime(int fd, const struct stat *st, sp_Time *out) {
   return 0;
 #endif
 }
-/* stat(2) of path, or lstat(2) when nofollow, with the birth time. On Linux
+/* stat(2) of path, or nofollow (lstat(2)) when given, with the birth time.
+   Only File.lstat names lstat: a program that never calls it must link where
+   the C library has none, as newlib's has none (docs/newlib.md). On Linux
    one statx(2) gives both: a second call could read the birth time of a file
    renamed over the path in between. Like stat(2), it mounts nothing. */
-static int sp_path_stat(const char *path, int nofollow, sp_stat_snap *snap) {
+static int sp_path_stat(const char *path, int (*nofollow)(const char *, struct stat *), sp_stat_snap *snap) {
   struct stat *st = &snap->st;
 #if defined(__linux__) && defined(STATX_BTIME) && !(defined(__ANDROID__) && __ANDROID_API__ < 30)
   struct statx stx;
@@ -5336,7 +5338,7 @@ static int sp_path_stat(const char *path, int nofollow, sp_stat_snap *snap) {
   if (snap->has_btime)
     snap->btime = (sp_Time){(int64_t)stx.stx_btime.tv_sec, (int32_t)stx.stx_btime.tv_nsec, 0};
 #else
-  if ((nofollow ? lstat(path, st) : stat(path, st)) != 0) return -1;
+  if ((nofollow ? nofollow(path, st) : stat(path, st)) != 0) return -1;
   snap->has_btime = sp_fd_btime(-1, st, &snap->btime) > 0;
 #endif
   return 0;
@@ -5366,14 +5368,14 @@ static sp_File *sp_stat_handle_new(const char *mode, const sp_stat_snap *snap) {
 sp_File *sp_file_stat_handle(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
   sp_stat_snap snap = {0};
   /* the errno's own class and message, as File.atime and File.mtime raise */
-  if (sp_path_stat(path ? path : "", 0, &snap) != 0) sp_file_raise_errno("rb_file_s_stat", path ? path : "");
+  if (sp_path_stat(path ? path : "", NULL, &snap) != 0) sp_file_raise_errno("rb_file_s_stat", path ? path : "");
   return sp_stat_handle_new((&("\xff" "stat")[1]), &snap);
 }
 /* File.lstat / File#lstat: like stat, but describing the link itself when the
    final component is a symlink. (#2986) */
 sp_File *sp_file_lstat_handle(const char *path) {SP_GC_ROOT_STR(path); sp_file_path_nil(path);
   sp_stat_snap snap = {0};
-  if (sp_path_stat(path ? path : "", 1, &snap) != 0) sp_file_raise_errno("rb_file_s_lstat", path ? path : "");
+  if (sp_path_stat(path ? path : "", lstat, &snap) != 0) sp_file_raise_errno("rb_file_s_lstat", path ? path : "");
   return sp_stat_handle_new((&("\xff" "lstat")[1]), &snap);
 }
 /* IO#stat: fstat(2) of the descriptor, kept in the handle it answers, as
