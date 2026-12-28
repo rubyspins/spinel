@@ -27153,6 +27153,15 @@ static PolyArgFit poly_arg_fit_one(Compiler *c, const LocalVar *pv, TyKind pt0, 
      Array is converted at the arm, as a direct call and a store convert it
      (seeded_array_kind_mismatch): dropping the arm raised NoMethodError */
   if (pv && pv->rbs_seeded && seeded_array_kind_mismatch(pt0, at0)) return PAF_FIT;
+  /* a typed String-keyed Hash into a StrPolyHash parameter (`Hash[String, untyped]`)
+     is rebuilt with boxed values at the arm, as a direct call rebuilds it */
+  if (pt0 == TY_STR_POLY_HASH && (at0 == TY_STR_STR_HASH || at0 == TY_STR_INT_HASH)) return PAF_FIT;
+  /* any typed Hash into a general PolyPolyHash parameter (`Hash[untyped, untyped]`,
+     `Hash[Integer, untyped]`) is rebuilt boxed at the arm */
+  if (pt0 == TY_POLY_POLY_HASH && ty_is_hash(at0) && at0 != TY_POLY_POLY_HASH) return PAF_FIT;
+  /* a Hash of another kind into a parameter an --rbs seed pins to a Hash
+     variant is converted at the arm, raising TypeError on incompatible entries */
+  if (pv && pv->rbs_seeded && ty_is_hash(pt0) && ty_is_hash(at0)) return PAF_FIT;
   /* an Integer into an Integer parameter that may hold a Bignum is widened at the arm, as a direct call widens it */
   if (pt0 == TY_BIGINT && at0 == TY_INT) return PAF_FIT;
   if (pt0 == TY_FLOAT && at0 == TY_INT) return PAF_FIT;

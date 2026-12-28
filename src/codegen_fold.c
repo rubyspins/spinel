@@ -9360,6 +9360,25 @@ void refuse_copied_poly_array_arg(Compiler *c, Scope *m, int idx, int provided, 
   }
 }
 
+/* A typed hash into a parameter the method stores foreign keys or values into
+   (push_widened): the binding widens the caller's hash where it can see how it
+   is built, and a copy would drop the stores, so the rest are refused rather
+   than miscompiled. */
+void refuse_copied_hash_arg(Compiler *c, Scope *m, int idx, int provided) {
+  if (!m || idx < 0 || idx >= m->nparams || !m->pnames[idx]) return;
+  LocalVar *hp = scope_local(m, m->pnames[idx]);
+  if (!hp || !hp->push_widened) return;
+  char msg[512];
+  snprintf(msg, sizeof msg,
+           "a typed Hash is passed to `%s`'s parameter `%s`, which the method stores keys or "
+           "values of other types into: the caller's hash cannot hold them, and a converted copy "
+           "would not see the stores. Build the argument where the call can follow it (a hash "
+           "literal or `Hash.new`, through locals and method values), so it is widened with the "
+           "parameter.",
+           m->name ? m->name : "?", m->pnames[idx]);
+  unsupported_feature(c, provided, msg);
+}
+
 static void emit_arg_or_default_at(Compiler *c, Scope *m, int idx, int provided, Buf *out);
 
 /* A write to a shared-mutable-string local, `buf = +"abc"`, where the value
@@ -9668,17 +9687,8 @@ static int emit_arg_container_fill(Compiler *c, Scope *m, int idx, LocalVar *p, 
     return 1;
   }
   /* Typed hash into a push_widened PolyPolyHash parameter: refuse un-widened copy */
-  if (pt == TY_POLY_POLY_HASH && ty_is_hash(at) && at != TY_POLY_POLY_HASH && p && p->push_widened) {
-    char msg[512];
-    snprintf(msg, sizeof msg,
-             "a typed Hash is passed to `%s`'s parameter `%s`, which the method stores keys or "
-             "values of other types into: the caller's hash cannot hold them, and a converted copy "
-             "would not see the stores. Build the argument where the call can follow it (a hash "
-             "literal or `Hash.new`, through locals and method values), so it is widened with the "
-             "parameter.",
-             m->name ? m->name : "?", m->pnames[idx]);
-    unsupported_feature(c, provided, msg);
-  }
+  if (pt == TY_POLY_POLY_HASH && ty_is_hash(at) && at != TY_POLY_POLY_HASH)
+    refuse_copied_hash_arg(c, m, idx, provided);
   /* Concrete str-keyed hash into StrPolyHash: rebuild via value-boxing converter */
   if (pt == TY_STR_POLY_HASH && (at == TY_STR_STR_HASH || at == TY_STR_INT_HASH)) {
     buf_printf(out, "sp_StrPolyHash_from_%s(", at == TY_STR_STR_HASH ? "str_str_hash" : "str_int_hash");

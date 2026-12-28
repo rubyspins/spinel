@@ -9360,6 +9360,7 @@ static ArmArgEffect arm_conversion_effect(Compiler *c, TyKind at, int at_h, TyKi
   if (at == TY_POLY && !ty_is_untyped(pt)) return AA_ALLOC;
   if (pt == TY_POLY_ARRAY && ty_is_prim_array(at)) return AA_ALLOC;
   if (seeded_array_kind_mismatch(pt, at)) return AA_ALLOC;
+  if (ty_is_hash(pt) && ty_is_hash(at) && pt != at) return AA_ALLOC;
   if (pt_h && at == TY_STRING && !at_h) return AA_ALLOC;
   if (pt == TY_BIGINT && at != TY_BIGINT && ty_is_numeric(at)) return AA_ALLOC;
   return AA_HELD;
@@ -9440,6 +9441,8 @@ static ArmArgEffect emit_poly_kw_param(Compiler *c, Scope *ms, int a, const Poly
         refuse_copied_array_arg(c, ms, a, kval, at);
       if (kval >= 0 && kpv && kpv->rbs_seeded && seeded_array_kind_mismatch(kpt, at))
         refuse_copied_poly_array_arg(c, ms, a, kval, kpt);
+      if (kval >= 0 && kpt == TY_POLY_POLY_HASH && ty_is_hash(at) && at != TY_POLY_POLY_HASH)
+        refuse_copied_hash_arg(c, ms, a, kval);
       emit_poly_temp_as(c, kpt, kpt_h, kpv, kw->kwtmp[e_found], at, 0, 1, pa);
     }
   }
@@ -12230,6 +12233,40 @@ static void emit_poly_temp_as(Compiler *c, TyKind pt, int pt_h, const LocalVar *
     emit_unbox_text(c, pt, bx.p ? bx.p : "sp_box_nil()", pa);
     free(bx.p);
   }
+  /* a typed String-keyed Hash into a StrPolyHash parameter (`Hash[String, untyped]`):
+     rebuilt with boxed values (a raw pass reinterprets the struct layout),
+     preserving NULL and rooted across the other parameters' reads and defaults */
+  else if (pt == TY_STR_POLY_HASH && (at == TY_STR_STR_HASH || at == TY_STR_INT_HASH)) {
+    int t = ++g_tmp;
+    const char *fn = at == TY_STR_STR_HASH ? "sp_StrPolyHash_from_str_str_hash"
+                                           : "sp_StrPolyHash_from_str_int_hash";
+    buf_printf(g_pre, "sp_StrPolyHash *_t%d = %s ? %s(%s) : NULL; SP_GC_ROOT(_t%d); ", t, tn, fn, tn, t);
+    buf_printf(pa, "_t%d", t);
+  }
+  /* any typed Hash into a general PolyPolyHash parameter: boxed and converted
+     via sp_poly_as_poly_poly_hash, preserving NULL, frozen state, and default */
+  else if (pt == TY_POLY_POLY_HASH && ty_is_hash(at) && at != TY_POLY_POLY_HASH) {
+    int t = ++g_tmp;
+    Buf bx = {0};
+    emit_boxed_repr(c, repr_rendered(c, at, at_h), tn, &bx);
+    buf_printf(g_pre, "sp_PolyPolyHash *_t%d = sp_poly_as_poly_poly_hash(%s); SP_GC_ROOT(_t%d); ",
+               t, bx.p ? bx.p : "sp_box_nil()", t);
+    free(bx.p);
+    buf_printf(pa, "_t%d", t);
+  }
+  /* a Hash of another kind into a seed-pinned Hash parameter: boxed, then
+     read back through the parameter's converting entry, rooted in g_pre */
+  else if (pv && pv->rbs_seeded && ty_is_hash(pt) && ty_is_hash(at) && pt != at) {
+    int t = ++g_tmp;
+    Buf bx = {0}, cv = {0};
+    emit_boxed_repr(c, repr_rendered(c, at, at_h), tn, &bx);
+    emit_unbox_text(c, pt, bx.p ? bx.p : "sp_box_nil()", &cv);
+    const char *hn = ty_hash_cname(pt);
+    buf_printf(g_pre, "sp_%sHash *_t%d = %s; SP_GC_ROOT(_t%d); ",
+               hn ? hn : "PolyPoly", t, cv.p ? cv.p : "NULL", t);
+    free(bx.p); free(cv.p);
+    buf_printf(pa, "_t%d", t);
+  }
   /* a subclass argument into an ancestor-typed parameter: layout-compatible,
      but C wants it spelled (#3418) */
   else { emit_obj_upcast_prefix(c, pt, at, pa); buf_puts(pa, tn); }
@@ -12600,6 +12637,8 @@ static ArmArgEffect emit_poly_arm_param(Compiler *c, Scope *ms, int a, const Arg
         refuse_copied_array_arg(c, ms, a, A->argv[k], at);
       if (pv && pv->rbs_seeded && seeded_array_kind_mismatch(pt, at))
         refuse_copied_poly_array_arg(c, ms, a, A->argv[k], pt);
+      if (pt == TY_POLY_POLY_HASH && ty_is_hash(at) && at != TY_POLY_POLY_HASH)
+        refuse_copied_hash_arg(c, ms, a, A->argv[k]);
       emit_poly_temp_as(c, pt, pt_h, pv, A->atmp[k], at, at_h, read_root, pa);
       return arm_conversion_effect(c, at, at_h, pt, pt_h);
     }
