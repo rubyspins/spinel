@@ -165,6 +165,25 @@ What you need:
   bundled packages' `packages/*/sp_*_em.o`: `make emscripten-rt` builds them
   with that emcc. They are not built by default.
 
+### A 64-bit Integer (`--int64`)
+
+`--target=wasm32-emscripten --int64` makes `Integer` 64 bits, as on a 64-bit
+host, while pointers stay 32 bits. A program that computes with wider numbers
+(bit boards, hash keys, times in milliseconds) then needs neither
+`--int-overflow=promote` nor its bignums: a mahjong engine ran about ten times
+as fast with it. Arrays and Hashes of Integers take twice the memory.
+
+`make emscripten-rt-int64` builds its runtime,
+`lib/wasm32-emscripten-int64/libspinel_rt.a`, and the packages'
+`packages/*/sp_*_em_int64.o`. C generated with `-c` has to be compiled with
+`-include lib/sp_int64.h`, and so does C that includes its header.
+
+- A `Method` bound to an Integer (`5.method(:foo)`) raises
+  `NotImplementedError`.
+- `intptr_t` and `uintptr_t` are 64 bits in C from `ffi_source`. Use `long`
+  or a pointer type for a word of the target.
+- `--exceptions=abort` and `--gc=none` are refused with it.
+
 What is different from wasm32-wasi:
 
 - **No engine flag.** `raise`/`rescue` use Emscripten's JS-based
