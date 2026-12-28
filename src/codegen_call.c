@@ -2786,41 +2786,20 @@ int poly_cls_value_cands(Compiler *c, int id, const char *name, int argc, const 
     if (fit == 0) continue;
     if (fit > 0) {
       cexp8[nc8][0] = 0;
-      /* a param and its argument temp both concretely typed but different is
-         a hard C error, not a coercion: that class cannot be this call's
-         target */
-      int incompat8 = 0;
       ArgLayout L;
       poly_arm_layout(c, ks, &pargs, &L);
       /* a splat binds through the gather (emit_poly_arm_args) */
       if (diag && splat >= 0 && !L.gather)
         unsupported(c, id, "a splat into this parameter list, on a value of more than one type");
-      for (int a = 0; a < ks->nparams && !incompat8; a++) {
-        const char *kpn = ks->pnames ? ks->pnames[a] : NULL;
-        if (kwh >= 0 && kw->kwall < 0 && kpn && callee_param_is_declared_kwarg(c, ks, kpn)) {
-          int e = kwh_elem_named(c, kw->kwn, kw->kwels, kpn);
-          LocalVar *kp = e >= 0 ? scope_local(ks, kpn) : NULL;
-          TyKind kpt = kp ? kp->type : TY_POLY;
-          if (e >= 0 && !ty_is_untyped(kpt) && kw->kwty[e] != TY_POLY &&
-              kw->kwty[e] != TY_UNKNOWN && kpt != kw->kwty[e] &&
-              !(kpt == TY_BIGINT && kw->kwty[e] == TY_INT)) incompat8 = 1;
-          continue;
-        }
-        LocalVar *pp = kpn ? scope_local(ks, kpn) : NULL;
-        TyKind pt = pp ? pp->type : TY_POLY;
-        int kwh_arg = L.from[a] == ARG_KWH || (L.from[a] == ARG_NODE && L.arg[a] >= argc);
-        if (kwh_arg && !kwh_param_fits(pt, kw->kwall_any))
-          incompat8 = 1;
-        if (L.from[a] != ARG_NODE || kwh_arg || !atmp_ty) continue;
-        TyKind at0 = atmp_ty[L.arg[a]];
-        /* emit_poly_temp_as / emit_poly_shared_arg convert between String faces. */
-        if (ty_is_string(at0) && ty_is_string(pt)) continue;
-        if (!ty_is_untyped(pt) && !ty_is_untyped(at0) &&
-            pt != at0) incompat8 = 1;
-      }
+      PolyArgFit af = cplan_arm_args_fit(c, ks, &L, argc, atmp_ty, kw);
       arg_layout_free(&L);
-      if (incompat8) continue;
-      if (ks->blk_param && ks->blk_param[0]) *wants_blk = 1;
+      if (af == PAF_DROP) continue;
+      if (af == PAF_UNFIT_DECL) {
+        const char *cn = class_ruby_name(c, k);
+        snprintf(cexp8[nc8], sizeof cexp8[nc8], "\x01an argument of %s.%s has another type than the one declared",
+                 cn ? cn : c->classes[k].name, name);
+      }
+      else if (ks->blk_param && ks->blk_param[0]) *wants_blk = 1;
     }
     ccls8[nc8] = k; cmi8[nc8] = kmi; nc8++;
   }
@@ -3276,6 +3255,14 @@ int emit_poly_cls_value_prearm(Compiler *c, int id, const char *name, int argc,
       }
       buf_puts(b, ")); break;");
       if (g_plan_check) pa_observe_at(id, PA_VIS, PA_KEY_CLASS_VALUE + ccls8[i], cmi8[i], TY_UNKNOWN, PC_VOID);
+      continue;
+    }
+    if (cexp8[i][0] == '\x01') {
+      if (!rarm8) buf_printf(b, " case %d: ", ccls8[i]);
+      buf_puts(b, "sp_raise_cls(\"TypeError\", \"");
+      emit_c_escaped(b, cexp8[i] + 1);
+      buf_puts(b, "\"); break;");
+      if (g_plan_check) pa_observe_at(id, PA_UNFIT, PA_KEY_CLASS_VALUE + ccls8[i], cmi8[i], TY_UNKNOWN, PC_VOID);
       continue;
     }
     if (cexp8[i][0]) {
@@ -9362,12 +9349,16 @@ static void emit_poly_kw_handle(const PolyKw *kw, int e, const char *tn, Buf *pa
    Other allocations compete with the other arguments of the C call. */
 typedef enum { AA_MISSING, AA_HELD, AA_ALLOC, AA_ROOT } ArmArgEffect;
 
+static void emit_poly_temp_as(Compiler *c, TyKind pt, int pt_h, const LocalVar *pv, int tmp,
+                              TyKind at, int at_h, int root, Buf *pa);
+
 static ArmArgEffect arm_conversion_effect(Compiler *c, TyKind at, int at_h, TyKind pt, int pt_h) {
   if (pt == TY_POLY && at != TY_POLY)
     return repr_box_allocates(c, repr_rendered(c, at, at_h)) ? AA_ALLOC : AA_HELD;
   /* Unboxing can rebuild a typed container. A String handle may have
      to be materialized from bytes. */
   if (at == TY_POLY && !ty_is_untyped(pt)) return AA_ALLOC;
+  if (pt == TY_POLY_ARRAY && ty_is_prim_array(at)) return AA_ALLOC;
   if (seeded_array_kind_mismatch(pt, at)) return AA_ALLOC;
   if (pt_h && at == TY_STRING && !at_h) return AA_ALLOC;
   if (pt == TY_BIGINT && at != TY_BIGINT && ty_is_numeric(at)) return AA_ALLOC;
@@ -9433,33 +9424,24 @@ static ArmArgEffect emit_poly_kw_param(Compiler *c, Scope *ms, int a, const Poly
   }
   else if (e_found >= 0) {
     LocalVar *kpv = scope_local(ms, pnm);
-    Repr kpr = kpv ? repr_of_slot(c, kpv) : (Repr){ .as_ty = TY_UNKNOWN };
-    TyKind kpt = kpr.as_ty;
+    Repr kpr = kpv ? repr_of_slot(c, kpv) : (Repr){ .as_ty = TY_POLY };
+    TyKind kpt = kpr.as_ty == TY_UNKNOWN ? TY_POLY : kpr.as_ty;
     int kpt_h = kpr.handle;
     TyKind at = kw->kwty[e_found];
+    int kval = nt_ref(nt, kw->kwels[e_found], "value");
     effect = arm_conversion_effect(c, at, 0, kpt, kpt_h);
     char tn[32]; snprintf(tn, sizeof tn, "_t%d", kw->kwtmp[e_found]);
-    if (kpt == TY_POLY && at != TY_POLY) emit_boxed_text(c, at, tn, pa);
-    /* a boxed value may be nil, which an Integer or Float keyword takes as
-       its own nil: the plain unbox read the zero under the nil tag */
-    else if (at == TY_POLY && !ty_is_untyped(kpt)) {
-      /* an Integer or Float keyword slot holding its nil takes the oint; a
-         plain one the value (a nil raised, not read as 0) */
-      if (oint_kind(kpt) && !(kpv && slot_is_oint(kpv))) emit_unbox_text(c, kpt, tn, pa);
-      else emit_unbox_nilable_repr(c, repr_rendered(c, kpt, kpt_h), tn, pa);
-    }
-    /* a plain number into a keyword slot that holds its nil: lifted */
-    else if (oint_kind(kpt) && kpv && slot_is_oint(kpv) && at == kpt) buf_printf(pa, "%s(%s)", oint_of(kpt), tn);
-    else if (oint_kind(kpt) && kpv && slot_is_oint(kpv) && at == TY_NIL) buf_puts(pa, oint_nil(kpt));
     /* a String keyword the arm holds as the shared handle */
-    else if (at == TY_STRING && kpt_h)
+    if (at == TY_STRING && kpt_h) {
       emit_poly_kw_handle(kw, e_found, tn, pa);
-    /* an Integer into a keyword that also takes a Bignum is made one, and held */
-    else if (kpt == TY_BIGINT && at == TY_INT) {
-      buf_printf(pa, "sp_bigint_new_int(%s)", tn);
-      effect = AA_ROOT;
     }
-    else { emit_obj_upcast_prefix(c, kpt, at, pa); buf_puts(pa, tn); }
+    else {
+      if (kval >= 0 && kpt == TY_POLY_ARRAY && ty_is_prim_array(at))
+        refuse_copied_array_arg(c, ms, a, kval, at);
+      if (kval >= 0 && kpv && kpv->rbs_seeded && seeded_array_kind_mismatch(kpt, at))
+        refuse_copied_poly_array_arg(c, ms, a, kval, kpt);
+      emit_poly_temp_as(c, kpt, kpt_h, kpv, kw->kwtmp[e_found], at, 0, 1, pa);
+    }
   }
   else effect = AA_MISSING;  /* Use the same default path as a positional. */
   cg_self_unbind(sv_sb);
@@ -12209,6 +12191,7 @@ static void emit_poly_temp_as(Compiler *c, TyKind pt, int pt_h, const LocalVar *
   }
   /* a plain number into a parameter slot that holds its nil: lifted */
   else if (oint_kind(pt) && pv && slot_is_oint(pv) && at == pt) buf_printf(pa, "%s(%s)", oint_of(pt), tn);
+  else if (pt == TY_FLOAT && pv && slot_is_oint(pv) && at == TY_INT) buf_printf(pa, "sp_ofloat_of((sp_float)%s)", tn);
   else if (oint_kind(pt) && pv && slot_is_oint(pv) && at == TY_NIL) buf_puts(pa, oint_nil(pt));
   /* A held shared handle into a plain String parameter takes its read
      face. Keep that copy rooted across the other parameters' reads and

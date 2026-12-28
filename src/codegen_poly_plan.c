@@ -206,8 +206,8 @@ void pa_observe_at(int id, int kind, int key, int mi, TyKind vty, int conv) {
 }
 
 static const char *pa_kind_name(int k) {
-  static const char *const nm[] = { "user", "proc-form", "reader", "native", "arity", "visibility", "synth-enum",
-                                    "struct-set", "builtin", "trial", "no-send" };
+  static const char *const nm[] = { "user", "proc-form", "reader", "native", "arity", "unfit", "visibility",
+                                    "synth-enum", "struct-set", "builtin", "trial", "no-send" };
   return k >= 0 && k < (int)(sizeof nm / sizeof nm[0]) ? nm[k] : "?";
 }
 
@@ -1048,30 +1048,9 @@ static void emit_poly_native_arm_n(Compiler *c, int id, const char *name, const 
   if (g_plan_check && fit) pa_observe(PA_NATIVE, k, -1, TY_UNKNOWN, PC_SAME);
 }
 
-/* Does some argument have a type that the declared one (--rbs) of its
-   parameter can never hold? The parameter kept its declaration
-   (seed_int_box_gives_way), and unboxed the argument would be read as what it
-   is not: `opts[:key]` on a boxed value has an arm for every class with a
-   `[]`, one that declares an Integer among them. */
-static int poly_arm_declared_unfit(Compiler *c, Scope *m, const ArgLayout *L, const PolyUserArgs *U) {
-  for (int j = 0; j < m->nparams; j++) {
-    if (L->from[j] != ARG_NODE) continue;
-    LocalVar *p = m->pnames && m->pnames[j] ? scope_local(m, m->pnames[j]) : NULL;
-    if (!p || !p->rbs_seeded) continue;
-    TyKind pt = repr_of_slot(c, p).as_ty, at = U->atmp_ty[L->arg[j]];
-    if (pt == at || ty_is_untyped(pt) || ty_is_untyped(at) || at == TY_NIL) continue;
-    if (pt == TY_FLOAT && at == TY_INT) continue;
-    if (ty_is_string(pt) && ty_is_string(at)) continue;
-    if (ty_is_object(pt) && ty_is_object(at)) continue;
-    if ((ty_is_array(pt) && ty_is_array(at)) || (ty_is_hash(pt) && ty_is_hash(at))) continue;
-    return 1;
-  }
-  return 0;
-}
-
 /* The plan's arm (a PolyArm of cplan_poly) in a poly dispatch with
-   arguments: a struct writer, a native binding, an arity refusal, or the
-   method / its proc form (mi, its defining class def). */
+   arguments: a struct writer, a native binding, an arity or declared-type
+   refusal, or the method / its proc form (mi, its defining class def). */
 static void emit_poly_user_arm_n_plan(Compiler *c, int id, const char *name, const PolyUserArgs *U,
                                       const PolyArm *a, Buf *b) {
   int k = a->key;
@@ -1105,6 +1084,17 @@ static void emit_poly_user_arm_n_plan(Compiler *c, int id, const char *name, con
     if (g_plan_check) pa_observe(PA_ARITY, k, mi, TY_UNKNOWN, PC_VOID);
     return;
   }
+  if (a->kind == PA_UNFIT) {
+    const char *cn = class_ruby_name(c, k);
+    char msg[400];
+    snprintf(msg, sizeof msg, "an argument of %s#%s has another type than the one declared",
+             cn ? cn : c->classes[k].name, name);
+    buf_printf(b, " case %d: sp_raise_cls(\"TypeError\", \"", k);
+    emit_c_escaped(b, msg);
+    buf_puts(b, "\"); break;");
+    if (g_plan_check) pa_observe(PA_UNFIT, k, mi, TY_UNKNOWN, PC_VOID);
+    return;
+  }
   int defcls = a->def;
   nd_callee(c, id, mi, defcls, 1);   /* one switch arm (#4557) */
   /* The arm calls the proc form when the method has one, and the proc
@@ -1117,21 +1107,10 @@ static void emit_poly_user_arm_n_plan(Compiler *c, int id, const char *name, con
   int proc = scope_proc_form_of(c, mi);
   Scope *ks = &c->scopes[proc >= 0 ? proc : mi];
   /* which argument each parameter takes, decided once for this arm
-     (arg_layout): the type test below and the binding read the same */
+     (arg_layout) */
   PolyArgs pargs = { U->argv, U->pos_argc, U->atmp, U->atmp_ty, U->atmp_h, U->kw, U->htmp };
   ArgLayout L;
   poly_arm_layout(c, ks, &pargs, &L);
-  if (poly_arm_declared_unfit(c, ks, &L, U)) {
-    arg_layout_free(&L);
-    const char *cn = class_ruby_name(c, k);
-    char msg[400];
-    snprintf(msg, sizeof msg, "an argument of %s#%s has another type than the one declared", cn ? cn : c->classes[k].name, name);
-    buf_printf(b, " case %d: sp_raise_cls(\"TypeError\", \"", k);
-    emit_c_escaped(b, msg);
-    buf_puts(b, "\"); break;");
-    if (g_plan_check) pa_observe(PA_ARITY, k, mi, TY_UNKNOWN, PC_VOID);
-    return;
-  }
   emit_poly_user_arm_call(c, id, U, k, mi, defcls, proc, &L, &pargs, b);
 }
 
