@@ -502,6 +502,44 @@ expect "carried-C with a wrapped CC" "40" "$(echo "$OUT" | tail -1)"
   if "$SPIN" build >/dev/null 2>&1; then fail "sigdump: an own sidecar beside the dump seeded nothing"; fi
 )
 
+# --- gems Bundler installed below the project seed no build ----------------------
+# Their signatures describe the CRuby copy of a package, and contradicted the one
+# spin.toml names. The project's own still count, also beside them under vendor/.
+(
+  cd "$WORK"
+  "$SPIN" new bundled >/dev/null
+  cd bundled
+  mkdir -p vendor/bundle/ruby/gems/x/sig vendor/own .bundle gems/y/sig
+  printf 'class (\n' > vendor/bundle/ruby/gems/x/sig/x.rbs
+  "$SPIN" build >/dev/null 2>&1 || fail "bundled gems: vendor/bundle seeded the build"
+  printf 'class (\n' > gems/y/sig/y.rbs
+  "$SPIN" clean >/dev/null
+  if "$SPIN" build >/dev/null 2>&1; then fail "bundled gems: a sidecar outside the bundle seeded nothing"; fi
+  printf -- '---\nBUNDLE_PATH: "gems"\n' > .bundle/config
+  "$SPIN" build >/dev/null 2>&1 || fail "bundled gems: the path in .bundle/config seeded the build"
+  printf 'class (\n' > vendor/own/own.rbs
+  "$SPIN" clean >/dev/null
+  if "$SPIN" build >/dev/null 2>&1; then fail "bundled gems: a sidecar beside vendor/bundle seeded nothing"; fi
+)
+
+# --- a project and a package in directories with spaces --------------------------
+(
+  mkdir -p "$WORK/my apps"
+  cd "$WORK/my apps"
+  "$SPIN" new spaced >/dev/null
+  mkdir -p "c pkg"
+  printf '[package]\nname = "cpkg"\nversion = "0.1.0"\nsources = ["cpkg.c"]\n' > "c pkg/spin.toml"
+  printf 'int cpkg_seven(void) { return 7; }\n' > "c pkg/cpkg.c"
+  printf 'module CPkg\n  ffi_func :cpkg_seven, [], :int\nend\n' > "c pkg/cpkg.rb"
+  cd spaced
+  printf '\n[dependencies]\ncpkg = { path = "../c pkg" }\n' >> spin.toml
+  printf 'require "cpkg"\nputs CPkg.cpkg_seven\n' > bin/spaced.rb
+  printf 'class Spaced\nend\n' > spaced.rbs
+  expect "a project in a directory with spaces" "7" "$("$SPIN" run 2>&1 | tail -1)"
+  eval "\"\$COMPILER\" bin/spaced.rb $("$SPIN" flags 2>/dev/null) -o driven" >/dev/null 2>&1 || fail "spin flags: paths with spaces are not one word each"
+  expect "spin flags with spaces" "7" "$(./driven)"
+)
+
 # --- unresolved require is a hard error (spin sets SPINEL_STRICT_REQUIRE) ---------
 printf 'require "nosuchgem"\nputs 1\n' > bin/broken.rb
 if "$SPIN" build broken >/dev/null 2>"$WORK/gate.err"; then
