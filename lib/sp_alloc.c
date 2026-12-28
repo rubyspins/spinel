@@ -441,7 +441,9 @@ void sp_gc_poll_collect(void) {
 #endif
 }
 
+#ifndef SP_TLS_GROUP
 SP_TLS struct sp_str_lcache_entry sp_str_lcache[SP_STR_LCACHE_SIZE];
+#endif
 #ifdef SP_THREADS
 uintptr_t sp_str_fe_mut_epoch = 0;
 #endif
@@ -461,8 +463,10 @@ void sp_str_lcache_clear(void) {
    what it recycles it can hand back to itself with no atomics at all; the
    sweeper threads and the barrier helpers recycle into their own, which
    the cap bounds. The cap is per thread for the same reason. */
+#ifndef SP_TLS_GROUP
 SP_TLS sp_gc_hdr *sp_polyarr_pool_head = NULL;
 SP_TLS long sp_polyarr_pool_count = 0;
+#endif
 /* The cap is per thread, so threaded it is a fraction of what the one
    process-wide pool held (up to 64k, which a tree benchmark churning tens
    of thousands of arrays a cycle leaned on): 8k a worker bounds thirty
@@ -632,7 +636,7 @@ typedef struct { void *key; void *site; unsigned long long count, bytes; } sp_Al
 #ifndef SP_ALLOC_STATS
 #define SP_ALLOC_STATS 8192
 #endif
-static sp_AllocStat sp_alloc_stats[SP_ALLOC_STATS];
+static SP_BIG_BSS sp_AllocStat sp_alloc_stats[SP_ALLOC_STATS];
 /* Type names live in their own table: one entry per scan fn, independent of
    how many sites allocate it. */
 typedef struct { void *key; const char *name; } sp_AllocName;

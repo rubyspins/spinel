@@ -95,28 +95,6 @@ int comp_scalar_literal_chain_bottom(const NodeTable *nt, int v) {
 
 /* see compiler.h: slot-owner versions and table generation counters */
 CompVerState g_cver;
-int comp_ref_owner(Compiler *c, TyRef r) {
-  uintptr_t p = (uintptr_t)r;
-  for (int k = 0; k < c->nclasses; k++) {
-    const ClassInfo *ci = &c->classes[k];
-    if (ci->ivar_types && p >= (uintptr_t)ci->ivar_types && p < (uintptr_t)(ci->ivar_types + ci->nivars)) return -(k + 2);
-    if (ci->cvar_types && p >= (uintptr_t)ci->cvar_types && p < (uintptr_t)(ci->cvar_types + ci->ncvars)) return -(k + 2);
-  }
-  /* a LocalVar's type: the record around it names its scope, checked
-     against that scope's table before it is believed */
-  if (r == &c->argv_type) return -1;   /* (ARGV's, the program's as a constant's) */
-  const LocalVar *lv = (const LocalVar *)((const char *)r - offsetof(LocalVar, type));
-  int o = lv->owner;
-  if (o >= 0 && o < c->nscopes) {
-    const Scope *s = &c->scopes[o];
-    if (s->locals && lv >= s->locals && lv < s->locals + s->nlocals) return o;
-  }
-  if (o == -1 && ((c->gvars && lv >= c->gvars && lv < c->gvars + c->ngvars) ||
-                  (c->consts && lv >= c->consts && lv < c->consts + c->nconsts))) return -1;
-  /* in no table: a value of the caller's own (`TyKind now; fold(&now)`),
-     which no inference reads */
-  return COMP_REF_NONE;
-}
 static void comp_ver_grow(unsigned long **ver, int *cap, int need) {
   if (need <= *cap) return;
   int ncap = *cap ? *cap : 256;
@@ -209,7 +187,7 @@ Compiler *comp_new(const NodeTable *nt) {
   if (g_method_table_check) c->mtab = mtab_new();
   c->io_builtin_node = -1;
   c->toplevel_class = -1;
-  ty_ref_set(c, &c->argv_type, TY_STR_ARRAY);
+  ty_ref_set(ty_ref_argv(c), TY_STR_ARRAY);
   c->node_class_gen = 1;
   c->an.yvt_mi_init = -1;
   c->an.yvt_mi_init_mi = -1;
@@ -825,6 +803,14 @@ void comp_free(Compiler *c) {
   free_str_vec(c->pres.names, c->pres.n);
   free(c->pres.flags); free(c->pres.dyn); free(c->pres.obs);
   c->pres.obs = NULL; c->pres.obs_n = 0;
+  free(c->pres.sup_site); free(c->pres.sup_own); free(c->pres.sup_sc);
+  free(c->pres.reach_cls); free(c->pres.reach_sc); free(c->pres.reach_tab);
+  free(c->pres.edge_from); free(c->pres.edge_to); free(c->pres.edge_pin);
+  c->pres.sup_site = c->pres.sup_own = c->pres.sup_sc = NULL;
+  c->pres.reach_cls = c->pres.reach_sc = NULL; c->pres.reach_tab = NULL;
+  c->pres.edge_from = c->pres.edge_to = NULL; c->pres.edge_pin = NULL;
+  c->pres.nsup = c->pres.csup = c->pres.nreach = c->pres.creach = 0;
+  c->pres.nedge = c->pres.cedge = 0;
   ivar_order_forget(c);
   ivs_index_free(c);
   free(c->splat_views); c->splat_views = NULL; c->nsplat_views = 0;
@@ -3838,6 +3824,14 @@ static int chain_lookup_at(Compiler *c, int class_id, const char *name, int *def
     int m = sm_lookup(c, cid, rn, is_cm);
     if (m >= 0) { IMEMO_DEP_SCOPE(m); mi = m; dc = cid; break; }
     root = cid;
+    /* (the class a Struct or Data builder makes answers its builtins, members and keyword_init?, on its own
+       singleton, ahead of the classes above it: a `def self.members` of Object's is not S.members; a subclass's
+       chain goes on to that class) */
+    const ClassInfo *rk = &c->classes[cid];
+    int rp = rk->parent;
+    if (is_cm == 1 && (rk->is_struct || rk->is_data) && is_record_class_cmethod(rn, rk->is_data) &&
+        !(rp >= 0 && (c->classes[rp].is_struct || c->classes[rp].is_data)))
+      break;
   }
   /* (past the chain's root, the builtin classes and modules its builtin superclass descends from: the program's
      reopening of one, `class Exception; def m` above `class E < RuntimeError`, holds the instance methods it adds) */
@@ -4544,8 +4538,13 @@ static int arysub_call_flags(Compiler *c, int id, int hash, int args_builtin, co
   int blk = nt_ref(c->nt, id, "block") >= 0;
   /* and every Hash kind the Hash family's */
   TyKind fam = hash == 4 ? TY_RANGE : hash == 3 ? TY_TIME : hash == 2 ? TY_STRING : hash ? TY_POLY_POLY_HASH : TY_POLY_ARRAY;
-  return args_builtin ? bop_args_as_builtin(fam, n, argc, blk)
-                      : bop_answers_self(fam, n, argc, blk);
+  if (args_builtin) return bop_args_as_builtin(fam, n, argc, blk);
+  int r = bop_answers_self(fam, n, argc, blk);
+  /* (a splat may hold nothing: `reverse_each(*a) { }` answers as with no argument) */
+  int rest = 0;
+  const int *av = nt_call_args(c->nt, id, &argc);
+  for (int k = 0; k < argc; k++) rest += nt_kind(c->nt, av[k]) != NK_SplatNode;
+  return r || rest == argc ? r : bop_answers_self(fam, n, rest, blk);
 }
 int comp_arysub_answer(Compiler *c, int id, int hash) { return arysub_call_flags(c, id, hash, 0, nt_str(c->nt, id, "name")); }
 /* Array's answer to call `id` is its receiver -- always (BOPF_SELF) or when
@@ -5026,26 +5025,60 @@ int comp_sg_reader_candidates(Compiler *c, int call_id, int **out) {
    inside `module Underscore::Rails` must not resolve through the nested
    entry. Walks the AST: a Class/Module/ConstantWrite of that name counts
    only when not enclosed by another class/module body. Builtins count. */
-static void const_top_level_walk(const NodeTable *nt, int node, ANameHash *out) {
+/* (the name of path CP where it names a constant of Object, `::X` or `Object::X`; NULL for another's) */
+static const char *const_top_level_path_name(const NodeTable *nt, int cp) {
+  int par = nt_ref(nt, cp, "parent");
+  if (par >= 0 && !(nt_kind(nt, par) == NK_ConstantReadNode && sp_streq(nt_str(nt, par, "name"), "Object"))) return NULL;
+  return nt_str(nt, cp, "name");
+}
+/* The constant an assignment at NODE makes in Object: any form of a bare
+   name outside every class and module (`X = 1`, `X ||= 1`, the X of `X, Y =
+   1, 2`), and `Object::X` or `::X` anywhere; NULL for none. */
+static const char *const_top_level_written(const NodeTable *nt, int node, NodeKind k, int nested) {
+  switch (k) {
+  case NK_ConstantWriteNode: case NK_ConstantOrWriteNode: case NK_ConstantAndWriteNode:
+  case NK_ConstantOperatorWriteNode: case NK_ConstantTargetNode:
+    return nested ? NULL : nt_str(nt, node, "name");
+  case NK_ConstantPathWriteNode: case NK_ConstantPathOrWriteNode: case NK_ConstantPathAndWriteNode:
+  case NK_ConstantPathOperatorWriteNode: {
+    int t = nt_ref(nt, node, "target");
+    return t >= 0 ? const_top_level_path_name(nt, t) : NULL;
+  }
+  case NK_ConstantPathTargetNode:
+    return const_top_level_path_name(nt, node);
+  default:
+    return NULL;
+  }
+}
+/* Does the program assign a constant through a path? The bodies of classes
+   and modules are walked only then. */
+static int const_path_written_any(const NodeTable *nt) {
+  static const NodeKind pk[] = { NK_ConstantPathWriteNode, NK_ConstantPathOrWriteNode, NK_ConstantPathAndWriteNode,
+                                 NK_ConstantPathOperatorWriteNode, NK_ConstantPathTargetNode };
+  for (size_t i = 0; i < sizeof pk / sizeof pk[0]; i++)
+    NT_FOREACH_KIND(nt, pk[i], id) return 1;
+  return 0;
+}
+static void const_top_level_walk(const NodeTable *nt, int node, int nested, int paths, ANameHash *out) {
   if (node < 0 || nt_kind(nt, node) == NK_NONE) return;
   NodeKind ty_k = nt_kind(nt, node);
   int is_mod = nt_is_class_or_mod_kind(ty_k);
-  if (is_mod || ty_k == NK_ConstantWriteNode) {
-    const char *nm = NULL;
-    if (is_mod) {
-      int cp = nt_ref(nt, node, "constant_path");
-      /* a qualified definition (`module A::B`) defines B under A, so only
-         an unqualified path can define the TOP-LEVEL name */
-      if (cp >= 0 && nt_kind(nt, cp) == NK_ConstantReadNode)
-        nm = nt_key_name(nt, cp);
-    }
-    else nm = nt_str(nt, node, "name");
-    if (nm && !anh_has(out, nm)) anh_add(out, nm);
+  const char *nm = NULL;
+  if (is_mod) {
+    int cp = nt_ref(nt, node, "constant_path");
+    /* a qualified definition (`module A::B`) defines B under A, so only
+       an unqualified path can define the TOP-LEVEL name */
+    if (!nested && cp >= 0 && nt_kind(nt, cp) == NK_ConstantReadNode) nm = nt_key_name(nt, cp);
   }
-  if (is_mod) return;   /* (what is under it is not at the top level) */
+  else nm = const_top_level_written(nt, node, ty_k, nested);
+  if (nm && !anh_has(out, nm)) anh_add(out, nm);
+  if (is_mod) {
+    if (!paths) return;   /* (what is under it is not at the top level, but for a path's) */
+    nested = 1;
+  }
   int ch;
   for (NtChildIter ci = nt_children(nt, node); nt_child_next(nt, &ci, &ch); )
-    const_top_level_walk(nt, ch, out);
+    const_top_level_walk(nt, ch, nested, paths, out);
 }
 /* The names the walk finds, for the tree as it is: the C generation asks
    again for the same names, and a walk of every file per question was near
@@ -5061,8 +5094,9 @@ static const ANameHash *const_top_level_names(const NodeTable *nt) {
   if (g_top_names.nt != nt || g_top_names.ver != ver || g_top_names.edits != edits ||
       g_top_names.count != nt->count) {
     anh_free(&g_top_names.names); memset(&g_top_names.names, 0, sizeof g_top_names.names);
+    int paths = const_path_written_any(nt);
     for (int r = 0; r < nt_nroots(nt); r++)   /* each file's tree */
-      const_top_level_walk(nt, nt_root(nt, r), &g_top_names.names);
+      const_top_level_walk(nt, nt_root(nt, r), 0, paths, &g_top_names.names);
     g_top_names.nt = nt; g_top_names.ver = ver; g_top_names.edits = edits; g_top_names.count = nt->count;
   }
   return &g_top_names.names;
@@ -6262,10 +6296,43 @@ static int mixin_answers_first(Compiler *c, int id, int cid, const char *name, i
   return tbl;
 }
 
+static int mixin_method_name(const char *name) {
+  return core_method_vis("Enumerable", name, 0, NULL) > 0 || core_method_vis("Comparable", name, 0, NULL) > 0;
+}
+/* See compiler.h: a call on another receiver, which stands in no method body, ahead of the include for sure. */
+int comp_mixin_call_missing(Compiler *c, int id, int cid, const char *name) {
+  return id >= 0 && nt_kind(c->nt, id) == NK_CallNode && nt_ref(c->nt, id, "receiver") >= 0 && comp_mixin_name_missing(c, id, cid, name);
+}
+/* See compiler.h. */
+int comp_mixin_name_missing(Compiler *c, int id, int cid, const char *name) {
+  /* (a module the program reopens is a class of its own here, whose tables hold the program's methods alone) */
+  return id >= 0 && cid >= 0 && mixin_method_name(name) && elab_module_named(c, "Enumerable") < 0 && elab_module_named(c, "Comparable") < 0 && (comp_enum_reaches(c, cid) || comp_comparable_reaches(c, cid)) &&
+         cplan_runs_at_once(c, id) && elab_instance_missing_at(c, cid, name, id);
+}
+/* See compiler.h: is call id one of `name` that the visibility of an instance of class cid refuses (`private :sort`, then
+   `bag.sort`), by a word no call runs ahead of (elab_closed_early) or that stands where the call runs? The call is left as
+   it was written, whose raise the call plan answers. */
+int comp_mixin_call_refused(Compiler *c, int id, int cid, const char *name) {
+  if (id < 0 || nt_kind(c->nt, id) != NK_CallNode || !sp_streq(call_node_own_name(c->nt, id), name)) return 0;
+  if (comp_mixin_call_missing(c, id, cid, name)) return 1;
+  if (!mixin_method_name(name)) return 0;
+  int at = -1;
+  mtab_enter(c);
+  int vis = comp_method_vis_declared(c, cid, name, &at);
+  mtab_leave(c);
+  if (vis == SP_VIS_PUBLIC || at < 0) return 0;
+  if (!elab_closed_early(c, at, name) &&
+      (elab_runs_later(c, id) || elab_method_vis_at(c, at, name, 0, elab_point_of(c, id)) != vis)) return 0;
+  CplanVisRefusal vr;
+  cplan_call_vis(c, id, 0, &vr);
+  return vr.kind == CVR_INSTANCE;
+}
 int comp_enum_answers_first(Compiler *c, int id, int cid, const char *name) {
+  if (comp_mixin_call_refused(c, id, cid, name)) return 0;
   return mixin_answers_first(c, id, cid, name, 0);
 }
 int comp_comparable_answers_first(Compiler *c, int id, int cid, const char *name) {
+  if (comp_mixin_call_refused(c, id, cid, name)) return 0;
   return mixin_answers_first(c, id, cid, name, 1);
 }
 /* Is class a a superclass of class k, k itself left out? */
@@ -9173,9 +9240,10 @@ const char *comp_super_name(Compiler *c, int parent, const Scope *s) {
   /* The nearest ancestor that defines the method decides: its own clone when
      it yields, else its plain method. Asking the chain for the clone found a
      grandparent's and skipped a parent that overrides without yielding
-     (CodeRabbit on #4996). */
+     (CodeRabbit on #4996). One lowered since to take its block as a proc is
+     a function of its own, which the super calls as any other call does. */
   int bm = call_target(c, -1, parent, base, CT_REACH | (s->is_cmethod ? CT_CMETHOD : 0), NULL);
-  return bm >= 0 && c->scopes[bm].pf_clone ? name : base;
+  return bm >= 0 && c->scopes[bm].pf_clone && c->scopes[bm].yields ? name : base;
 }
 
 /* The sp_poly_enum_proc op for a block-carrying Enumerable name, or NULL.

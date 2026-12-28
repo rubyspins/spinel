@@ -38,6 +38,7 @@ int sp_feature_root_list(const char *const **out);
 
 /* Method visibility (see ClassInfo.vis_names). Default/absent is public. */
 enum { SP_VIS_PUBLIC = 0, SP_VIS_PRIVATE = 1, SP_VIS_PROTECTED = 2 };
+enum { SP_VIS_ABOVE = 3 };   /* (a visibility cell's: no word of the class has run, the one above it tells) */
 
 /* Where a slot's type degraded to untyped: the answer to "why did this
    widen", which --warn-widen prints as notes under the warning and
@@ -162,8 +163,18 @@ void imemo_group_reset(void);
 void imemo_dep_group(int key);
 unsigned long comp_pc_group_ver(const void *ent);
 /* One of those fields, for code that picks the slot first and writes it
-   after: written through ty_ref_set (below, after Compiler). */
-typedef SP_TY_FIELD TyKind *TyRef;
+   after: carries its owner key alongside the pointer so ty_ref_set touches
+   the right owner in O(1) without scanning tables or probing outside the
+   slot's object (below, after Compiler). */
+#define COMP_REF_NONE (-0x7fffffff)   /* (below every class key) */
+typedef struct {
+  SP_TY_FIELD TyKind *ptr;
+  int owner;
+} TyRef;
+#define TY_REF_NULL ((TyRef){ NULL, COMP_REF_NONE })
+static inline int ty_ref_valid(TyRef r) { return r.ptr != NULL; }
+static inline TyKind ty_ref_get(TyRef r) { return *r.ptr; }
+static inline int ty_ref_eq(TyRef a, TyRef b) { return a.ptr == b.ptr; }
 /* an owner by key: a scope's index, a class as -(index + 2), the program as -1 */
 static inline void comp_touch_key(int key) {
   if (key >= 0) comp_touch_scope(key);
@@ -688,6 +699,8 @@ typedef struct {
                                what that call hands, should it reach this one */
   int is_cmethod;   /* `def self.foo`: a class (singleton) method, no instance self */
   unsigned char params_later;   /* a `...` def's: its parameters wait for the forwarding lowering (scope_forwarding_params) */
+  int copy_sets_vis;      /* an include's copy whose visibility is the class's own entry of the name
+                             (a module function's), which a later include's copy replaces */
   int is_module_function; /* `module_function`: ALSO a private instance method of
                              every includer. The body cannot depend on the
                              receiver (its self differs per call form), so the
@@ -778,6 +791,8 @@ typedef struct {
                         yield answers poly, so everything it feeds widens with
                         it and one body serves every call site (#3399). */
   int is_lowered_yield; /* self-recursive yield method lowered to &block (sp_Proc) form */
+  int entry_yields;     /* a yielding version an entry runs: spliced there once, its yield a call on the entry's block
+                           parameter for every caller's block */
   int ctor_cycle;       /* a yielding initialize on a cycle of `new` sites that
                            splice it, or a yielding method on such a cycle
                            (mark_ctor_cycles): its strongly connected
@@ -2033,6 +2048,7 @@ typedef struct {
   CextExtension *cext_extensions;
   int n_cext_extensions;
   int parsed_nodes;     /* the node count analyze_program starts with: a node below it is the program's own text */
+  int kernel_ahead_calls;   /* desugar_kernel_name_ahead split a call: its arms are nodes made after the parse */
   int block_arg_conv;   /* cplan_block_arg: 0 not asked, 1 only the builtins convert a `&` value, 2 the program defines a converter */
   CextClass *cext_classes;
   int n_cext_classes;
@@ -2288,6 +2304,20 @@ typedef struct {
        analysis cannot bound (a boxed value it cannot trace, a computed
        send): every class a read of presence reached counts as listed */
     int list_any;
+    /* Object#inspect, through a `super` in an inspect of the program's with
+       no inspect of the program's above, or a version dispatcher's arm that
+       runs the builtin (sup_site, in class sup_own and method scope sup_sc);
+       the inspects of the program's an inspect of class reach_cls runs
+       (reach_sc; reach_tab where the record named no version, so a version
+       dispatcher may run first); and the inspects one hands a call on to
+       (edge_from to edge_to: a super into one above, or a dispatcher's arm,
+       edge_pin). A super shows the ivars only of an object whose inspect
+       runs its method (an_presence_supers). */
+    int *sup_site, *sup_own, *sup_sc, nsup, csup;
+    int *reach_cls, *reach_sc, nreach, creach;
+    unsigned char *reach_tab;
+    int *edge_from, *edge_to, nedge, cedge;
+    unsigned char *edge_pin;
     unsigned ivs_gen;
     struct KnIdx *kn_writes, *kn_callwrites;
   } pres;
@@ -2853,6 +2883,7 @@ int    comp_name_is_private_helper(Compiler *c, const char *m);
    private helper or another synthesized method? Reflection and a computed
    send's dispatch leave it out. See analyze_util.c. */
 int    name_is_synth_method(Compiler *c, const char *m);
+const char *tpo_shown_name(const char *m);   /* a copy of a top-level def shows the def's name */
 int    comp_cbody_call_mi(Compiler *c, int call_node, const char *name);
 /* Does the receiver of a retargeted `recv.send(:name)` (send_blind), call
    `call`, answer name itself -- an instance's method or reader, a class
@@ -3254,6 +3285,8 @@ int chain_is_lazy_valued(Compiler *c, int node);      /* CallNode chain evaluati
 /* The first call directly on node, or -1. Follows the written stages of
    a lazy chain, without looking through parentheses. */
 int an_lazy_next_call(const NodeTable *nt, int node);
+int lazy_source_reaches(Compiler *c, int recv); /* may the boxed value at recv be one `lazy` answers for? */
+int lazy_constant_written(Compiler *c, const char *name); /* does a write give constant name a lazy chain? */
 int an_lazy_past_window(const NodeTable *nt, int call); /* an unfused stage follows this window */
 int an_lazy_terminal_fuses(const NodeTable *nt, int id); /* a terminal the lazy emitters fuse a chain into */
 int an_lazy_each_fuses(Compiler *c, int id);          /* an `each { }` the lazy emitters fuse a staged chain into */
@@ -3262,6 +3295,7 @@ int an_lazy_sn_guard_src(Compiler *c, int id);      /* the node a `&.` lazy term
 int an_lazy_link_guarded_above(Compiler *c, int n); /* a lazy chain link whose terminal's guard tests the source */
 int poly_str_iter_enum(Compiler *c, int id);        /* boxed String iterator answers an Enumerator (analyze_infer_recv.c) */
 int string_line_args(Compiler *c, int argc, const int *argv);
+int poly_io_arm_name(const char *name);   /* a boxed call of the name has an IO's arm, whose methods take no block (codegen_call_io.c) */
 int poly_io_codepoint_enum(Compiler *c, int id);   /* boxed each_codepoint takes the IO arm (analyze_infer_recv.c) */
 int lazy_alias_chain(Compiler *c, int var_read);
 /* Is receiver recv a lazy chain, written there or held in a local? Boxed, it is still no other value: neither ENV, an
@@ -3762,6 +3796,14 @@ int        comp_is_own_reader(ClassInfo *ci, const char *name);
 /* id: the call whose name is asked of cid (-1: none) */
 int        comp_enum_answers_first(Compiler *c, int id, int cid, const char *name);
 int        comp_comparable_answers_first(Compiler *c, int id, int cid, const char *name);
+/* Does call id of `name`, a method an instance of class cid has from Enumerable or Comparable, raise by the word that
+   makes it private or protected there? */
+int        comp_mixin_call_refused(Compiler *c, int id, int cid, const char *name);
+/* Does call id, of any name, run before the class includes the Enumerable or Comparable that would give an instance of
+   class cid its `name`, and nothing else gives it one there? */
+int        comp_mixin_call_missing(Compiler *c, int id, int cid, const char *name);
+/* ...asked at node id, of any kind (a splat, which calls to_a) */
+int        comp_mixin_name_missing(Compiler *c, int id, int cid, const char *name);
 /* Is `name` one of Comparable's methods that class cid's lookup finds in Comparable ahead of the program's method
    (`Kid < Base`, Kid includes Comparable, Base defines `<`)? By the include order alone, with no question of
    call_target, which asks it. 0 where a method of the class or of a module it includes later comes first, where the
@@ -3802,6 +3844,7 @@ const char *const_get_io_const(Compiler *c, int recv, const int *argv, int argc,
 int        builtin_owners_of_const(Compiler *c, const char *nm, const char **owners, TyKind *tys, int max, TyKind *rt);   /* analyze_infer.c: the builtins whose own constant nm a Class value reads */
 const char *local_static_builtin(Compiler *c, int node);   /* analyze_util.c: the builtin every write of a local assigns (`x = Float`), or NULL */
 const char *builtin_scoped_const_name_at(int i);   /* the i-th name builtin_scoped_const_type knows, of any builtin; NULL past the last */
+TyKind     const_path_maybe_builtin_type(Compiler *c, int par, const char *nm);   /* analyze_infer.c: the builtin constant's where the parent may be the builtin of its name */
 int        builtin_io_par(Compiler *c, int par_id);   /* analyze_infer.c: the IO or File a constant reference has as its name is the builtin, -1 for the name alone */
 int        const_get_own_arg(Compiler *c, int recv, const int *argv, int argc, const char *nm, int rk);   /* analyze_infer.c: const_get(name, false), and nil for a program class, IO and File */
 int        builtin_io_const_own(Compiler *c, int recv, const char *nm);   /* analyze_infer.c: IO's SEEK_* and event masks, File's separators */
@@ -3992,14 +4035,14 @@ extern int (*sp_yield_site_type_hook)(const Compiler *c, int id, TyKind *out);
 static inline void comp_touch_node(Compiler *c, int id) {
   comp_touch_scope(id >= 0 && id < c->node_cap && c->nscope ? c->nscope[id] : -1);
 }
-/* The owner of a slot picked through a pointer (compiler.c): an ivar's or a
-   class variable's class, a local's scope, the program (-1) for a global or
-   a constant, and COMP_REF_NONE for a pointer in no table: a value of the
-   caller's own, which no inference reads, so its write moves no owner. */
-#define COMP_REF_NONE (-0x7fffffff)   /* (below every class key) */
-int comp_ref_owner(Compiler *c, TyRef r);
-static inline TyKind ty_ref_set(Compiler *c, TyRef r, TyKind t) {
-  if (*r != t) { *(TyKind *)r = t; int o = comp_ref_owner(c, r); if (o != COMP_REF_NONE) comp_touch_key(o); }
+/* Constructors and setter for TyRef: an ivar's or class variable's class,
+   a local's scope, or the program (-1) for a global, constant, or ARGV. */
+static inline TyRef ty_ref_lv(LocalVar *lv) { return (TyRef){ &lv->type, lv->owner }; }
+static inline TyRef ty_ref_ivar(ClassInfo *ci, int iv) { return (TyRef){ &ci->ivar_types[iv], -(ci->idx + 2) }; }
+static inline TyRef ty_ref_cvar(ClassInfo *ci, int cv) { return (TyRef){ &ci->cvar_types[cv], -(ci->idx + 2) }; }
+static inline TyRef ty_ref_argv(Compiler *c) { return (TyRef){ &c->argv_type, -1 }; }
+static inline TyKind ty_ref_set(TyRef r, TyKind t) {
+  if (*r.ptr != t) { *(TyKind *)r.ptr = t; if (r.owner != COMP_REF_NONE) comp_touch_key(r.owner); }
   return t;
 }
 #ifdef SP_EMIT_TRACE
