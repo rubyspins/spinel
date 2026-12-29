@@ -1,0 +1,10 @@
+["CUSTOM-TEST"]
+["EHLO client.example", "AUTH CUSTOM alice:tok", "QUIT"]
+Net::SMTPServerBusy
+Net::SMTPSyntaxError
+Net::SMTPAuthenticationError
+Net::SMTPFatalError
+Net::SMTPUnknownError
+42
+Box
+CustomSMTPError

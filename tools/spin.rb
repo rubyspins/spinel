@@ -1940,7 +1940,8 @@ class Project
       own = sigs.reject do |p|
         emitted = spinel_emitted_rbs?(p)
         if emitted
-          $stderr.puts "spin: " + p[@root.length + 1..-1].to_s + " is spinel's --emit-rbs output and does NOT seed the build."
+          label = p.start_with?(@root + "/") ? p[@root.length + 1..-1].to_s : p
+          $stderr.puts "spin: " + label + " is spinel's --emit-rbs output and does NOT seed the build."
           $stderr.puts "spin:   delete its first line to declare its signatures as this package's."
         end
         emitted
@@ -2003,20 +2004,61 @@ class Project
     whole
   end
 
-  # Only the project's own build/ is disposable. Signatures under test/
-  # and in vendored packages still participate in builds and freshness checks.
+  # Only the project's own build/ is disposable. Signatures under test/,
+  # in vendored packages, and in dependencies' sig/ directories still
+  # participate in builds and freshness checks.
   def each_rbs_tree
     root = File.realpath(@root)
+    @bundled_gem_dirs = bundled_gem_dirs(root) if @bundled_gem_dirs == nil
+    seen = { "" => true }
     Dir.children(@root).sort.each do |name|
       next if name == "build" || name.start_with?(".")
       path = File.join(@root, name)
       if File.directory?(path)
         sigs = []
         whole = collect_rbs(path, [root], sigs)
-        yield path, sigs, whole unless sigs.empty?
+        unless sigs.empty?
+          sigs.each do |p|
+            begin
+              seen[File.realpath(p)] = true
+            rescue SystemCallError
+            end
+          end
+          yield path, sigs, whole
+        end
       elsif name.end_with?(".rbs")
+        begin
+          seen[File.realpath(path)] = true
+        rescue SystemCallError
+        end
         yield path, [path], true
       end
+    end
+    @dep_paths.each do |dep|
+      sig_dir = File.join(dep, "sig")
+      next unless File.directory?(sig_dir)
+      sigs = []
+      begin
+        dep_root = File.realpath(dep)
+      rescue SystemCallError
+        next
+      end
+      whole = collect_rbs(sig_dir, [dep_root], sigs)
+      fresh = sigs.reject do |p|
+        begin
+          seen.key?(File.realpath(p))
+        rescue SystemCallError
+          false
+        end
+      end
+      next if fresh.empty?
+      fresh.each do |p|
+        begin
+          seen[File.realpath(p)] = true
+        rescue SystemCallError
+        end
+      end
+      yield sig_dir, fresh, whole && fresh.size == sigs.size
     end
   end
 
@@ -3338,8 +3380,8 @@ def cmd_vendor(prj)
     next if rec == ""
     f = rec.split("\t")
     dst = File.join(vg, f[0] + "-" + f[2])
-    system("rm -rf " + dst)
-    system("cp -a " + f[1] + " " + dst)
+    system("rm -rf " + sh_word(dst))
+    system("cp -a " + sh_word(f[1]) + " " + sh_word(dst))
     puts "vendored " + f[0] + "-" + f[2]
   end
 end

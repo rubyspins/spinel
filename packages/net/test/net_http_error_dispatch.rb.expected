@@ -1,0 +1,7 @@
+[CustomHTTPError, CustomHTTPError, "499 \"Custom\"", true]
+[Net::HTTPError, Net::HTTPError, "600 \"Custom\"", true]
+[Net::HTTPRetriableError, Net::HTTPRetriableError, "302 \"Found\"", true]
+[Net::HTTPClientException, Net::HTTPClientException, "404 \"Not Found\"", true]
+[Net::HTTPFatalError, Net::HTTPFatalError, "500 \"Boom\"", true]
+42
+Pair

@@ -15,6 +15,10 @@ module Net
         Authenticator.auth_classes[type]
       end
 
+      def self.new_authenticator(smtp)
+        new(smtp)
+      end
+
       def self.check_args(user_arg = nil, secret_arg = nil, *, **)
         unless user_arg
           raise ArgumentError, 'SMTP-AUTH requested but missing user name'
@@ -34,7 +38,7 @@ module Net
       # @return [String] message from server
       def continue(arg)
         res = smtp.get_response arg
-        raise res.exception_class.new(res) unless res.continue?
+        raise res.exception_class.exception(res) unless res.continue?
         res.string.split[1]
       end
 
