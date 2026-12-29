@@ -1,0 +1,7 @@
+TaggedError boom tagged:boom
+PlainError plain
+NoMethodError: exception
+[TaggedError, "stop", "tagged:stop"]
+[PlainError, "halt", nil]
+42
+Counter,TaggedError,PlainError
