@@ -871,7 +871,7 @@ module Net
     # arguments differently.
     def authenticate(user, secret, authtype = DEFAULT_AUTH_TYPE)
       check_auth_args authtype, user, secret
-      authenticator = Authenticator.auth_class(authtype).new(self)
+      authenticator = Authenticator.auth_class(authtype).new_authenticator(self)
       authenticator.auth(user, secret)
     end
 
@@ -1033,7 +1033,7 @@ module Net
 
     def check_response(res)
       unless res.success?
-        raise res.exception_class.new(res)
+        raise res.exception_class.exception(res)
       end
     end
 

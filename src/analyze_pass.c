@@ -14352,6 +14352,15 @@ static int class_reader_may_run(Compiler *c, int k, int side) {
   return 0;
 }
 
+static int exc_class_guard_arg(const NodeTable *nt, int node) {
+  if (node < 0 || nt_kind(nt, node) != NK_CallNode || nt_ref(nt, node, "receiver") >= 0) return -1;
+  const char *nm = nt_str(nt, node, "name");
+  if (!nm || !sp_streq(nm, "__exc_class")) return -1;
+  int ac = 0;
+  const int *av = nt_call_args(nt, node, &ac);
+  return ac == 1 ? av[0] : -1;
+}
+
 int dynamic_new_may_reach(Compiler *c, int call_id, int cid) {
   const NodeTable *nt = c->nt;
   int recv = nt_ref(nt, call_id, "receiver");
@@ -14359,6 +14368,14 @@ int dynamic_new_may_reach(Compiler *c, int call_id, int cid) {
   /* (not bounded in a C extension's dispatch stub: its receiver is a class the C side holds, an anonymous
      `Class.new` among them, which no Ruby value of the program carries) */
   if (s && s->def_node >= 0 && nt_int(nt, s->def_node, "cext_extension", 0) != 0) return 1;
+  /* `__exc_class(k).new(...)` (from `k.exception(...)` or `th.raise(k, ...)`):
+     sp_exc_class raises NoMethodError for any non-Exception class, so only
+     Exception subclasses and reopened builtin exceptions can be reached. */
+  int exc_arg = exc_class_guard_arg(nt, recv);
+  if (exc_arg >= 0 || nt_int(nt, call_id, "exc_class_new", 0)) {
+    if (!class_is_exc_subclass(c, cid) && !class_is_exc_reopen(c, cid)) return 0;
+    if (exc_arg >= 0) recv = exc_arg;
+  }
   int self_cid = -1;
   if (recv < 0 || nt_kind(nt, recv) == NK_SelfNode) {
     if (s && s->is_cmethod && s->class_id >= 0)
@@ -15390,16 +15407,21 @@ int dynamic_new_may_reach_untyped(Compiler *c, int call_id, int cid) {
   }
   int blk = nt_ref(nt, call_id, "block");
   if (blk >= 0 && nt_kind(nt, blk) == NK_BlockArgumentNode) return 1;
-  if (!class_value_sealed(c, cid)) return 1;
-  /* (a subclass built here runs the initialize it inherits, cid's) */
-  for (int d = 0; d < c->nclasses; d++)
-    if (d != cid && is_descendant(c, d, cid) && !class_value_sealed(c, d)) return 1;
   int rc = nt_ref(nt, call_id, "receiver");
   while (rc >= 0 && nt_kind(nt, rc) == NK_ParenthesesNode) {
     int b = nt_ref(nt, rc, "body"), n = 0;
     const int *st = b >= 0 && nt_kind(nt, b) == NK_StatementsNode ? nt_arr(nt, b, "body", &n) : NULL;
     rc = st && n > 0 ? st[n - 1] : b;
   }
+  int exc_arg = exc_class_guard_arg(nt, rc);
+  if (exc_arg >= 0 || nt_int(nt, call_id, "exc_class_new", 0)) {
+    if (!class_is_exc_subclass(c, cid) && !class_is_exc_reopen(c, cid)) return 0;
+    if (exc_arg >= 0) rc = exc_arg;
+  }
+  if (!class_value_sealed(c, cid)) return 1;
+  /* (a subclass built here runs the initialize it inherits, cid's) */
+  for (int d = 0; d < c->nclasses; d++)
+    if (d != cid && is_descendant(c, d, cid) && !class_value_sealed(c, d)) return 1;
   if (rc < 0) return 1;
   NodeKind rk = nt_kind(nt, rc);
   if (rk == NK_SelfNode) return 1;
@@ -30706,6 +30728,7 @@ static int bind_raise_params(Compiler *c, int id) {
   int changed = 0;
   for (int ci = 0; ci < c->nclasses; ci++) {
     if (!class_is_exc_subclass(c, ci) || !class_value_escapes(c, ci)) continue;
+    if (cls_fact_excludes_class_value(c, av[0], ci)) continue;
     int ims[VER_MAX_ARMS], whole;
     int count = cplan_new_initializers(c, ci, ims, VER_MAX_ARMS, &whole);
     for (int j = 0; j < count; j++) changed |= bind_raise_message(c, ims[j], av[1], at);
