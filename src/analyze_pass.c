@@ -13757,7 +13757,7 @@ static int recv_class_set_at(Compiler *c, int recv, char *set, int depth) {
    and `self.class.new(...)` in an instance method, reach that class and its
    descendants; `x.class.new(...)` and `x.superclass.new(...)` any class;
    any other receiver a class whose value is handed on somewhere
-   (class_value_escapes). */
+   (class_value_escapes) and that the class facts do not exclude there. */
 static struct { char *set; int call, ok, n, count; } rcs_cache = { NULL, -1, 0, -1, -1 };
 
 /* The program's own defs of `class` (instance side) and `superclass` (class
@@ -13832,6 +13832,9 @@ int dynamic_new_may_reach(Compiler *c, int call_id, int cid) {
     rcs_cache.call = call_id; rcs_cache.n = c->nclasses; rcs_cache.count = nt->count;
   }
   if (rcs_cache.ok && cid >= 0 && cid < c->nclasses) return rcs_cache.set[cid];
+  /* (a class the facts say the receiver never holds: `kind(code).new(code)`, whose method answers only
+     its own family, gives no other class's initialize its arguments) */
+  if (cls_fact_excludes_class_value(c, recv, cid)) return 0;
   return class_value_escapes(c, cid);
 }
 
