@@ -17343,7 +17343,8 @@ static int aref_arg_mistyped(Compiler *c, int ci, const int *argv, int argc) {
     HolderRef mh;
     TyKind pt = holder_ivar_named(c, ci, mvn, IVS_INST | IVS_CLASS, &mh) && mh.r.as_ty != TY_UNKNOWN ? mh.r.as_ty : TY_POLY;
     TyKind at = repr_as_ty(c, argv[j]);
-    if (pt != TY_POLY && at != pt) return 1;
+    /* (a nil the member's type holds is no other type) */
+    if (pt != TY_POLY && at != pt && !(at == TY_NIL && ty_unify(pt, TY_NIL) == pt)) return 1;
   }
   return 0;
 }
