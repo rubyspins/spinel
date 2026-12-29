@@ -648,7 +648,17 @@ module Net
     def error!
       message = @code
       message = "#{message} #{@message.dump}" unless @message.nil?
-      raise error_type.new(message, self)
+      et = error_type
+      err = if et.equal?(HTTPRetriableError)
+              HTTPRetriableError.new(message, self)
+            elsif et.equal?(HTTPClientException)
+              HTTPClientException.new(message, self)
+            elsif et.equal?(HTTPFatalError)
+              HTTPFatalError.new(message, self)
+            else
+              HTTPError.new(message, self)
+            end
+      raise err
     end
 
     # CRuby's EXCEPTION_TYPE of the family: a 3xx is retriable, a 4xx the
