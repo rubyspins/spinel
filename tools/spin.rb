@@ -484,6 +484,26 @@ def spinel_emitted_rbs?(path)
   File.read(path, SPINEL_RBS_BANNER.length).to_s == SPINEL_RBS_BANNER
 end
 
+# Where Bundler puts gems for CRuby inside a project: vendor/bundle, or the path in
+# BUNDLE_PATH or .bundle/config. Their signatures are not this project's. The packages
+# spin.toml names bring their own, so a second copy could contradict them.
+def bundled_gem_dirs(root)
+  dirs = [File.join(root, "vendor/bundle")]
+  paths = [ENV["BUNDLE_PATH"].to_s]
+  config = File.join(root, ".bundle/config")
+  if File.file?(config)
+    File.read(config).split("\n").each do |line|
+      paths.push(line[12..-1].to_s.strip.delete("\"'")) if line.start_with?("BUNDLE_PATH:")
+    end
+  end
+  paths.each do |path|
+    next if path == ""
+    dir = File.expand_path(path, root)
+    dirs.push(dir) if dir.start_with?(root + "/")
+  end
+  dirs
+end
+
 # newline-packed .c paths found by walking the tree (an [] accumulator arg would
 # go poly-array and box the paths -- same tuple trap as dep_srcs). This is no
 # longer what enters the build: it is the census `native_sources` reports
@@ -1912,8 +1932,8 @@ class Project
     # stdlib features require-only, i.e. CRuby-style `require "stringio"`
     # before use.
     f = "--strict-require"
-    @dep_paths.each { |d| f += " -I #{d}" }
-    f += " -I #{@root}"
+    @dep_paths.each { |d| f += " -I " + sh_word(d) }
+    f += " -I " + sh_word(@root)
     # The extractor walks directories recursively. Pass each source tree
     # separately so it cannot walk back into the project's build/ directory.
     each_rbs_tree do |path, sigs, whole|
@@ -1935,8 +1955,8 @@ class Project
     # that is not already cached, which is what makes the --link paths real.
     f += cext_flags
     @linked_objs = native_objs
-    @linked_objs.each { |o| f += " --link #{o}" }
-    native_build_libs.split("\n").each { |l| f += " --link #{l}" if l != "" }
+    @linked_objs.each { |o| f += " --link " + sh_word(o) }
+    native_build_libs.split("\n").each { |l| f += " --link " + sh_word(l) if l != "" }
     # The allocator the manifest asked for, as an ordinary link input. Declared
     # and missing is a hard link error, deliberately: the manifest states what
     # the program needs, and an unmet statement should fail the way an
@@ -1961,6 +1981,8 @@ class Project
       real = File.realpath(dir)
       build = File.join(ancestors[0], "build")
       return false if ancestors.include?(real) || real == build || real.start_with?(build + "/")
+      @bundled_gem_dirs = bundled_gem_dirs(ancestors[0]) if @bundled_gem_dirs == nil
+      return false if @bundled_gem_dirs.include?(real)
       entries = Dir.children(dir)
     rescue SystemCallError
       # Like the extractor, skip directories we cannot open.
@@ -2173,14 +2195,14 @@ end
 
 # The spinel command line for one entry, also collected by spin test.
 def compile_cmd(prj, entry, out, extra)
-  cmd = "#{sh_word(spinel_bin)} #{entry} #{prj.compile_flags}"
+  cmd = "#{sh_word(spinel_bin)} #{sh_word(entry)} #{prj.compile_flags}"
   cmd += " #{extra}" if extra != ""
   # `spin build --debug` / `-g` (or SPIN_DEBUG=1) forwards the compiler's
   # debug build (#line + -g -O0) so the emitted binary is steppable in
   # lldb/gdb; without it there is no way to get a debuggable build through
   # spin (it always compiles release).
   cmd += " --debug" if ENV["SPIN_DEBUG"].to_s != ""
-  cmd += " -o #{out}"
+  cmd += " -o " + sh_word(out)
   cmd
 end
 
@@ -2757,7 +2779,7 @@ def cmd_run(prj, args)
     target = bins[0]
   end
   cmd_build(prj, [target], "")
-  cmd = File.join(prj.root, "build/bin", target + EXEEXT)
+  cmd = sh_word(File.join(prj.root, "build/bin", target + EXEEXT))
   run_args.each { |a| cmd += " #{a}" }
   ok = system(cmd)
   exit(ok ? 0 : 1)
