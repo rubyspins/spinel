@@ -14209,6 +14209,9 @@ int dynamic_new_may_reach(Compiler *c, int call_id, int cid) {
     ap->rcs.call = call_id; ap->rcs.n = c->nclasses; ap->rcs.count = nt->count;
   }
   if (ap->rcs.ok && cid >= 0 && cid < c->nclasses) return ap->rcs.set[cid];
+  /* (a class the facts say the receiver never holds: `kind(code).new(code)`, whose method answers only
+     its own family, gives no other class's initialize its arguments) */
+  if (cls_fact_excludes_class_value(c, recv, cid)) return 0;
   return class_value_escapes(c, cid);
 }
 
