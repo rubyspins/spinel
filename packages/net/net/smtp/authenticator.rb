@@ -38,7 +38,7 @@ module Net
       # @return [String] message from server
       def continue(arg)
         res = smtp.get_response arg
-        raise res.to_exception unless res.continue?
+        raise res.exception_class.exception(res) unless res.continue?
         res.string.split[1]
       end
 

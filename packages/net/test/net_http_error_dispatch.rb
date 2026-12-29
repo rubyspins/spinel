@@ -16,7 +16,15 @@ end
 
 ESCAPED = [Pair]
 
+class CustomHTTPError < Net::HTTPError
+end
+
+class CustomResponse < Net::HTTPResponse
+  def error_type = CustomHTTPError
+end
+
 responses = [
+  CustomResponse.new("1.1", "499", "Custom"),
   Net::HTTPUnknownResponse.new("1.1", "600", "Custom"),
   Net::HTTPFound.new("1.1", "302", "Found"),
   Net::HTTPNotFound.new("1.1", "404", "Not Found"),

@@ -54,3 +54,22 @@ p Net::SMTP::Response.parse("550 fatal\n").exception_class
 p Net::SMTP::Response.parse("650 unknown\n").exception_class
 puts Box.new(14).tripled
 puts ESCAPED.map(&:name).join(",")
+
+class CustomSMTPError < Net::SMTPFatalError
+end
+
+class CustomReply < Net::SMTP::Response
+  def exception_class = CustomSMTPError
+end
+
+class CheckSMTP < Net::SMTP
+  def check_reply(reply)
+    check_response(reply)
+  end
+end
+
+begin
+  CheckSMTP.new("localhost").check_reply(CustomReply.new("550", "550 custom"))
+rescue Net::SMTPFatalError => err
+  p err.class
+end

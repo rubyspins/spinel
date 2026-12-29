@@ -1033,7 +1033,7 @@ module Net
 
     def check_response(res)
       unless res.success?
-        raise res.to_exception
+        raise res.exception_class.exception(res)
       end
     end
 
@@ -1118,16 +1118,6 @@ module Net
         when /\A53/ then SMTPAuthenticationError
         when /\A5/  then SMTPFatalError
         else             SMTPUnknownError
-        end
-      end
-
-      def to_exception
-        case @status
-        when /\A4/  then SMTPServerBusy.new(self)
-        when /\A50/ then SMTPSyntaxError.new(self)
-        when /\A53/ then SMTPAuthenticationError.new(self)
-        when /\A5/  then SMTPFatalError.new(self)
-        else             SMTPUnknownError.new(self)
         end
       end
     end

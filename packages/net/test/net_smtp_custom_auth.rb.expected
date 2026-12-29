@@ -7,3 +7,4 @@ Net::SMTPFatalError
 Net::SMTPUnknownError
 42
 Box
+CustomSMTPError
