@@ -55,12 +55,12 @@ module OpenSSL
 
   def self.comparison_string(value)
     case value
-    when String then return value
+    when String then return ::Kernel.String(value)
     when nil, true, false then raise TypeError, "no implicit conversion of #{value.inspect} into String"
     end
     if value.respond_to?(:to_str, true)
       converted = value.__send__(:to_str)
-      return converted if String === converted
+      return ::Kernel.String(converted) if String === converted
       raise TypeError, "can't convert #{value.class} to String (#{value.class}#to_str gives #{converted.class})"
     end
     raise TypeError, "no implicit conversion of #{value.class} into String"

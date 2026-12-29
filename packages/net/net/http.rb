@@ -648,7 +648,7 @@ module Net
     def error!
       message = @code
       message = "#{message} #{@message.dump}" unless @message.nil?
-      raise error_type.new(message, self)
+      raise error_type.exception(message, self)
     end
 
     # CRuby's EXCEPTION_TYPE of the family: a 3xx is retriable, a 4xx the
