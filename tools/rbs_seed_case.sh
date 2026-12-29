@@ -598,6 +598,13 @@ if $CC -O0 -Ilib $RBS_SEED_STRICT "$tmp/sro.c" "$SP_RT_LIB" $LDFLAGS $PLATFORM_L
   cmp -s "$tmp/sro.out" test/rbs-seed/strict_rbs_ok.expected || { echo "rbs-seed-test: FAIL (strict_rbs_ok output mismatch)"; diff -u test/rbs-seed/strict_rbs_ok.expected "$tmp/sro.out" || true; ok=0; };
 else echo "rbs-seed-test: FAIL (strict_rbs_ok: failed under --strict-rbs)"; sed -n 1,10p "$tmp/sro.err" "$tmp/sro.cc"; ok=0; fi;
 ;;
+strict_rbs_guarded_to_i)
+if "$SPINEL" test/rbs-seed/strict_rbs_guarded_to_i.rb --rbs test/rbs-seed/sig --strict-rbs \
+     -o "$tmp/sgt" >"$tmp/sgt.err" 2>&1; then
+  "$tmp/sgt" > "$tmp/sgt.out" 2>/dev/null &&
+  cmp -s "$tmp/sgt.out" test/rbs-seed/strict_rbs_guarded_to_i.expected || { echo "rbs-seed-test: FAIL (strict_rbs_guarded_to_i output mismatch)"; ok=0; };
+else echo "rbs-seed-test: FAIL (strict_rbs_guarded_to_i: --strict-rbs refused to_i behind is_a?(Integer))"; sed -n 1,5p "$tmp/sgt.err"; ok=0; fi;
+;;
 strict_rbs_dynamic_new)
 if "$SPINEL" test/rbs-seed/strict_rbs_dynamic_new.rb --rbs test/rbs-seed/sig --strict-rbs \
      -o "$tmp/sdn" >"$tmp/sdn.err" 2>&1; then
