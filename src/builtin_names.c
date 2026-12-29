@@ -851,6 +851,7 @@ int definition_form_hooks(const char *form, int sg, const char **out) {
 const char METHOD_MISSING_NAME[] = "method_missing";
 int is_method_missing_method(const char *n) { return n && sp_streq(n, METHOD_MISSING_NAME); }
 const char RESPOND_TO_MISSING_NAME[] = "respond_to_missing?";
+const char MISSING_TO_STR_NAME[] = "__missing to_str";
 int is_respond_to_missing_method(const char *n) { return n && sp_streq(n, RESPOND_TO_MISSING_NAME); }
 int is_method_missing_name(const char *n) {
   return n && (sp_streq(n, METHOD_MISSING_NAME) || sp_streq(n, RESPOND_TO_MISSING_NAME));
@@ -1135,6 +1136,11 @@ static const struct { const char *m; int a; } sp_enumerable_arity_tbl[] = {
   { NULL, 0 } };
 
 /* Method#arity of one of Enumerable's own methods */
+int kernel_fn_takes_block(const char *name) {
+  static const char *const names[] = { "loop", "catch", "open", "at_exit", "fork", "trap", NULL };
+  for (int i = 0; name && names[i]; i++) if (sp_streq(names[i], name)) return 1;
+  return 0;
+}
 int builtin_enumerable_arity(const char *m, int *out) {
   for (int i = 0; m && sp_enumerable_arity_tbl[i].m; i++)
     if (sp_streq(sp_enumerable_arity_tbl[i].m, m)) { *out = sp_enumerable_arity_tbl[i].a; return 1; }
@@ -3271,6 +3277,27 @@ int builtin_kernel_fn_span(const char *name, int with_block, int *lo, int *hi) {
   *hi = with_block ? r->blk_max : r->max;
   return *lo >= 0;
 }
+/* The Kernel functions CRuby declares with a rest (`exit(*args)`, arity
+   -1) that take few arguments all the same, which the class methods'
+   table does not hold: a splat call of one dispatches on its length as a
+   row's does, where the C call took the Array for the status. */
+int kernel_fn_few_counts(const char *name, int *lo, int *hi) {
+  static const struct { const char *name; int lo, hi; } tab[] = {
+    { "exit", 0, 1 }, { "exit!", 0, 1 }, { "abort", 0, 1 }, { "sleep", 0, 1 }, { "putc", 1, 1 }, { "loop", 0, 0 }, { "catch", 0, 1 },
+    { NULL, 0, 0 }
+  };
+  for (int i = 0; tab[i].name; i++)
+    if (sp_streq(name, tab[i].name)) { *lo = tab[i].lo; *hi = tab[i].hi; return 1; }
+  return 0;
+}
+/* Does one of them refuse argc arguments: then exp is the count CRuby's ArgumentError says it expects */
+int kernel_fn_few_refuses(const char *name, int argc, char *exp, size_t n) {
+  int lo, hi;
+  if (!kernel_fn_few_counts(name, &lo, &hi) || (argc >= lo && argc <= hi)) return 0;
+  if (lo == hi) snprintf(exp, n, "%d", lo);
+  else snprintf(exp, n, "%d..%d", lo, hi);
+  return 1;
+}
 int builtin_cmethod_known(const char *cls, const char *name) {
   if (!cls || !name) return 0;
   /* Kernel module functions also occur in the instance method table. */
@@ -3692,6 +3719,18 @@ static const LowerRow lower_rows[] = {
   /* Socket.getifaddrs: builtins/socket_ifaddr.rb defines it, with Socket::Ifaddr */
   { LR_GETIFADDRS, "getifaddrs", LR_RECV_CONST, "Socket", NULL, NULL, 0, 0, LR_NO_BLOCK, 0, 0, 0,
     "getifaddrs", "builtins/socket_ifaddr" },
+  /* sock.recvmsg / .recvmsg_nonblock, or a bare call in a socket's own method: their answer holds a
+     Socket::AncillaryData per control message */
+  { LR_RECVMSG, "recvmsg", LR_RECV_ANY, NULL, NULL, NULL, 0, -1, 0, 0, 0, 0,
+    "__sp_ancdata", "builtins/socket_ancillary_data" },
+  { LR_RECVMSG, "recvmsg_nonblock", LR_RECV_ANY, NULL, NULL, NULL, 0, -1, 0, 0, 0, 0,
+    "__sp_ancdata", "builtins/socket_ancillary_data" },
+  /* sock.sendmsg / .sendmsg_nonblock: a control may be any object with the methods level, type and data, which
+     that file asks for them */
+  { LR_RECVMSG, "sendmsg", LR_RECV_ANY, NULL, NULL, NULL, 0, -1, 0, 0, 0, 0,
+    "__sp_ancdata", "builtins/socket_ancillary_data" },
+  { LR_RECVMSG, "sendmsg_nonblock", LR_RECV_ANY, NULL, NULL, NULL, 0, -1, 0, 0, 0, 0,
+    "__sp_ancdata", "builtins/socket_ancillary_data" },
   /* to_set is Set.new(recv.to_a) */
   { LR_TO_SET, "to_set", LR_RECV_SOME, NULL, NULL, NULL, 0, 0, 0, 0, 0, 0, "Set", "set" },
   /* gem "name": CRuby's Kernel#gem */
@@ -3993,6 +4032,7 @@ int synth_stands_for(const char *name, int i, const char **proto) {
                            *const mmc_to_str[] = { "to_str" }, *const mmc_to_hash[] = { "to_hash" },
                            *const mmc_to_r[] = { "to_r" }, *const mmc_to_c[] = { "to_c" },
                            *const mmc_to_sym[] = { "to_sym" };
+  static const char *const missing_to_str[] = { "to_ary" };
   static const char *const to_enum_each[] = {
     "first", "take", "include?", "member?", "lazy",
     "each_slice", "each_cons", "each_with_index", "find_index",
@@ -4001,6 +4041,7 @@ int synth_stands_for(const char *name, int i, const char **proto) {
     { "__noarg to_s",    noarg_to_s,    (int)(sizeof noarg_to_s / sizeof noarg_to_s[0]) },
     { "__noarg inspect", noarg_inspect, (int)(sizeof noarg_inspect / sizeof noarg_inspect[0]) },
     { "__enum_to_a",     enum_to_a,     (int)(sizeof enum_to_a / sizeof enum_to_a[0]) },
+    { "__missing to_str", missing_to_str, 1 },
     { "__to_enum#each",  to_enum_each,  (int)(sizeof to_enum_each / sizeof to_enum_each[0]) },
     { "__mmc to_int",    mmc_to_int,    1 },
     { "__mmc to_i",      mmc_to_i,      1 },

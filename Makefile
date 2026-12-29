@@ -119,7 +119,16 @@ SPINEL = bin/spinel
 # $(SEC_FLAGS) the package's own rule compiles it with: on Windows they carry
 # lib/win32's POSIX headers, without which sp_sched.h's <poll.h> is not found
 # there and the package dropped out with OpenSSL installed.
-SP_OSSL_PROBE = $(shell d=$$(mktemp -d) && printf '\043include <openssl/ssl.h>\nint main(void){return TLS_client_method()!=0;}\n' > $$d/p.c 2>/dev/null && $(CC) $(1) $$d/p.c -lssl -lcrypto -o $$d/p >/dev/null 2>&1 && $(CC) $(1) $(SEC_FLAGS) -fsyntax-only -Ilib -Ipackages/openssl packages/openssl/sp_openssl.c >/dev/null 2>&1 && echo yes; rm -rf $$d)
+#
+# A static libcrypto (an OpenSSL built no-shared) brings its own needs to the
+# link, dlopen(3) and pthreads, which glibc before 2.34 keeps in libdl and
+# libpthread: without them on the probe's line a host whose only OpenSSL is
+# static answered "no", and the package dropped out. A shared libcrypto has
+# them recorded already, and the two cost nothing there. Not for a Windows
+# target, a cross-build from Linux included (CC=x86_64-w64-mingw32-gcc):
+# Windows has no libdl, and the probe would answer "no" there.
+SP_OSSL_PROBE_LIBS := $(if $(filter Windows_NT,$(OS))$(findstring -w64-mingw32-,$(CC)),,$(if $(filter Linux,$(shell uname -s)),-ldl -lpthread))
+SP_OSSL_PROBE = $(shell d=$$(mktemp -d) && printf '\043include <openssl/ssl.h>\nint main(void){return TLS_client_method()!=0;}\n' > $$d/p.c 2>/dev/null && $(CC) $(1) $$d/p.c -lssl -lcrypto $(SP_OSSL_PROBE_LIBS) -o $$d/p >/dev/null 2>&1 && $(CC) $(1) $(SEC_FLAGS) -fsyntax-only -Ilib -Ipackages/openssl packages/openssl/sp_openssl.c >/dev/null 2>&1 && echo yes; rm -rf $$d)
 OPENSSL_AVAILABLE := $(call SP_OSSL_PROBE,)
 ifneq ($(OPENSSL_AVAILABLE),yes)
 # `brew --prefix` first: it knows a non-default HOMEBREW_PREFIX, which the
@@ -192,8 +201,9 @@ endif
 endif
 # The probe's scratch is under build/, not mktemp's: a sandboxed build whose
 # temporary directory is not writable answered "no" here, and left sp_ffi.o
-# unbuilt with no word of it (#12868).
-FFI_AVAILABLE := $(shell d=build/.ffi-probe && mkdir -p $$d && printf 'int main(void){return 0;}\n' > $$d/p.c 2>/dev/null && $(CC) $$d/p.c $(if $(LIBFFI_LIBDIR),-L$(LIBFFI_LIBDIR)) -lffi -o $$d/p >/dev/null 2>&1 && $(CC) $(LIBFFI_CPPFLAGS) -fsyntax-only -Ilib -Ipackages/ffi packages/ffi/sp_ffi.c >/dev/null 2>&1 && echo yes; rm -f build/.ffi-probe/p build/.ffi-probe/p.c)
+# unbuilt with no word of it (#12868). PLATFORM_FLAGS: on Windows, the
+# headers of the shim (lib/win32), which sp_ffi.c reads through sp_sched.h.
+FFI_AVAILABLE := $(shell d=build/.ffi-probe && mkdir -p $$d && printf 'int main(void){return 0;}\n' > $$d/p.c 2>/dev/null && $(CC) $$d/p.c $(if $(LIBFFI_LIBDIR),-L$(LIBFFI_LIBDIR)) -lffi -o $$d/p >/dev/null 2>&1 && $(CC) $(LIBFFI_CPPFLAGS) $(PLATFORM_FLAGS) -fsyntax-only -Ilib -Ipackages/ffi packages/ffi/sp_ffi.c >/dev/null 2>&1 && echo yes; rm -f build/.ffi-probe/p build/.ffi-probe/p.c)
 # A libffi outside the default search path: the -lffi that ffi.rb's ffi_lib
 # puts on a program's link line, and the loader at run time, need the
 # directory too -- exported for the same reasons as OPENSSL_PREFIX's above.
@@ -2059,6 +2069,7 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB) $(if $(RBS_EXTRACT_TARGET),rbs-seed-extract
 	$(SPINEL) test/array_index_answer_never_nil_method_tail_return.rb --strict-rbs -c --no-line-map -o "$$tmp/aint.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (array_index_answer_never_nil_method_tail_return: a bit operation on a method's never-nil tail return boxed the index answers, refused under --strict-rbs)"; ok=0; }; \
 	{ $(SPINEL) test/array_index_answer_or_default.rb --strict-rbs -c --no-line-map -o "$$tmp/aino.c" >/dev/null 2>&1 && ! grep -q 'sp_poly_truthy(_t' "$$tmp/aino.c"; } || { echo "infer-test: FAIL (array_index_answer_or_default: an index answer whose nil an || replaces was boxed for a bit operation elsewhere)"; ok=0; }; \
 	{ $(SPINEL) test/array_index_answer_bitwise_or_nil.rb --strict-rbs -o "$$tmp/aion" >/dev/null 2>&1 && "$$tmp/aion" 2>/dev/null | cmp -s - test/array_index_answer_bitwise_or_nil.rb.expected; } || { echo "infer-test: FAIL (array_index_answer_bitwise_or_nil: under --strict-rbs, a nil beside an index answer's || default was not dispatched as nil by a bit operation)"; ok=0; }; \
+	{ $(SPINEL) test/param_default_rbs_pinned.rb --strict-rbs -o "$$tmp/pdrp" >/dev/null 2>&1 && "$$tmp/pdrp" >"$$tmp/pdrp.out" 2>/dev/null && cmp -s "$$tmp/pdrp.out" test/param_default_rbs_pinned.rb.expected; } || { echo "infer-test: FAIL (param_default_rbs_pinned: under --strict-rbs, a default of a method with an RBS signature was moved into its body and refused)"; ok=0; }; \
 	if $(SPINEL) test/array_index_answer_or_default_nilable.rb --strict-rbs -o "$$tmp/aionn" >/dev/null 2>"$$tmp/aionn.err"; then "$$tmp/aionn" 2>/dev/null | cmp -s - test/array_index_answer_or_default_nilable.rb.expected; else grep -q 'strict-rbs: inline RBS annotation contradicted: pick is declared' "$$tmp/aionn.err"; fi || { echo "infer-test: FAIL (array_index_answer_or_default_nilable: under --strict-rbs, a method declared Integer? was neither refused for its boxed answer nor was its nil dispatched as nil by a bit operation)"; ok=0; }; \
 	else echo "infer-test: renarrow_param_fed_return, renarrow_store_fed_site_floor skipped (no rbs parser)"; fi; \
 	for t in rbs_seed_param_shares_caller_array; do \
@@ -2075,6 +2086,9 @@ infer-test-2: $(SPINEL) $(SP_RT_LIB) $(if $(RBS_EXTRACT_TARGET),rbs-seed-extract
 	$(SPINEL) test/while_tail_nil_object.rb -c --no-line-map -o "$$tmp/wto.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (while_tail_nil_object: -c)"; ok=0; }; \
 	grep -qE '^static inline sp_Hit \* sp_rb_scan\(sp_String \* lv_s, sp_String \* lv_ch\);$$' "$$tmp/wto.c" && grep -qE '^static inline sp_Mark \* sp_rb_mark\(sp_int lv_n\);$$' "$$tmp/wto.c" && \
 	grep -qE '^static inline sp_Cell \* sp_rb_cell\(sp_int lv_n\);$$' "$$tmp/wto.c" || { echo "infer-test: FAIL (while_tail_nil_object: a method that returns an object early and ends in a loop boxed its value or took it by value, losing the nil)"; ok=0; }; \
+	for t in cmethod_copy_folded_override_arms cmethod_copy_folded_tail_new cmethod_copy_fold_receiver_classes cmethod_copy_folded_ctor_types cmethod_copy_folded_local_new cmethod_copy_folded_self_value; do \
+	SPINEL_CM_FOLD=1 $(SPINEL) test/$$t.rb -o "$$tmp/cmf" >/dev/null 2>&1 && "$$tmp/cmf" 2>/dev/null | cmp -s - test/$$t.rb.expected || { echo "infer-test: FAIL ($$t: with every class-method copy that can fold folded, it answered another value)"; ok=0; }; \
+	done; \
 	$(SPINEL) test/file_open_block_value.rb -c --no-line-map -o "$$tmp/fob.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (file_open_block_value: -c)"; ok=0; }; \
 	grep -qE '^static (inline |[A-Z_]+ )*void sp_PredWriter_s_write_scalar\(.*\);$$' "$$tmp/fob.c" && grep -qE '^static (inline |[A-Z_]+ )*sp_int sp_line_count\(.*\);$$' "$$tmp/fob.c" && grep -qE '^static (inline |[A-Z_]+ )*sp_oint sp_maybe\(.*\);$$' "$$tmp/fob.c" || { echo "infer-test: FAIL (file_open_block_value: File.open with a block boxed its block's value)"; ok=0; }; \
 	rm -rf "$$tmp/rfsig" && mkdir -p "$$tmp/rfsig" && $(SPINEL) test/infer/rbs_seed_ivar_fresh_array.rb --emit-rbs -o "$$tmp/rfsig/rf.rbs" >/dev/null 2>&1 && \
@@ -2906,6 +2920,10 @@ infer-test-3: $(SPINEL) $(SP_RT_LIB)
 	[ "$$(grep -c 'sp_PtrArray \* lv_bt = ' "$$tmp/oec.c")" = 4 ] && grep -q 'sp_Store_sum(sp_Store \*self, sp_IOBuffer \* lv_buf' "$$tmp/oec.c" || { echo "infer-test: FAIL (oa_elem_call_on_narrowed_slot: an Array of what a method answers on an element of a one-class Array stayed boxed)"; ok=0; }; \
 	$(SPINEL) test/oa_elem_call_beside_open_box.rb -c --no-line-map -o "$$tmp/oeb.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (compile oa_elem_call_beside_open_box)"; ok=0; }; \
 	grep -q 'sp_PolyArray \* lv_bt = ' "$$tmp/oeb.c" || { echo "infer-test: FAIL (oa_elem_call_beside_open_box: a call's class narrowed an Array beside a box its facts leave open)"; ok=0; }; \
+	$(SPINEL) test/infer/complex_check_float_sqrt.rb -c --no-line-map -o "$$tmp/ccf.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (compile complex_check_float_sqrt)"; ok=0; }; \
+	! grep -qE 'sp_poly_math_sqrt\(|sp_poly_fdiv_v\(' "$$tmp/ccf.c" && [ "$$(grep -c 'sp_float_opt_to_s(' "$$tmp/ccf.c")" -ge 2 ] || { echo "infer-test: FAIL (complex_check_float_sqrt: Integer exponents, a modular pow or Integer#fdiv's is_a?(Complex) arm counted as making a Complex, so a boxed Math.sqrt or fdiv stayed boxed)"; ok=0; }; \
+	$(SPINEL) test/infer/complex_check_pow_spread.rb -c --no-line-map -o "$$tmp/ccp.c" >/dev/null 2>&1 || { echo "infer-test: FAIL (compile complex_check_pow_spread)"; ok=0; }; \
+	grep -q 'sp_poly_math_sqrt(' "$$tmp/ccp.c" || { echo "infer-test: FAIL (complex_check_pow_spread: pow(0.5, *spread) read as a modular pow made no Complex, so a boxed Math.sqrt answered a Float)"; ok=0; }; \
 	for f in packages/openssl/test/ffi_offload_with_openssl_*.rb; do \
 	  $(SPINEL) "$$f" -c --no-line-map -o "$$tmp/oso.c" >/dev/null 2>&1 || { echo "infer-test: FAIL ($$f: -c)"; ok=0; continue; }; \
 	  want=0; case "$$f" in *_set_params.rb) want=1;; esac; \
@@ -3277,9 +3295,18 @@ gate-test: gate-pch
 # ran in a pre-push clang lane before, which is a portability check and
 # not the place for them; rexml was refused on master for a day (#9983)
 # while no check ran it (2026-10-23).
+# The leg writes into a results directory of its own: gate-test, beside it,
+# starts by removing TEST_RESULT_DIR, and when both used it that `rm -rf`
+# failed on the files this leg was writing (stopping the corpus leg before
+# its first test), or removed this leg's results before it read them.
+# The leg removes that directory first, as gate-test does its own: a result
+# rule has $(SPINEL) as an order-only prerequisite, so a result left from an
+# earlier gate would stand for a new compiler without running.
 .PHONY: gate-pkg-ondemand
+GATE_PKG_ONDEMAND_DIR = build/test-results-pkg-ondemand
 gate-pkg-ondemand: gate-pch
-	+@$(MAKE) --no-print-directory pkg-ondemand-test OPT=$(GATE_TEST_OPT)
+	@rm -rf $(GATE_PKG_ONDEMAND_DIR)
+	+@$(MAKE) --no-print-directory pkg-ondemand-test OPT=$(GATE_TEST_OPT) TEST_RESULT_DIR=$(GATE_PKG_ONDEMAND_DIR)
 
 gate-test:
 	+@$(MAKE) --no-print-directory test OPT=$(GATE_TEST_OPT) TEST_PLAN_CHECK=--plan-check
@@ -3874,8 +3901,10 @@ STRUCT_BLOCKS_LIMIT ?= 2.3
 # over that of the 20 more plain ones. Each such class takes a helper for each
 # conversion (desugar_conv_method_missing), whose call of method_missing widens its
 # __send__ to each conversion's name: 0.62x without the helpers, 8.77x with them
-# called (not spliced, which read more). Linear in N either way, so no ratio at 2x
-# N sees them. (At N=10 the classes without helpers read more than at N=20.)
+# called (not spliced, which read more), 9.83x with the to_ary of desugar_missing_to_ary
+# beside them, 8.71x once dsend_mm_param_names passes a send of a method_missing's own
+# name without asking the callers. Linear in N either way, so no ratio at 2x N sees them.
+# (At N=10 the classes without helpers read more than at N=20.)
 MM_CONVERSIONS_LIMIT ?= 10
 # Splices into one class (test/scale/splices.sh), compiled to C at K=200 and
 # K=400: an included hook whose class_eval block runs K class_eval texts in

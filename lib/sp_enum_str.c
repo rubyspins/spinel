@@ -25,6 +25,7 @@ sp_PolyArray *sp_enum_items_from(sp_RbVal v);
 sp_int sp_enum_ary_len(sp_RbVal a);
 sp_RbVal sp_enum_ary_at(sp_RbVal a, sp_int i);
 sp_bool sp_enum_hash_recv(sp_RbVal v);
+sp_bool sp_enum_feed_taken(sp_Enumerator *e, sp_PolyArray *items, sp_int at);
 sp_bool sp_enum_hash_holds(sp_RbVal h, sp_int i, sp_RbVal pair);
 /* (an Enumerator over a Hash is one over an Array of its pairs, but for a #next run, which reads the pairs the Hash has
    where the run starts: a key deleted during it does not move the ones after it) */
@@ -298,7 +299,7 @@ static void sp_enum_ary_sync(sp_Enumerator *e) {
 /* A copy of e at its start, with no #next run of its own */
 static sp_Enumerator *sp_enum_ary_rewound(sp_Enumerator *e) {
   e = sp_enum_str_dup(e);
-  e->cursor = 0; e->peeked = FALSE; e->peek_val = sp_box_nil(); e->gen_finished = FALSE;
+  e->cursor = 0; e->peeked = FALSE; e->peek_val = sp_box_nil(); e->gen_finished = FALSE; sp_enum_run_clear(e);
   e->feed = sp_box_nil(); e->has_feed = FALSE;
   sp_enum_str(e)->ary_run = NULL; sp_enum_str(e)->ary_win = NULL;
   return e;
@@ -356,7 +357,8 @@ sp_int sp_enum_ary_size(sp_Enumerator *e) {
 static sp_bool sp_enum_ary_answers_source(sp_Enumerator *e) {
   const char *m = e->meth;
   return m && (!strcmp(m, "each") || !strcmp(m, "reverse_each") || !strcmp(m, "each_entry") ||
-               !strcmp(m, "each_with_index") || !strncmp(m, "each_slice", 10) || !strncmp(m, "each_cons", 9));
+               (!strcmp(m, "each_with_index") && !(e->source.tag == SP_TAG_OBJ && e->source.cls_id == SP_BUILTIN_ENUMERATOR)) ||
+               !strncmp(m, "each_slice", 10) || !strncmp(m, "each_cons", 9));
 }
 sp_bool sp_enum_ary_pull(sp_Enumerator *e, sp_bool peek, sp_RbVal *out) {
   SP_GC_ROOT(e);
@@ -373,11 +375,11 @@ sp_bool sp_enum_ary_pull(sp_Enumerator *e, sp_bool peek, sp_RbVal *out) {
     return TRUE;
   }
   if (e->gen_finished) return FALSE;
-  if (e->cursor > 0 && e->has_feed) {
+  if (e->cursor > 0 && (e->has_feed || e->gen_result.tag != SP_TAG_NIL)) {
     /* (an answer that turns the search is not followed) */
-    if (k == SP_ENUM_ARY_BSEARCH && e->feed.tag != SP_TAG_NIL && !(e->feed.tag == SP_TAG_BOOL && !e->feed.v.b))
+    if (k == SP_ENUM_ARY_BSEARCH && e->has_feed && e->feed.tag != SP_TAG_NIL && !(e->feed.tag == SP_TAG_BOOL && !e->feed.v.b))
       sp_raise_cls("NotImplementedError", "feed to the Enumerator of a blockless bsearch_index");
-    e->has_feed = FALSE; e->feed = sp_box_nil();
+    if (sp_enum_feed_taken(e, t->ary_run, t->ary_run ? t->ary_run->len - 1 : -1)) return FALSE;
   }
   if (e->cursor == 0) {
     sp_PolyArray *r = sp_enum_ary_answers_source(e) ? NULL : sp_PolyArray_new(); SP_GC_ROOT(r);
@@ -469,7 +471,7 @@ sp_Enumerator *sp_enum_walk_copy(sp_Enumerator *e) {
   sp_EnumStr *t = sp_enum_str(w);
   w->items = e->walk_buf; w->walk_buf = NULL; w->walk_done = FALSE; w->walk_next = 0; w->walk_base = 0;
   w->live = FALSE; t->der_src = NULL; t->der_from = NULL;
-  t->ext = NULL; t->ext_done = FALSE; w->cursor = 0; w->gen_finished = FALSE; w->peeked = FALSE; w->peek_val = sp_box_nil(); t->run_h = NULL;
+  t->ext = NULL; t->ext_done = FALSE; w->cursor = 0; w->gen_finished = FALSE; sp_enum_run_clear(w); w->peeked = FALSE; w->peek_val = sp_box_nil(); t->run_h = NULL;
   return w;
 }
 /* #next and #peek of a live Enumerator, from the materialized paths

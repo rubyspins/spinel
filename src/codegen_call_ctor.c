@@ -652,7 +652,7 @@ static int emit_no_param_arity(Compiler *c, const int *argv, int argc, int alway
    for the count its initialize, as the plan binds it (cplan_hook_target),
    does not take: written into pre after the arguments run; 0 where none
    is raised. */
-static int emit_new_arity_check(Compiler *c, int id, int ci, int argc, const int *argv, Buf *pre) {
+int emit_new_arity_check(Compiler *c, int id, int ci, int argc, const int *argv, Buf *pre) {
   const NodeTable *nt = c->nt;
   MethodLookup iml = { .def_class = -1 };
   int initm = cplan_hook_target(c, id, ci, "initialize", &iml);
@@ -1248,10 +1248,10 @@ void emit_stat_handle_only(int th, const char *name, Buf *b) {
 }
 
 /* The descriptor controls a boxed IO answers, at CRuby's arities: pos=, lineno= and
-   flock one argument, sysseek and fcntl one or two, advise one to three. */
+   flock one argument, sysseek, fcntl and ioctl one or two, advise one to three. */
 int boxed_desc_control_arity(const char *name, int argc) {
   if (sp_streq(name, "pos=") || sp_streq(name, "lineno=") || sp_streq(name, "flock")) return argc == 1;
-  if (sp_streq(name, "sysseek") || sp_streq(name, "fcntl")) return argc >= 1 && argc <= 2;
+  if (sp_streq(name, "sysseek") || sp_streq(name, "fcntl") || sp_streq(name, "ioctl")) return argc >= 1 && argc <= 2;
   if (sp_streq(name, "advise")) return argc >= 1 && argc <= 3;
   return 0;
 }
@@ -3120,7 +3120,7 @@ void dnew_share_reset(void) {
 }
 
 /* See codegen_call_arms.h. */
-void emit_class_value_new_switch(Compiler *c, int recv, int rt2, int kt, int boxed, SwitchRtId *sid, Buf *b) {
+void emit_class_value_new_switch(Compiler *c, int id, int recv, int rt2, int kt, int boxed, SwitchRtId *sid, Buf *b) {
   char kv[24]; snprintf(kv, sizeof kv, "_t%d", kt);
   size_t start = b->len;
   buf_printf(b, "sp_RbVal _t%d = sp_box_nil(); ", rt2);
@@ -3132,6 +3132,13 @@ void emit_class_value_new_switch(Compiler *c, int recv, int rt2, int kt, int box
       sid->text = sid->name;
       sid->tok = view_push_rt_switch(sid);
     }
+  }
+  for (int k = 0; k < c->nclasses; k++) {
+    const LocalVar *vis = cplan_new_vis_cell(c, id, k, 0);
+    if (!vis) continue;
+    buf_printf(b, boxed ? "if (_t%d.tag == SP_TAG_CLASS && " : "if (", kt); emit_class_value_key(c, recv, kv, b); buf_printf(b, " == %d) { ", k);
+    emit_builtin_new_vis_check(c, id, k, b);
+    buf_puts(b, "} ");
   }
   /* (a class boxed by its name, an object's #class read back out of a
      boxed slot, switches on the id of the program's class of that name) */
@@ -3364,7 +3371,7 @@ void emit_class_value_new_kw(Compiler *c, int id, int recv, int boxed, Buf *b) {
   }
   CgCtorBlock sv_cbt = ctor_block_enter(c, id, b);
   cg_pre_leave(pre);
-  SwitchRtId sid; emit_class_value_new_switch(c, recv, rt2, kt, boxed, &sid, b);
+  SwitchRtId sid; emit_class_value_new_switch(c, id, recv, rt2, kt, boxed, &sid, b);
   const char *rtid = sid.text;
   int fwd_rest = -1;
   const ClsSet *record_classes = forwarded_record_new_classes(c, recv, argv, argc, &fwd_rest);
@@ -3831,7 +3838,7 @@ static void emit_struct_member_value(Compiler *c, ClassInfo *cls, int a, int vno
                  nt_kind(nt, vnode) == NK_ArrayNode;
   if (mt_empty) { int en3 = 0; nt_arr(nt, vnode, "elements", &en3); mt_empty = (en3 == 0); }
   if (mt_empty) {
-    const char *mk = (ivt == TY_POLY_ARRAY) ? "Poly" : array_kind(ivt);
+    const char *mk = repr_array_cname(ivt);
     if (mk) buf_printf(mv, "sp_%sArray_new()", mk);
     else emit_expr(c, vnode, mv);
   }
@@ -5230,15 +5237,20 @@ static int emit_thread_family_new(Compiler *c, int id, const char *cn, int argc,
   int thread = is_thread_const_name(cn), fiber = sp_streq(cn, "Fiber");
   if (!thread && !fiber && !sp_streq(cn, "Enumerator")) return 0;
   int block = nt_ref(c->nt, id, "block") >= 0;
+  /* (the arguments that run ahead of a raise are read by nothing after it: their bindings end here, or a
+     binding of the enclosing emitter's popped by count would be left in place of one of theirs) */
+  int vmark = g_argov.n;
   if (fiber) emit_fiber_constructor(c, id, argc, argv, block, b);
   else if (!block) {
     if (argc) emit_args_run(c, argv, argc);
     emit_missing_constructor_block(c, id, thread, b);
+    view_unbind(vmark);
   }
   else if (thread) emit_thread_constructor(c, id, argc, argv, b);
   else if (argc > 1 && !nt_argv_has_splat(c->nt, argv, argc) && !kwh_only_spreads(c->nt, argv[argc - 1])) {
     emit_args_run(c, argv, argc);
     buf_printf(b, "(sp_raise_arity(%d, 0, 1, 0), %s)", argc, default_value_from_compiler(c, repr_as_ty(c, id)));
+    view_unbind(vmark);
   }
   else emit_fiber_new(c, id, b, 1, argc ? argv[0] : -1);
   return 1;
@@ -6738,11 +6750,13 @@ static int emit_planned_constructor(Compiler *c, int id, int ci, CtorPlan cp, in
   case CK_MODULE:
     /* A module has no `new`: `M.new(v)` is CRuby's NoMethodError, once
        the arguments have run in source order. */
-    emit_args_run(c, argv, argc);
-    buf_puts(b, "(");
-    buf_printf(b, "sp_raise_cls(\"NoMethodError\", \"undefined method 'new' for module %s\")",
-               class_ruby_name(c, ci) ? class_ruby_name(c, ci) : c->classes[ci].name);
-    emit_raise_placeholder(c, id, b);
+    { int vmark = g_argov.n;   /* (as emit_thread_family_new's) */
+      emit_args_run(c, argv, argc);
+      buf_puts(b, "(");
+      buf_printf(b, "sp_raise_cls(\"NoMethodError\", \"undefined method 'new' for module %s\")",
+                 class_ruby_name(c, ci) ? class_ruby_name(c, ci) : c->classes[ci].name);
+      emit_raise_placeholder(c, id, b);
+      view_unbind(vmark); }
     return 1;
   default: return 0;
   }
@@ -6794,13 +6808,17 @@ static void emit_missing_constructor(Compiler *c, int id, int recv, const char *
      one (a literal or a `&x`, which emit_call_proc_literal_arms serves)
      CRuby's ArgumentError, its arguments run first */
   if (cn && sp_streq(cn, "Proc")) {
+    int vmark = g_argov.n;   /* (as emit_thread_family_new's) */
     if (argc) emit_args_run(c, argv, argc);
     buf_printf(b, "(sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\"), %s)", ndflt);
+    view_unbind(vmark);
   }
   else if (cn && (module || builtin_class_id(cn) != 0)) {
+    int vmark = g_argov.n;
     if (argc) emit_args_run(c, argv, argc);
     buf_printf(b, "(sp_raise_cls(\"NoMethodError\", \"undefined method 'new' for %s %s\"), %s)",
                module ? "module" : "class", cn, ndflt);
+    view_unbind(vmark);
   }
   else if (!cn || (nt_kind(nt, recv) == NK_ConstantPathNode && nt_ref(nt, recv, "parent") >= 0)) {
     /* As for a missing rescue operand, name the first unresolved part,

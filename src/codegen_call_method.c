@@ -160,6 +160,8 @@ static int scope_method_params(Compiler *c, int mi, MethodParam **out) {
     *out = v;
     return n;
   }
+  /* (the builtin's own list, not the &block of the def that stands in for it) */
+  if (dn >= 0 && nt_int(c->nt, dn, "kernel_standin", 0) == 2) { *out = v; return n; }
   if (rd >= 0) return scope_method_params(c, rd, out);
   if (rd == -2) return method_params_of(c, scope_params_node(c, mi), out);
   if (sym && (nt_int(c->nt, dn, "bam_accessor", 0) || nt_int(c->nt, dn, "bam_reader", 0))) {
@@ -259,9 +261,10 @@ static int cond_dispatch_arms(Compiler *c, int mi, int *arms, int *preds, int ca
    dispatcher, whose own parameters are the compiler's, that of the def its tests pick where the Method is made */
 enum { COND_ARMS_MAX = 16 };
 typedef void (*DefFactFn)(Compiler *c, int mi, Buf *b, void *ud);
+static int g_rtab_local;   /* (emit_recv_table) */
 static void emit_def_fact(Compiler *c, int mi, DefFactFn f, void *ud, Buf *b) {
   int arms[COND_ARMS_MAX], preds[COND_ARMS_MAX], els, na = cond_dispatch_arms(c, mi, arms, preds, COND_ARMS_MAX, &els);
-  if (na) buf_puts(b, "(");
+  if (na) { g_rtab_local = 1; buf_puts(b, "("); }
   for (int k = 0; k < na; k++) {
     buf_puts(b, "(");
     emit_expr(c, preds[k], b);
@@ -600,7 +603,7 @@ static void method_desc_fact(Compiler *c, int mi, Buf *b, void *ud) {
     if (m->is_cmethod && om < 0) sep = '.';
   }
   Buf d; memset(&d, 0, sizeof d);
-  const char *nm = sym ? sym : (m->name ? m->name : "?"), *orig = method_def_name(c, mi);
+  const char *nm = sym ? sym : (m->name ? m->name : "?"), *orig = tpo_shown_name(method_def_name(c, mi));
   buf_printf(&d, "#<%s: ", unbound ? "UnboundMethod" : "Method");
   if (ah >= 0 && asg) {
     sep = '.';
@@ -718,8 +721,55 @@ int scope_dmp_gread(Compiler *c, int mi) {
   return kn == 1 && kr >= 0 && nt_kind(nt, kr) == NK_GlobalVariableReadNode &&
          (nt_kind(nt, kv[0]) == NK_SymbolNode || nt_kind(nt, kv[0]) == NK_StringNode) ? av[0] : -1;
 }
-/* That Proc, as an sp_Proc * */
+/* What a Method made on a boxed receiver says of itself (its text, parameters and owner), by the class the
+   receiver has at run time: a table of every class that answers the name, the same wherever such a Method is made.
+   Each distinct one is written once, as a function of the receiver. One that reads the program's own values (the test
+   that picks a def, a define_method's Proc) stays in the function that makes the Method. */
+typedef struct { char *text; unsigned h; int next; } RecvTable;
+static struct { RecvTable *v; int n, cap, head[1024]; Buf protos, defs; } g_rtab;   /* head: a place in v + 1 */
+static int g_rtab_local;   /* the table being written reads the program's own values */
+typedef void (*RecvTableFn)(Compiler *c, const void *ud, int tbr, Buf *b);
+static void emit_recv_table(Compiler *c, const char *ctype, RecvTableFn f, const void *ud, int tbr, Buf *b) {
+  if (g_incremental) { f(c, ud, tbr, b); return; }   /* (a unit is compiled alone) */
+  Buf t = {0};
+  int was = g_rtab_local;
+  g_rtab_local = 0;
+  f(c, ud, 0, &t);   /* (_t0 is no temp of a function: the first is _t1) */
+  int local = g_rtab_local || t.len < 256;
+  g_rtab_local = was || g_rtab_local;
+  for (const char *p = t.p; !local && (p = strstr(p, "_t")) != NULL; p += 2) local = p[2] >= '1' && p[2] <= '9';
+  if (local) { free(t.p); f(c, ud, tbr, b); return; }
+  unsigned h = 2166136261u;
+  for (const char *p = ctype; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+  for (const char *p = t.p; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+  int e = g_rtab.head[h % 1024];
+  while (e && !(g_rtab.v[e - 1].h == h && sp_streq(g_rtab.v[e - 1].text, t.p))) e = g_rtab.v[e - 1].next;
+  if (!e) {
+    SP_VEC_ENSURE(g_rtab.v, g_rtab.cap, g_rtab.n + 1, 64);
+    g_rtab.v[g_rtab.n] = (RecvTable){ t.p, h, g_rtab.head[h % 1024] };
+    e = g_rtab.head[h % 1024] = ++g_rtab.n;
+    buf_printf(&g_rtab.protos, "static %s _bmtab_%d(sp_RbVal _t0);\n", ctype, e);
+    buf_printf(&g_rtab.defs, "static %s _bmtab_%d(sp_RbVal _t0) {\n  return ", ctype, e);
+    buf_puts(&g_rtab.defs, t.p);
+    buf_puts(&g_rtab.defs, ";\n}\n");
+  }
+  else free(t.p);
+  buf_printf(b, "_bmtab_%d(_t%d)", e, tbr);
+}
+/* The tables written since the last call, to the program's other functions */
+void recv_tables_flush(void) {
+  if (g_rtab.protos.len) buf_drain_to(&g_rtab.protos, &g_pbuf.proc_protos);
+  if (g_rtab.defs.len) buf_drain_to(&g_rtab.defs, &g_pbuf.procs);
+}
+void recv_tables_reset(void) {
+  for (int i = 0; i < g_rtab.n; i++) free(g_rtab.v[i].text);
+  free(g_rtab.v); free(g_rtab.protos.p); free(g_rtab.defs.p);
+  memset(&g_rtab, 0, sizeof g_rtab);
+}
+
+/* That Proc (scope_dmp_gread), as an sp_Proc * */
 void emit_dmp_proc(Compiler *c, int g, Buf *b) {
+  g_rtab_local = 1;
   if (repr_as_ty(c, g) == TY_PROC && repr_of(c, g).kind != RK_BOXED) emit_expr(c, g, b);
   else { buf_puts(b, "sp_poly_to_proc("); emit_boxed(c, g, b); buf_puts(b, ")"); }
 }
@@ -790,6 +840,7 @@ static int emit_priv_recv_arms(Compiler *c, int site, const char *sym, int what,
    boxed, and its `== 1` emitted as a value is a boxed answer, which the
    `?:` the arms are chained by cannot test. */
 void emit_arm_cells_test(Compiler *c, const int *t, Buf *b) {
+  g_rtab_local = 1;
   for (int k = 0, first = 1; k < 2; k++)
     if (t[k] >= 0) { if (!first) buf_puts(b, " && "); emit_cond(c, t[k], b); first = 0; }
 }
@@ -940,7 +991,11 @@ static void emit_int_nil_capture_guard(Compiler *c, int id, int mi, const char *
    none, a writer's one unnamed), or a builtin's list the facts have. The
    wrapper's own list, its receiver and a rest, is the call's plumbing; it
    answers only for a class none of these tells. */
-static void emit_method_params_by_recv(Compiler *c, int mi, const char *sym, int tbr, Buf *b) {
+typedef struct { int mn, mi, unbound, site; const char *sym; } RecvTableArgs;
+static void method_params_table(Compiler *c, const void *ud, int tbr, Buf *b) {
+  const RecvTableArgs *x = ud;
+  int mi = x->mi;
+  const char *sym = x->sym;
   char *fallback = method_params_str(c, mi);
   const char *fb = fallback ? fallback : "";
   int dn = c->scopes[mi].def_node, site = dn >= 0 ? (int)nt_int(c->nt, dn, "bam_site", 0) - 1 : -1;
@@ -1008,6 +1063,9 @@ static void emit_method_params_by_recv(Compiler *c, int mi, const char *sym, int
   emit_str_literal(b, fb);
   buf_puts(b, ")");
   free(fallback);
+}
+static void emit_method_params_by_recv(Compiler *c, int mi, const char *sym, int tbr, Buf *b) {
+  emit_recv_table(c, "const char *", method_params_table, &(RecvTableArgs){ .mi = mi, .sym = sym }, tbr, b);
 }
 
 /* Method#owner of method mi as node mn makes the Method, the class value
@@ -1418,7 +1476,8 @@ static const char *class_value_method_owner(const char *sym) {
   if (!sym) return NULL;
   for (int i = 0; of_class[i]; i++) if (sp_streq(sym, of_class[i])) return "Class";
   for (int i = 0; of_module[i]; i++) if (sp_streq(sym, of_module[i])) return "Module";
-  return builtin_method_owner("Class", sym);
+  const char *own = builtin_method_owner("Class", sym);
+  return own ? own : builtin_id_has_instance_method(builtin_class_id("Module"), sym) ? "Module" : NULL;
 }
 /* ...and is a class value's method of wrapper mi that builtin, whatever class the value is: no class method of the name,
    nor a def of it a reopening of Class or Module gives? */
@@ -1436,7 +1495,10 @@ static const char *class_value_builtin_owner(Compiler *c, int mi, const char *sy
    sym as a typed receiver's Method renders it, or a builtin's the facts
    have a list for. The wrapper's own rendering answers only for a class
    none of these tells. */
-static void emit_method_desc_by_recv(Compiler *c, int mn, int mi, const char *sym, int unbound, int tbr, Buf *b) {
+static void method_desc_table(Compiler *c, const void *ud, int tbr, Buf *b) {
+  const RecvTableArgs *a = ud;
+  int mn = a->mn, mi = a->mi, unbound = a->unbound;
+  const char *sym = a->sym;
   Buf fbb; memset(&fbb, 0, sizeof fbb);
   emit_method_desc_literal(c, mn, mi, -1, sym, unbound, &fbb);
   int dn = c->scopes[mi].def_node, site = dn >= 0 ? (int)nt_int(c->nt, dn, "bam_site", 0) - 1 : -1;
@@ -1523,6 +1585,9 @@ static void emit_method_desc_by_recv(Compiler *c, int mn, int mi, const char *sy
   free(fbb.p);
   buf_puts(b, ")");
 }
+static void emit_method_desc_by_recv(Compiler *c, int mn, int mi, const char *sym, int unbound, int tbr, Buf *b) {
+  emit_recv_table(c, "const char *", method_desc_table, &(RecvTableArgs){ .mn = mn, .mi = mi, .unbound = unbound, .sym = sym }, tbr, b);
+}
 
 /* A private builtin, or a class value's, can format the receiver's class name at run time.
    Keep the result across the remaining arguments and the allocation of
@@ -1551,7 +1616,10 @@ static const char *poly_owner_of(const char *cls, const char *sym) {
   if (own && !sp_streq(own, "Kernel") && !sp_streq(own, "BasicObject")) return own;
   return builtin_instance_method_known(cls, sym) ? cls : own;
 }
-static void emit_poly_owner_by_recv(Compiler *c, int mi, int site, const char *sym, int tbr, Buf *b) {
+static void method_owner_table(Compiler *c, const void *ud, int tbr, Buf *b) {
+  const RecvTableArgs *x = ud;
+  int mi = x->mi, site = x->site;
+  const char *sym = x->sym;
   /* (an Object's owner is the last arm's, and an arm of the same owner is left to it) */
   const char *fb = poly_owner_of("Object", sym);
   buf_puts(b, "(");
@@ -1609,6 +1677,9 @@ static void emit_poly_owner_by_recv(Compiler *c, int mi, int site, const char *s
   if (fb) emit_builtin_class_value(c, fb, b);
   else buf_puts(b, "SP_CLASS_NIL");
   buf_puts(b, ")");
+}
+static void emit_poly_owner_by_recv(Compiler *c, int mi, int site, const char *sym, int tbr, Buf *b) {
+  emit_recv_table(c, "sp_Class", method_owner_table, &(RecvTableArgs){ .mi = mi, .site = site, .sym = sym }, tbr, b);
 }
 
 typedef struct {
@@ -4491,6 +4562,17 @@ static void emit_bm_self_keep_close(Compiler *c, int recv, int set_cls, TyKind s
   buf_puts(b, ").cls_id)");
 }
 
+/* whether the boxed value in _t<tv> is an exception of one of the program's n classes in cls */
+static void emit_exc_of_classes(Compiler *c, const int *cls, int n, int tv, Buf *b) {
+  buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == SP_BUILTIN_EXCEPTION && (0", tv, tv);
+  for (int i = 0; i < n; i++) {
+    buf_printf(b, " || !strcmp(sp_poly_class_name(_t%d), ", tv);
+    emit_str_literal(b, class_ruby_name(c, cls[i]));
+    buf_puts(b, ")");
+  }
+  buf_puts(b, "))");
+}
+
 /* Does arm scope a take what dispatcher scope d takes, and answer as it does? */
 static int cond_arm_same_shape(Compiler *c, const Scope *d, const Scope *a) {
   if (a->nparams != d->nparams || a->rest_idx != d->rest_idx || a->kwrest_idx != d->kwrest_idx ||
@@ -4641,12 +4723,16 @@ static void emit_capture_miss(Compiler *c, int id, CplanCaptureGuard g, const ch
   buf_puts(b, "if (");
   /* (a class whose method of the name has cells: none where the run has made no version of it yet) */
   for (int i = 0; i < g.ncells; i++) {
-    buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d && !(", tv, tv, g.cell_cls[i]);
+    /* (a rescued exception has the builtin's box, so its class is told by name there) */
+    buf_printf(b, "(((_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d)", tv, tv, g.cell_cls[i]);
+    if (class_is_exc_subclass(c, g.cell_cls[i])) {
+      buf_puts(b, " || ");
+      emit_exc_of_classes(c, &g.cell_cls[i], 1, tv, b);
+    }
+    buf_puts(b, ") && !(");
     emit_cells_answer(c, &g.cells[i], b);
     buf_puts(b, ")) || ");
   }
-  free(g.cell_cls);
-  free(g.cells);
   if (!g.n && !g.builtin && !cv) buf_puts(b, "0");
   if (cv) {
     CplanPresList l;
@@ -4660,10 +4746,44 @@ static void emit_capture_miss(Compiler *c, int id, CplanCaptureGuard g, const ch
     if (g.n || g.builtin) buf_puts(b, " || ");
   }
   if (g.builtin) {
+    int exc_cells = 0;
+    for (int i = 0; i < g.ncells; i++) exc_cells |= class_is_exc_subclass(c, g.cell_cls[i]);
+    if (g.nexc_has || exc_cells) buf_puts(b, "(");
     buf_printf(b, "%s(_t%d, ", g.builtin == CP_BAM_NEVER ? "sp_poly_lacks_never_made" : "sp_poly_lacks_builtin_method", tv);
     emit_str_literal(b, sym);
     buf_puts(b, ")");
+    /* (a KeyError#key or the like the runtime calls missing, on a class that defines it) */
+    if (g.nexc_has) {
+      buf_puts(b, " && !");
+      emit_exc_of_classes(c, g.exc_has, g.nexc_has, tv, b);
+    }
+    /* (nor on one whose def of it sits under a condition that ran) */
+    for (int i = 0; i < g.ncells; i++) {
+      if (!class_is_exc_subclass(c, g.cell_cls[i])) continue;
+      buf_puts(b, " && !(");
+      emit_exc_of_classes(c, &g.cell_cls[i], 1, tv, b);
+      buf_puts(b, " && (");
+      emit_cells_answer(c, &g.cells[i], b);
+      buf_puts(b, "))");
+    }
+    if (g.nexc_has || exc_cells) buf_puts(b, ")");
+    /* (an object of a program exception class that lacks the name, as its builtin surface does) */
+    if (g.nexc_miss) {
+      /* (one made by `new` and not raised keeps its class's own box) */
+      buf_printf(b, " || ((");
+      for (int i = 0; i < g.nexc_miss; i++)
+        buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && _t%d.cls_id == %d) || ", tv, tv, g.exc_miss[i]);
+      emit_exc_of_classes(c, g.exc_miss, g.nexc_miss, tv, b);
+      buf_puts(b, ")");
+      buf_printf(b, " && !sp_poly_responds_builtin(_t%d, ", tv);
+      emit_str_literal(b, sym);
+      buf_puts(b, "))");
+    }
   }
+  free(g.cell_cls);
+  free(g.cells);
+  free(g.exc_has);
+  free(g.exc_miss);
   if (g.n) {
     if (g.builtin) buf_puts(b, " || ");
     buf_printf(b, "(_t%d.tag == SP_TAG_OBJ && ({ int _miss = 0; switch (_t%d.cls_id) {", tv, tv);
@@ -5520,7 +5640,7 @@ static void emit_method_capture(Compiler *c, int id, Buf *b, const NodeTable *nt
                               &bop_argc, &bop_ret, &bop_is_adapter, &bop_thunk, bop_sig, b);
   else emit_method_undefined_fn(c, id, nt, recv, sym, priv, b);
   buf_puts(b, ", ");
-  const char *disp = bam_is_wrapper(c, mi) ? bam_builtin_sym(c, mi, sym) : sym;
+  const char *disp = bam_is_wrapper(c, mi) ? bam_builtin_sym(c, mi, sym) : tpo_shown_name(sym);
   const char *bal = mi >= 0 && c->scopes[mi].def_node >= 0 ? nt_str(nt, c->scopes[mi].def_node, "bam_alias") : NULL;
   char baldesc[256];
   if (bal) snprintf(baldesc, sizeof baldesc, "%s(%s)", bal, disp);
@@ -5762,6 +5882,15 @@ static int emit_call_method_obj_arms_one(Compiler *c, int id, Buf *b, const Node
    (method_obj_self_family), each binding its own method; any other receiver
    takes the capture as its static class makes it. */
 int emit_call_method_obj_arms(Compiler *c, int id, Buf *b, const NodeTable *nt, const char *name, int recv, int argc, const int *argv) {
+  /* (main's NameError where Object has not had the guarded include, bam_main_guarded_capture) */
+  if (nt_int(nt, id, "main_capture_absent", 0)) {
+    buf_puts(b, "({ ");
+    emit_main_capture_absent_raise(c, id, b);
+    buf_puts(b, " ");
+    emit_unread_value(c, id, b);
+    buf_puts(b, "; })");
+    return 1;
+  }
   int *fc = NULL, *fm = NULL, nf = method_obj_self_family(c, id, &fc, &fm);
   int on_self = recv < 0 || nt_kind(nt, recv) == NK_SelfNode;
   /* (a variable's object is read by its pointer: a boxed one keeps the capture's own path) */
@@ -6658,6 +6787,54 @@ int emit_call_poly_callable_arms(Compiler *c, int id, Buf *b, const NodeTable *n
   return 0;
 }
 
+/* The Proc of a `&x` handed to proc, lambda or Proc.new: the block is a forwarded proc, not a literal. Ruby returns
+   that proc as-is (preserving its lambda? flag), so the forwarded expression is emitted directly rather than wrapped
+   in a fresh non-lambda proc. 0 where no arm knows it. */
+static int emit_proc_of_block_arg(Compiler *c, int _blk, Buf *b) {
+  const NodeTable *nt = c->nt;
+  int _fwd = nt_ref(nt, _blk, "expression");
+  /* forwarding the enclosing (inlined) method's block param
+     (`Proc.new(&b)` inside `def make(&b)`): the real block is the
+     one handed to the inline splice -- the literal, materialized
+     there, or the proc the caller passed (forwarded_real_proc) --
+     as the param's own name does not exist in the spliced context.
+     None is CRuby's ArgumentError (`as_proc()` of
+     `def as_proc(&b) = proc(&b)`) */
+  int _fb = _fwd >= 0 ? resolve_forwarded_block(c, _blk) : _blk;
+  if (_fb != _blk) {
+    if (_fb >= 0) { emit_proc_literal(c, _fb, b); return 1; }
+    const char *_rp = forwarded_real_proc(_blk, _fb);
+    int tp = ++g_tmp;
+    buf_printf(b, "({ sp_Proc *_t%d = %s; if (!_t%d)"
+                  " sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\");"
+                  " _t%d; })", tp, _rp ? _rp : "NULL", tp, tp);
+    return 1;
+  }
+  if (_fwd >= 0 && repr_as_ty(c, _fwd) == TY_PROC) { emit_expr(c, _fwd, b); return 1; }
+  /* a Method or a curry converts as `&m` does, to the lambda its
+     to_proc answers (a fresh literal here yielded to no block: nil) */
+  if (_fwd >= 0 && repr_as_ty(c, _fwd) == TY_METHOD) {
+    buf_puts(b, "sp_method_to_proc("); emit_expr(c, _fwd, b); buf_puts(b, ")"); return 1;
+  }
+  if (_fwd >= 0 && repr_as_ty(c, _fwd) == TY_CURRY) {
+    buf_puts(b, "sp_curry_to_proc("); emit_expr(c, _fwd, b); buf_puts(b, ")"); return 1;
+  }
+  /* a boxed one (the block argument's conversion, __blk_conv, of a
+     value that may be no Proc): the Proc it holds, as it is, a
+     Method's, a curry's or a Hash's Proc (sp_poly_to_block), and nil's
+     ArgumentError */
+  if (_fwd >= 0 && repr_of(c, _fwd).kind == RK_BOXED) {
+    int tp = ++g_tmp;
+    buf_printf(b, "({ sp_RbVal _t%d = ", tp); emit_boxed(c, _fwd, b);
+    buf_printf(b, "; if (_t%d.tag == SP_TAG_NIL)"
+                  " sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\");"
+                  " sp_poly_to_block(_t%d); })", tp, tp);
+    return 1;
+  }
+  if (g_cg.yield.block_id >= 0) { emit_proc_literal(c, g_cg.yield.block_id, b); return 1; }
+  return 0;
+}
+
 /* a proc { } / lambda { } / Proc.new { } literal: a first-class Proc value */
 int emit_call_proc_literal_arms(Compiler *c, int id, Buf *b, const NodeTable *nt) {
   /* proc {} / lambda {} / Proc.new {} literal -> a first-class Proc value.
@@ -6673,52 +6850,14 @@ int emit_call_proc_literal_arms(Compiler *c, int id, Buf *b, const NodeTable *nt
         is_proc_new(nt_str(nt, _pr_recv, "name"), _pr_nm))
       is_literal = 1;
     if (is_literal) {
-      /* proc(&x) / Proc.new(&x): the block is a forwarded proc, not a literal.
-         Ruby returns that proc as-is (preserving its lambda? flag), so emit the
-         forwarded expression directly rather than wrapping it in a fresh
-         non-lambda proc. */
       int _blk = nt_call_block_arg(nt, id);
       if (_blk >= 0) {
-        int _fwd = nt_ref(nt, _blk, "expression");
-        /* forwarding the enclosing (inlined) method's block param
-           (`Proc.new(&b)` inside `def make(&b)`): the real block is the
-           one handed to the inline splice -- the literal, materialized
-           there, or the proc the caller passed (forwarded_real_proc) --
-           as the param's own name does not exist in the spliced context.
-           None is CRuby's ArgumentError (`as_proc()` of
-           `def as_proc(&b) = proc(&b)`) */
-        int _fb = _fwd >= 0 ? resolve_forwarded_block(c, _blk) : _blk;
-        if (_fb != _blk) {
-          if (_fb >= 0) { emit_proc_literal(c, _fb, b); return 1; }
-          const char *_rp = forwarded_real_proc(_blk, _fb);
-          int tp = ++g_tmp;
-          buf_printf(b, "({ sp_Proc *_t%d = %s; if (!_t%d)"
-                        " sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\");"
-                        " _t%d; })", tp, _rp ? _rp : "NULL", tp, tp);
-          return 1;
-        }
-        if (_fwd >= 0 && repr_as_ty(c, _fwd) == TY_PROC) { emit_expr(c, _fwd, b); return 1; }
-        /* a Method or a curry converts as `&m` does, to the lambda its
-           to_proc answers (a fresh literal here yielded to no block: nil) */
-        if (_fwd >= 0 && repr_as_ty(c, _fwd) == TY_METHOD) {
-          buf_puts(b, "sp_method_to_proc("); emit_expr(c, _fwd, b); buf_puts(b, ")"); return 1;
-        }
-        if (_fwd >= 0 && repr_as_ty(c, _fwd) == TY_CURRY) {
-          buf_puts(b, "sp_curry_to_proc("); emit_expr(c, _fwd, b); buf_puts(b, ")"); return 1;
-        }
-        /* a boxed one (the block argument's conversion, __blk_conv, of a
-           value that may be no Proc): the Proc it holds, as it is, a
-           Method's or a curry's Proc (sp_poly_to_proc), and nil's
-           ArgumentError */
-        if (_fwd >= 0 && repr_of(c, _fwd).kind == RK_BOXED) {
-          int tp = ++g_tmp;
-          buf_printf(b, "({ sp_RbVal _t%d = ", tp); emit_boxed(c, _fwd, b);
-          buf_printf(b, "; if (_t%d.tag == SP_TAG_NIL)"
-                        " sp_raise_cls(\"ArgumentError\", \"tried to create Proc object without a block\");"
-                        " sp_poly_to_proc(_t%d); })", tp, tp);
-          return 1;
-        }
-        if (g_cg.yield.block_id >= 0) { emit_proc_literal(c, g_cg.yield.block_id, b); return 1; }
+        /* (lambda takes a block argument's Proc only where it is a lambda already) */
+        Buf pb; memset(&pb, 0, sizeof pb);
+        int done = emit_proc_of_block_arg(c, _blk, &pb), chk = done && is_lambda_constructor(_pr_nm);
+        if (done) buf_printf(b, chk ? "sp_lambda_of(%s)" : "%s", pb.p ? pb.p : "NULL");
+        free(pb.p);
+        if (done) return 1;
       }
       emit_proc_literal(c, id, b); return 1;
     }
