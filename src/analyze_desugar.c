@@ -15893,7 +15893,7 @@ static void cvb_install_split_tree(Compiler *c, int id, int base, int hoist, int
 static int cvb_split(Compiler *c, int id, const char *nm, const int *bval, int nb) {
   NodeTable *nt = (NodeTable *)c->nt;
   int recv = nt_ref(nt, id, "receiver");
-  if (recv < 0 || cvb_block_kept(nt, id) || nt_safe_nav(nt, id)) return 0;
+  if (recv < 0 || cvb_block_kept(nt, id) || nt_safe_nav(nt, id) || nt_int(nt, id, "exc_class_new", 0)) return 0;
   /* (a send's arm that picks the object's own method or Kernel's function already, dsend_kernel_short_guard) */
   if (nt_ref(nt, id, "dsend_kernel_guard") >= 0) return 0;
   if (!cvb_recv_kind(nt_kind(nt, recv)) || cvb_recv_rbs_non_class(c, recv)) return 0;
@@ -29192,6 +29192,7 @@ static void exc_ctor_branch_boxed(Compiler *c, int id, int recv, const PolyCand 
   /* the call moves to a number of its own, the conditional takes `id`'s */
   fwd_move_call(c, id, call, "IfNode");
   nt_node_set_ref(nt, call, "receiver", exc_ctor_guard(c, id, t1));
+  nt_node_set_int(nt, call, "exc_class_new", 1);
   exc_ctor_spell_new(c, call);
   nt_node_set_arr(nt, then, "body", &call, 1);
   /* a class value with its own class method `exception`: call it on the
@@ -29288,6 +29289,7 @@ int desugar_exception_class_ctor(Compiler *c) {
       else if (rt == TY_CLASS) {
         int g = exc_ctor_guard(c, id, recv);
         nt_node_set_ref(nt, id, "receiver", g);
+        nt_node_set_int(nt, id, "exc_class_new", 1);
         exc_ctor_spell_new(c, id);
       }
       else exc_ctor_branch_boxed(c, id, recv, NULL, 0);
