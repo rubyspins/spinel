@@ -1,0 +1,23 @@
+#<data Pair x=3, y=4>
+["x", nil, true]
+#<struct Int v=1, w=2>
+#<struct Int v=nil, w=3>
+#<struct Int v=4, w=nil>
+#<struct Str v="a", w="b">
+#<struct Str v=nil, w="c">
+#<struct Str v="d", w=nil>
+#<struct Flo v=1.5, w=2.5>
+#<struct Flo v=nil, w=3.5>
+#<struct Flo v=4.5, w=nil>
+#<struct Sym v=:a, w=:b>
+#<struct Sym v=nil, w=:c>
+#<struct Sym v=:d, w=nil>
+#<struct Bool v=true, w=false>
+#<struct Bool v=nil, w=true>
+#<struct Bool v=false, w=nil>
+#<struct Ary v=[1], w=[2]>
+#<struct Ary v=nil, w=[3]>
+#<struct Ary v=[4], w=nil>
+#<struct Hsh v={a: 1}, w={b: 2}>
+#<struct Hsh v=nil, w={c: 3}>
+#<struct Hsh v={d: 4}, w=nil>
