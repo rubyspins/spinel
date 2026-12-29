@@ -2796,7 +2796,7 @@ int poly_cls_value_cands(Compiler *c, int id, const char *name, int argc, const 
       if (af == PAF_DROP) continue;
       if (af == PAF_UNFIT_DECL) {
         const char *cn = class_ruby_name(c, k);
-        snprintf(cexp8[nc8], sizeof cexp8[nc8], "\x01an argument of %s.%s has another type than the one declared",
+        snprintf(cexp8[nc8], sizeof cexp8[nc8], "\001an argument of %s.%s has another type than the one declared",
                  cn ? cn : c->classes[k].name, name);
       }
       else if (ks->blk_param && ks->blk_param[0]) *wants_blk = 1;

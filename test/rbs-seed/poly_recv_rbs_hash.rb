@@ -5,12 +5,12 @@
 # cannot hold raises TypeError rather than NoMethodError.
 # spinel: rbs-seed-run
 class PrrhShop
-  def create(body) = "made #{body.length} #{body["id"]} #{body["n"]}"
+  def create(body) = "made #{body.length} #{body["id"]} #{body["n"]}."
   def open(body) = "open #{body.length} #{body["id"]}"
   def merge_into(body) = ({ "a" => 1 }.merge(body)).length
   def create_any(body) = "any #{body.length}"
   def create_arr(items) = "arr #{items.length} #{items[0]}"
-  def create_kw(body:) = "kw #{body.length} #{body["id"]} #{body["n"]}"
+  def create_kw(body:) = "kw #{body.length} #{body["id"]} #{body["n"]}."
   def create_kw_arr(items:) = "kwarr #{items.length} #{items[0]}"
   def take_num(n:) = n + 1
   def self.s_create(body) = "screate #{body.length} #{body["id"]}"
@@ -79,6 +79,8 @@ puts classes[0].s_create({ "id" => "r" })
 puts classes[0].s_create(PrrhProd.make_ss)
 puts classes[1].s_create(PrrhProd.make_ss)
 puts classes[0].s_create_kw(body: PrrhProd.make_ss)
+puts prrh_catch { classes[0].s_create(123) }
+puts prrh_catch { classes[0].s_create_kw(body: 123) }
 
 # Declared parameter that cannot hold the argument raises TypeError, not NoMethodError
 puts prrh_catch { things[0].merge_into(123) }
