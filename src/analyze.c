@@ -32978,7 +32978,7 @@ static struct PsbIndex *psb_untraced_index(Compiler *c) {
    class (`Struct.new(:a)`) or a class of the program that is neither cls nor under it, nor on the self of a class
    method (`def self.make = new(:a)`), the method's class or one under it, where the two classes are unrelated. An
    initialize in a module or a reopened builtin (Object) may run for any class, and any other receiver may be any
-   class. */
+   class. A constant that holds an object of the program is no class: `DB[:items]` is that object's own `[]`. */
 static int psb_new_may_run(Compiler *c, int call, int cls) {
   int rv = nt_ref(c->nt, call, "receiver");
   if (cls < 0 || comp_class_is_module(c, &c->classes[cls]) || c->classes[cls].core_slot >= 0) return 1;
@@ -32993,7 +32993,7 @@ static int psb_new_may_run(Compiler *c, int call, int cls) {
   if (!nt_is_const_ref_kind(nt_kind(c->nt, rv))) return 1;
   int k = const_node_class_index(c, rv);
   if (k >= 0) return cr_class_is_ancestor(c, cls, k);
-  return const_node_builtin_name(c, rv) == NULL;
+  return const_node_builtin_name(c, rv) == NULL && !ty_is_object(infer_type(c, rv));
 }
 /* Can a call of sc's name reach sc's def? A call that cannot passes it
    nothing: one on a receiver of a known class, or on self in an instance
