@@ -192,9 +192,9 @@ fi
 : "${ALIAS_RECEIVERS_LIMIT:=2.2}"
 # The wrappers of boxed Method objects a run-time name asks for (test/scale/boxed_method_wrappers.sh): 58 names, at 50
 # and 200 classes. A wrapper is a def, so making one aged the load record and the names a method may take, and the next
-# capture read the whole program for both again: 10.5x. Asked once before the first wrapper, 7.0x; the rest is the
-# dispatch of 58 methods over every class.
-: "${BOXED_METHOD_WRAPPERS_LIMIT:=7.7}"
+# capture read the whole program for both again, and asked every class for its method_missing: 10.5x. Asked once,
+# 4.9x; the rest is the dispatch of 58 methods over every class.
+: "${BOXED_METHOD_WRAPPERS_LIMIT:=5.4}"
 # N `rescue Alias` sites, each with a `raise Alias`, among N classes of other
 # code (test/scale/alias_raise_targets.sh), at 400 and 800 sites: the same
 # question, asked by the raise and the rescue arm (const_node_match_class).
