@@ -3548,6 +3548,9 @@ static int bam_bound_to_other(Compiler *c, int id, TyKind rt, int any) {
 
 /* A string the wrapper keys below are put together in */
 typedef struct { char *p; size_t n, cap; } BamKey;
+/* What the pass asked of a capture before its first wrapper (bam_found_ahead): what a capture of sym finds, and, for
+   one that shares a wrapper already, whether a call may run ahead of a version of the name (elab_method_late) */
+typedef struct { char *sym; BamKey key; int late; } BamFound;
 static void bam_key_add(BamKey *k, const char *s) {
   size_t l = strlen(s);
   if (k->n + l + 2 > k->cap) {
@@ -3588,8 +3591,9 @@ static void bam_key_targets(Compiler *c, BamKey *key, int site, const char *sym)
    method is the run's name are captures of each name the program has, and each such call made a wrapper of each.
    NULL where a wrapper is its capture's own: one the program wrote, one of a receiver of a known type, or whose reader
    asks what is around the capture (an unbound one, main's, a super_method's), and one of a name whose visibility the
-   run tells, or whose answer is asked at the capture (respond_to?). The caller frees it. */
-static char *bam_share_key(Compiler *c, int id, const char *bsm, int reader_id, const BamPlan *p) {
+   run tells, or whose answer is asked at the capture (respond_to?). found: what the capture finds, where it was asked
+   ahead (bam_found_ahead). The caller frees it. */
+static char *bam_share_key(Compiler *c, int id, const char *bsm, int reader_id, const BamPlan *p, const BamFound *found) {
   int dyn = nt_int(c->nt, id, "dyn_of", -1) >= 0;
   if (p->rt != TY_POLY || !p->poly_self || p->imcap || p->main_sg || p->int_nil || bsm || reader_id ||
       (!dyn && nt_int(c->nt, id, "node_line", 0) > 0) || nt_int(c->nt, id, "bam_own_wrapper", 0) ||
@@ -3602,16 +3606,47 @@ static char *bam_share_key(Compiler *c, int id, const char *bsm, int reader_id, 
                        p->reopen_def, p->reopen_scope, p->priv_wrap, p->slice_recv, dyn };
   for (size_t i = 0; i < sizeof names / sizeof *names; i++) bam_key_add(&key, names[i] ? names[i] : "-");
   for (size_t i = 0; i < sizeof nums / sizeof *nums; i++) bam_key_num(&key, nums[i]);
-  bam_key_targets(c, &key, id, p->sym);
+  if (found->sym && sp_streq(found->sym, p->sym)) bam_key_add(&key, found->key.p);
+  else {
+    BamKey t = {0};
+    bam_key_targets(c, &t, id, p->sym);
+    bam_key_add(&key, t.p);
+    free(t.p);
+  }
   return key.p;
+}
+/* What each of the n captures whose wrapper may be shared finds (bam_key_targets), asked before the pass makes its
+   first wrapper. A wrapper is a def, so each one made ages the load record, and a capture that asked after it made the
+   record's run points and late versions again from the whole program. No wrapper is a method a capture can find: its
+   name is the compiler's own. */
+static BamFound *bam_found_ahead(Compiler *c, const int *calls, const TyKind *rt, int n) {
+  BamFound *found = sp_xcalloc((size_t)(n ? n : 1), sizeof *found);
+  for (int q = 0; q < n; q++) {
+    int id = calls[q];
+    if (id >= 0 && nt_int(c->nt, id, "bam_shares", 0)) {
+      int an = 0; const int *av = nt_call_args(c->nt, id, &an);
+      const char *was = an == 1 ? nt_str(c->nt, av[0], "bam_sym") : NULL;
+      found[q].late = was && elab_method_late(c, was);
+      continue;
+    }
+    if (id < 0 || rt[q] != TY_POLY || nt_kind(c->nt, id) != NK_CallNode || !sp_streq(nt_str(c->nt, id, "name"), "method") ||
+        nt_int(c->nt, id, "bam_own_wrapper", 0) || nt_int(c->nt, id, "bam_typed_arm", 0) ||
+        nt_int(c->nt, id, "mm_target", 0) ||
+        (nt_int(c->nt, id, "dyn_of", -1) < 0 && nt_int(c->nt, id, "node_line", 0) > 0)) continue;
+    const char *sym = method_sym_arg(c, id);
+    if (!sym || !sym[0] || sym[0] == '_') continue;
+    bam_key_targets(c, &found[q].key, id, sym);
+    found[q].sym = sp_xstrdup(sym);
+  }
+  return found;
 }
 /* Has capture id, which shares the wrapper another capture made (bam_shares), come to find another body than that one
    does? The load record can place a call anew as the rounds find what runs it. */
-static int bam_share_parted(Compiler *c, int id, const char *sym) {
+static int bam_share_parted(Compiler *c, int id, const char *sym, int late) {
   int ws = (int)nt_int(c->nt, id, "bam_shares", 0) - 1;
   if (ws < 0 || ws >= c->nscopes || c->scopes[ws].def_node < 0) return 0;
   if (!elab_name_has_multi(c, sym) && !elab_name_has_undef(c, sym) && !elab_name_may_be_gone(c, sym) &&
-      !elab_method_late(c, sym)) return 0;
+      !late) return 0;
   int site = (int)nt_int(c->nt, c->scopes[ws].def_node, "bam_site", 0) - 1;
   if (site < 0 || site == id) return 0;
   BamKey a = {0}, b = {0};
@@ -3723,6 +3758,8 @@ int desugar_builtin_method_obj(Compiler *c) {
     if (r >= 0 && sp_streq(nt_str(nt, id, "name"), "method") &&
         bam_widen_stored_array(c, method_sym_arg(c, id), r, rt_of[q])) { mcalls[q] = -1; changed = 1; }
   }
+  an_name_makers_hold(c, 1);
+  BamFound *found = bam_found_ahead(c, mcalls, rt_of, nmcalls);
   for (int q = 0; q < nmcalls; q++) {
     int id = mcalls[q];
     if (id < 0) continue;   /* (waits for its receiver's new type) */
@@ -3744,7 +3781,7 @@ int desugar_builtin_method_obj(Compiler *c) {
       const char *was = an == 1 ? nt_str(nt, av[0], "bam_sym") : NULL;
       /* (what it stores into its own receiver, as the first pass above asks at the one site a wrapper records) */
       if (was && !imcap && !g_infer_optimistic && bam_widen_stored_array(c, was, recv, rt_of[q])) changed = 1;
-      if (!was || !bam_share_parted(c, id, was)) continue;
+      if (!was || !bam_share_parted(c, id, was, found[q].late)) continue;
       nt_node_set_int(nt, id, "bam_shares", 0);
       nt_node_set_int(nt, id, "bam_own_wrapper", 1);
       nt_node_set_str(nt, av[0], "value", was);
@@ -3804,7 +3841,7 @@ int desugar_builtin_method_obj(Compiler *c) {
     if (!bam_compute_arity(c, id, reader_of[q], &p)) continue;
     const char **shared = reader_of[q] ? &reader_wrapper[reader_of[q] - 1][p.passed != 0] : NULL;
     if (shared && *shared) { bam_retarget(c, id, p.sym, *shared); changed = 1; continue; }
-    char *key = bam_share_key(c, id, bsm, reader_of[q], &p);
+    char *key = bam_share_key(c, id, bsm, reader_of[q], &p, &found[q]);
     int had = key ? sp_strint_get(&share, key, -1) : -1;
     if (had >= 0) {
       int hdef = c->scopes[had].def_node, by = (int)nt_int(nt, hdef, "bam_site", 0) - 1;
@@ -3830,7 +3867,10 @@ int desugar_builtin_method_obj(Compiler *c) {
     if (shared) *shared = nt_str(nt, def, "name");
     changed = 1;
   }
+  an_name_makers_hold(c, 0);
   elab_hold(c, 0);
+  for (int q = 0; q < nmcalls; q++) { free(found[q].key.p); free(found[q].sym); }
+  free(found);
   free(kst_of);
   free(rt_of);
   free(reader_of);
