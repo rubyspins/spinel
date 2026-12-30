@@ -183,6 +183,11 @@ if "$SPINEL" test/rbs-seed/nested_seed_row_reaches_extension.rb --rbs test/rbs-s
   ! grep -q 'did not converge' "$tmp/nsre.err" || { echo "rbs-seed-test: FAIL (a seeded table's row that may reach a C extension was widened and typed again every round)"; ok=0; };
 else echo "rbs-seed-test: FAIL (nested_seed_row_reaches_extension did not build or printed other output)"; sed -n 1,5p "$tmp/nsre.err"; ok=0; fi;
 ;;
+seeded_param_behind_version_entry)
+"$SPINEL" test/rbs-seed/seeded_param_behind_version_entry.rb --rbs test/rbs-seed/sig -o "$tmp/spve" >"$tmp/spve.err" 2>&1 &&
+  "$tmp/spve" > "$tmp/spve.out" 2>/dev/null && cmp -s "$tmp/spve.out" test/rbs-seed/seeded_param_behind_version_entry.expected ||
+  { echo "rbs-seed-test: FAIL (a declared Array parameter behind a version entry was widened for a C extension, and its caller's Array refused)"; sed -n 1,5p "$tmp/spve.err"; ok=0; };
+;;
 nested_array_literal_rows_conflict)
 if "$SPINEL" test/rbs-seed/nested_array_literal_rows_conflict.rb --rbs test/rbs-seed/sig -o "$tmp/nlrc" >"$tmp/nlrc.err" 2>&1; then
   echo "rbs-seed-test: FAIL (the literal rows of a nested seed took a String and were not refused)"; ok=0;
