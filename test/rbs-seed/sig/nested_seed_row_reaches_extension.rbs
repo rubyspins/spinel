@@ -1,0 +1,7 @@
+class Round
+  @calls: Array[Array[String]]
+  def initialize: () -> void
+  def call: (Integer, String) -> void
+  def line: (Integer) -> String
+  private def keep: (Array[String], String) -> void
+end
