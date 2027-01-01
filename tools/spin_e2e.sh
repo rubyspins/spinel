@@ -9,6 +9,7 @@ export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=commit.gpgsign GIT_CONFIG_VALUE_0=fal
        GIT_CONFIG_KEY_1=tag.gpgsign GIT_CONFIG_VALUE_1=false
 
 SPIN=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+TMPDIR=${TMPDIR%/}  # macOS ends it with a slash, and spin prints paths without the doubled one
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/spin-e2e.XXXXXX")
 export XDG_CACHE_HOME="$WORK/cache"
 trap 'rm -rf "$WORK"' EXIT
