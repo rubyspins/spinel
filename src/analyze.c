@@ -38604,6 +38604,12 @@ static void an_fixpoint_pf_rounds(Compiler *c, int optimistic, int infer_only) {
         ch = desugar_builtin_method_obj(c);
         c->an.bam_open_recv_boxed = 0;
       }
+      /* (and an instance_variable_set of a computed name on a receiver no round typed, which the late widening
+         boxes: the ivars it may write are boxed while a method called on one can still get its proc form) */
+      if (!ch && !c->an.ivar_set_recv_boxed && ivar_set_recv_open(c)) {
+        c->an.ivar_set_recv_boxed = 1; comp_touch_global();   /* (a mode inference reads) */
+        ch = infer_ivar_types(c);
+      }
       /* Visiting the deferred write is not enough: its getter return, a
          caller's local and an empty-array argument the backstop types may
          need further rounds. Only programs that deferred a getter write
