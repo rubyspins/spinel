@@ -9007,7 +9007,7 @@ int send_blind_recv_owns(Compiler *c, int call, int recv, TyKind srt, const char
     if (!kernel_private_method(name) && !is_kernel_module_function(name)) {
       int tmi = call_target(c, call, -1, name, CT_TOP, NULL);
       if (tmi >= 0 && c->scopes[tmi].class_id < 0 && !c->scopes[tmi].is_cmethod && !c->scopes[tmi].yields &&
-          cplan_recv_root_override(c, call, k, tmi)) return 1;
+          (cplan_recv_root_override(c, call, k, tmi) || cplan_self_root_override(c, call, k, tmi))) return 1;
     }
     /* a package's native class answers by its bindings (StringIO#gets),
        ahead of Kernel's private function of the name */
