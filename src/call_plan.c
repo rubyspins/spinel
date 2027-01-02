@@ -1137,7 +1137,7 @@ static int root_override_arms(Compiler *c, int id, int scls, int root_mi, const 
     /* (a def that may run after the call: the old path. One the record proves has run by the call, a class opened
        again after its first object is made, is in place) */
     if (cond && kml.kind != ML_METHOD && !override_in_place(c, id, scls, k, kmi, name)) return 0;
-    /* (on another receiver a private or protected override raises
+    /* (when visibility is enforced, a private or protected override raises
        NoMethodError, which the switch's arms do not check: the old path.
        With no word for the name outside Object and main, refused above, an
        arm's visibility is the table's, wherever the call is: a per-call
@@ -5842,7 +5842,7 @@ static void cplan_resolve_call(Compiler *c, int id, CallPlan *p, int flags) {
   if (ty_is_object(rt)) {
     int cid = ty_object_class(rt);
     int mi = call_target(c, id, cid, name, 0, NULL);
-    /* (a top-level def a send reaches on another receiver, `x.send(:flags)`, which a descendant of the receiver's
+    /* (a top-level def a send reaches on self or another receiver, which a descendant of the receiver's
        class overrides (send_blind_recv_owns): the switch on the receiver's class, the def its default, as for
        Object's method below) */
     if (mi < 0 && recv >= 0 && nt_send_marks(nt, id, NT_CF_SEND_BLIND)) {
