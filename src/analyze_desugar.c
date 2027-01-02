@@ -51335,6 +51335,18 @@ static int csb_split(Compiler *c, int id, const char *nm) {
   c->an.pivs_hold_ready = 0;
   return 1;
 }
+/* May the boxed receiver of call id be an object whose class defines nm? By the census made ahead of the fixpoint
+   (an_class_live): `instantiated`, which poly_recv_defines reads, is not set until after it. */
+static int csb_object_answers(Compiler *c, int id, const char *nm) {
+  if (poly_recv_defines(c, id, nm)) return 1;
+  for (int k = 0; k < c->nclasses; k++) {
+    const ClassInfo *ci = &c->classes[k];
+    if (!ci->name || ci->is_native_class || is_builtin_reopen(ci->name) || comp_class_is_module(c, ci) || !an_class_live(c, k)) continue;
+    if (poly_recv_may_be(c, id, k) &&
+        (call_target(c, id, k, nm, CT_METHODS, NULL) >= 0 || call_attr_target(c, id, k, nm, 0, NULL))) return 1;
+  }
+  return 0;
+}
 /* Is call id one desugar_cls_value_blocks is to split: a builtin's name with a block, on a boxed value that may be
    a class with a method of its own by that name? (Where an object of a class with such a method may come too, the
    call is dispatched on every class already; a block that defines a method or class can't stand twice; an arm of a
@@ -51348,7 +51360,7 @@ int cls_value_block_waits(Compiler *c, int id) {
   /* (a class written by its name is called directly, and so is self: desugar_cls_side_helpers) */
   if (nt_kind(nt, nt_ref(nt, id, "receiver")) == NK_SelfNode || const_node_class_index(c, nt_ref(nt, id, "receiver")) >= 0) return 0;
   TyKind rt = infer_type(c, nt_ref(nt, id, "receiver"));
-  if (rt != TY_CLASS && (rt != TY_POLY || poly_recv_defines(c, id, nm))) return 0;
+  if (rt != TY_CLASS && (rt != TY_POLY || csb_object_answers(c, id, nm))) return 0;
   return poly_recv_cmethod_answers(c, id, nm) == 1;   /* (2: the empty gem registry's, which run no block) */
 }
 /* A call of nm on a value that is always a class is the dispatch on class methods alone: it takes that name where it
